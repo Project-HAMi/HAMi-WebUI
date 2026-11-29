@@ -30,44 +30,6 @@ FROM --platform=$BUILDPLATFORM golang:1.26.7-bookworm@sha256:e8c859f5632dcfde7b3
 
 WORKDIR /src/server
 
-FROM go-base AS web-entry-builder
-
-ARG TARGETOS=linux
-ARG TARGETARCH
-
-COPY server/go.mod server/go.sum ./
-COPY server/cmd/web-entry/ ./cmd/web-entry/
-COPY server/internal/webentry/ ./internal/webentry/
-RUN --mount=type=cache,target=/root/.cache/go-build \
-    --mount=type=cache,target=/go/pkg/mod \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOTOOLCHAIN=local \
-    go build -mod=readonly -trimpath -o /out/web-entry ./cmd/web-entry
-
-FROM scratch AS frontend-runtime
-
-WORKDIR /apps
-
-# Keep HTTPS proxy targets and the existing TZ environment extension point
-# functional without carrying a production Linux package layer.
-COPY --from=web-entry-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=web-entry-builder /usr/share/zoneinfo/ /usr/share/zoneinfo/
-COPY --from=web-entry-builder --chown=65532:65532 /out/web-entry /apps/web-entry
-COPY --from=web-builder --chown=65532:65532 /src/public/ /apps/public/
-
-USER 65532:65532
-
-EXPOSE 3000
-
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD ["/apps/web-entry", "--healthcheck"]
-
-ENTRYPOINT ["/apps/web-entry"]
-
-# Preserve an explicit standalone Web-entry target for focused development and
-# reproducing the old frontend runtime. The application image remains the
-# final, implicit build target below.
-FROM frontend-runtime AS frontend
-
 FROM go-base AS unified-builder
 
 ARG BUILDARCH
