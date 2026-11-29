@@ -151,7 +151,6 @@ func TestResourcesServiceValidationAndDelegation(t *testing.T) {
 	podRepo := &resourcesTestPodRepo{containers: []*biz.Container{pod}}
 	nodeUC := biz.NewNodeUsecase(nodeRepo, log.DefaultLogger)
 	podUC := biz.NewPodUseCase(podRepo, log.DefaultLogger)
-	summaryUC := biz.NewSummaryUseCase(nodeRepo, podRepo, log.DefaultLogger)
 
 	snapDevices := []resourceview.Device{
 		{
@@ -183,7 +182,7 @@ func TestResourcesServiceValidationAndDelegation(t *testing.T) {
 		},
 		Devices: snapDevices,
 	}}, nil)
-	nodeSvc := NewNodeService(nodeUC, podUC, summaryUC, snapSource)
+	nodeSvc := NewNodeService(nodeUC, podUC, snapSource)
 	cardSvc := NewCardService(nodeUC, podUC, snapSource)
 	ctrSvc := NewContainerService(nodeUC, podUC)
 	workloadSvc := NewWorkloadService(ctrSvc, biz.NewSchedulingUsecase(resourcesTestSchedulingRepo{}))
@@ -419,13 +418,6 @@ func TestGlobalAuditFixesForCardsAndReservations(t *testing.T) {
 			ContainerDevices: biz.ContainerDevices{{UUID: "NPU-0", Usedcores: 50, Usedmem: 4096}},
 		},
 	}}, log.NewStdLogger(io.Discard))
-	sumUC := biz.NewSummaryUseCase(
-		&resourcesTestNodeRepo{devices: []*biz.DeviceInfo{npuA, npuB}},
-		&resourcesTestPodRepo{containers: []*biz.Container{
-			{Name: "ctr-a", PodUID: "pod-a", NodeName: "node-a", NodeUID: "uid-a", ContainerDevices: biz.ContainerDevices{{UUID: "NPU-0", Usedcores: 50, Usedmem: 4096}}},
-		}},
-		log.NewStdLogger(io.Discard),
-	)
 	q := func(v, unit string) resourceview.Quantity {
 		qty := resource.MustParse(v)
 		return resourceview.Quantity{
@@ -444,7 +436,7 @@ func TestGlobalAuditFixesForCardsAndReservations(t *testing.T) {
 			},
 		},
 	))
-	nodeSvc := NewNodeService(nodeUC, podUC, sumUC, nil)
+	nodeSvc := NewNodeService(nodeUC, podUC, nil)
 
 	// C3: unscoped list must keep node-a NPU-0 separate from node-b NPU-0, and include DCU RegistrationId (C4).
 	listReply, err := cardSvc.GetAllGPUs(context.Background(), &pb.GetAllGpusReq{})

@@ -2,31 +2,9 @@ syntax = "proto3";
 
 package api.v1;
 
-import "google/api/annotations.proto";
 import "api/v1/scheduling_types.proto";
-import "protoc-gen-openapiv2/options/annotations.proto";
 
 option go_package = "vgpu/api/v1;v1";
-
-service Container {
-  rpc GetAllContainers (GetAllContainersReq) returns (ContainersReply) {
-    option (google.api.http) = {
-      post: "/v1/containers"
-      body: "*"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "List workloads";
-    };
-  }
-  rpc GetContainer (GetContainerReq) returns (ContainerReply) {
-    option (google.api.http) = {
-      get: "/v1/container"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Get workload details";
-    };
-  }
-}
 
 message GetAllContainersReq {
   message Filters {

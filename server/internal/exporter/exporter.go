@@ -924,11 +924,6 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 	return s.currentRefreshError()
 }
 
-func (s *MetricsGenerator) queryInstantVal(ctx context.Context, query string) (float32, error) {
-	val, _, err := s.queryInstantValWithPresence(ctx, query)
-	return val, err
-}
-
 func (s *MetricsGenerator) queryInstant(ctx context.Context, query string) (*pb.InstantResponse, error) {
 	res, err := s.monitorService.QueryInstant(ctx, &pb.QueryInstantRequest{Query: query})
 	if err != nil {
@@ -1330,19 +1325,4 @@ func (s *MetricsGenerator) queryDeviceAdditional(ctx context.Context, nodeName, 
 		return info, nil
 	}
 	return nil, errNoMetricData
-}
-
-func (s *MetricsGenerator) systemComponentHealth(ctx context.Context, componentType, componentName string) (float32, error) {
-	query := ""
-	switch componentType {
-	case biz.ComponentTypeDeployment:
-		query = fmt.Sprintf("ALERTS{alertname=\"KubeDeploymentReplicasMismatch\",deployment=\"%s\"} ", componentName)
-	case biz.ComponentTypeStatefulSet:
-		query = fmt.Sprintf("ALERTS{alertname=\"KubeStatefulSetReplicasMismatch\", statefulset=\"%s\"}", componentName)
-	case biz.ComponentTypeDaemonSet:
-		query = fmt.Sprintf("(kube_daemonset_status_desired_number_scheduled{daemonset=\"%s\"} > kube_daemonset_status_number_available{daemonset=\"%s\"})", componentName, componentName)
-	default:
-		return 0, errors.New("componentType not exists")
-	}
-	return s.queryInstantVal(ctx, query)
 }

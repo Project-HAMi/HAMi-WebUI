@@ -9,7 +9,6 @@ import (
 )
 
 type DeviceConfigService struct {
-	pb.UnimplementedDeviceConfigServer
 	catalog devicecatalog.Source
 }
 

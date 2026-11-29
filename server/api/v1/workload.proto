@@ -2,16 +2,9 @@ syntax = "proto3";
 
 package api.v1;
 
-import "google/api/annotations.proto";
 import "api/v1/container.proto";
 
 option go_package = "vgpu/api/v1;v1";
-
-service Workload {
-  rpc ListWorkloads (ListWorkloadsRequest) returns (WorkloadsReply) {
-    option (google.api.http) = { post: "/v1/workloads" body: "*" };
-  }
-}
 
 message ListWorkloadsRequest {
   message Filters {

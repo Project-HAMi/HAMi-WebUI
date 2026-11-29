@@ -265,11 +265,11 @@ func newAboutService(t *testing.T, address string, nodes []*biz.Node) *AboutServ
 func getAbout(t *testing.T, service *AboutService) *pb.AboutReply {
 	t.Helper()
 	server := kratoshttp.NewServer()
-	pb.RegisterAboutHTTPServer(server, service)
+	pb.RegisterResourcesHTTPServer(server, NewResourcesService(nil, nil, nil, nil, nil, nil, service))
 	response := httptest.NewRecorder()
-	server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/about", nil).WithContext(context.Background()))
+	server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/about", nil).WithContext(context.Background()))
 	if response.Code != http.StatusOK {
-		t.Fatalf("GET /v1/about = %d: %s", response.Code, response.Body)
+		t.Fatalf("GET /api/v1/about = %d: %s", response.Code, response.Body)
 	}
 	var fields map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &fields); err != nil {

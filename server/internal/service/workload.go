@@ -22,7 +22,6 @@ const (
 var workloadStatusFilters = []string{workloadStatusPending, biz.ContainerStatusWaiting, biz.ContainerStatusSuccess, "abnormal"}
 
 type WorkloadService struct {
-	pb.UnimplementedWorkloadServer
 	containers *ContainerService
 	scheduling *biz.SchedulingUsecase
 }

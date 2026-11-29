@@ -36,7 +36,6 @@ func TestRequestsTreatMissingFiltersAsEmpty(t *testing.T) {
 	nodes := NewNodeService(
 		nodeUsecase,
 		podUsecase,
-		biz.NewSummaryUseCase(nodeRepo, podRepo, log.DefaultLogger),
 		nil,
 	)
 	cards := NewCardService(nodeUsecase, podUsecase, nil)
@@ -46,13 +45,6 @@ func TestRequestsTreatMissingFiltersAsEmpty(t *testing.T) {
 		name   string
 		invoke func() error
 	}{
-		{
-			name: "summary",
-			invoke: func() error {
-				_, err := nodes.GetSummary(context.Background(), &pb.GetSummaryReq{})
-				return err
-			},
-		},
 		{
 			name: "nodes",
 			invoke: func() error {
@@ -64,13 +56,6 @@ func TestRequestsTreatMissingFiltersAsEmpty(t *testing.T) {
 			name: "cards",
 			invoke: func() error {
 				_, err := cards.GetAllGPUs(context.Background(), &pb.GetAllGpusReq{})
-				return err
-			},
-		},
-		{
-			name: "card types",
-			invoke: func() error {
-				_, err := cards.GetAllGPUTypes(context.Background(), &pb.GetAllGpusReq{})
 				return err
 			},
 		},

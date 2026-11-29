@@ -38,8 +38,7 @@ func TestAllocationCapacityUsesDeterministicPhysicalCoreBaseline(t *testing.T) {
 	podRepo := &capacityTestPodRepo{}
 	nodeUsecase := biz.NewNodeUsecase(nodeRepo, log.DefaultLogger)
 	podUsecase := biz.NewPodUseCase(podRepo, log.DefaultLogger)
-	summaryUsecase := biz.NewSummaryUseCase(nodeRepo, podRepo, log.DefaultLogger)
-	nodeService := NewNodeService(nodeUsecase, podUsecase, summaryUsecase, nil)
+	nodeService := NewNodeService(nodeUsecase, podUsecase, nil)
 	cardService := NewCardService(nodeUsecase, podUsecase, nil)
 
 	nodes, err := nodeService.GetAllNodes(
@@ -78,23 +77,6 @@ func TestAllocationCapacityUsesDeterministicPhysicalCoreBaseline(t *testing.T) {
 		t.Fatalf("GetGPU: %v", err)
 	}
 	assertCapacity(t, "card detail", card.CoreTotal, card.MemoryTotal, 100, 32768)
-
-	summary, err := nodeService.GetSummary(context.Background(), &pb.GetSummaryReq{})
-	if err != nil {
-		t.Fatalf("GetSummary: %v", err)
-	}
-	assertCapacity(t, "summary", summary.CoreTotal, summary.MemoryTotal, 200, 98304)
-	if summary.GpuCount != 2 || summary.NodeCount != 1 || summary.VgpuTotal != 3 {
-		t.Fatalf("summary counts = gpu:%d node:%d vgpu:%d, want 2/1/3", summary.GpuCount, summary.NodeCount, summary.VgpuTotal)
-	}
-
-	filteredSummary, err := nodeService.GetSummary(context.Background(), &pb.GetSummaryReq{
-		Filters: &pb.GetSummaryReq_Filters{DeviceId: "GPU-1"},
-	})
-	if err != nil {
-		t.Fatalf("GetSummary filtered by device: %v", err)
-	}
-	assertCapacity(t, "filtered summary", filteredSummary.CoreTotal, filteredSummary.MemoryTotal, 100, 65536)
 }
 
 func assertCapacity(t *testing.T, scope string, core, memory, wantCore, wantMemory int32) {
@@ -203,8 +185,7 @@ func TestGetGPUValidationNotFoundAndLargeScaleAggregation(t *testing.T) {
 	podRepo := &capacityTestPodRepo{containers: containers}
 	nodeUsecase := biz.NewNodeUsecase(nodeRepo, log.DefaultLogger)
 	podUsecase := biz.NewPodUseCase(podRepo, log.DefaultLogger)
-	summaryUsecase := biz.NewSummaryUseCase(nodeRepo, podRepo, log.DefaultLogger)
-	nodeService := NewNodeService(nodeUsecase, podUsecase, summaryUsecase, nil)
+	nodeService := NewNodeService(nodeUsecase, podUsecase, nil)
 	cardService := NewCardService(nodeUsecase, podUsecase, nil)
 
 	if _, err := cardService.GetGPU(context.Background(), &pb.GetGpuReq{Uid: "   "}); kratoserrors.FromError(err).GetCode() != 400 {
@@ -214,7 +195,7 @@ func TestGetGPUValidationNotFoundAndLargeScaleAggregation(t *testing.T) {
 		t.Fatalf("expected 404 RESOURCE_GPU_NOT_FOUND, got %v", err)
 	}
 
-	// Verify server-side aggregation beyond 100 containers across GetGPU, GetAllGPUs, GetGPUSummary, and GetAllNodes.
+	// Verify server-side aggregation beyond 100 containers across GetGPU, GetAllGPUs, and GetAllNodes.
 	gpu, err := cardService.GetGPU(context.Background(), &pb.GetGpuReq{Uid: "GPU-LARGE"})
 	if err != nil || gpu.VgpuUsed != 150 || gpu.CoreUsed != 150 || gpu.MemoryUsed != 150*256 {
 		t.Fatalf("GetGPU large aggregation mismatch: err=%v gpu=%+v", err, gpu)
@@ -222,10 +203,6 @@ func TestGetGPUValidationNotFoundAndLargeScaleAggregation(t *testing.T) {
 	gpus, err := cardService.GetAllGPUs(context.Background(), &pb.GetAllGpusReq{})
 	if err != nil || len(gpus.List) != 1 || gpus.List[0].VgpuUsed != 150 || gpus.List[0].CoreUsed != 150 || gpus.List[0].MemoryUsed != 150*256 {
 		t.Fatalf("GetAllGPUs large aggregation mismatch: err=%v list=%+v", err, gpus)
-	}
-	summary, err := nodeService.GetSummary(context.Background(), &pb.GetSummaryReq{})
-	if err != nil || summary.VgpuUsed != 150 || summary.CoreUsed != 150 || summary.MemoryUsed != 150*256 {
-		t.Fatalf("GetSummary large aggregation mismatch: err=%v summary=%+v", err, summary)
 	}
 	nodes, err := nodeService.GetAllNodes(context.Background(), &pb.GetAllNodesReq{})
 	if err != nil || len(nodes.List) != 1 || nodes.List[0].GetVgpuUsed() != 150 || nodes.List[0].GetCoreUsed() != 150 || nodes.List[0].GetMemoryUsed() != 150*256 {

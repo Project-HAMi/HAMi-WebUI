@@ -11,41 +11,49 @@ import (
 
 func TestPublicOperationSummaries(t *testing.T) {
 	want := map[protoreflect.FullName]string{
-		"api.v1.Card.GetAllGPUs":            "List accelerators",
-		"api.v1.Card.GetAllGPUTypes":        "List accelerator types",
-		"api.v1.Card.GetGPU":                "Get accelerator details",
-		"api.v1.Container.GetAllContainers": "List workloads",
-		"api.v1.Container.GetContainer":     "Get workload details",
-		"api.v1.Node.GetSummary":            "Get cluster resource summary",
-		"api.v1.Node.GetAllNodes":           "List nodes",
-		"api.v1.Node.GetNode":               "Get node details",
-		"api.v1.Monitor.QueryRange":         "Query range vector",
-		"api.v1.Monitor.QueryInstant":       "Query instant vector",
-		"api.v1.Monitor.Summary":            "Get resource usage summary",
+		"api.v1.Resources.ListNodes":            "List nodes",
+		"api.v1.Resources.GetNode":              "Get node details",
+		"api.v1.Resources.ListNodeContainers":   "List node containers",
+		"api.v1.Resources.ListDevices":          "List accelerators",
+		"api.v1.Resources.GetDevice":            "Get accelerator details",
+		"api.v1.Resources.ListContainers":       "List containers",
+		"api.v1.Resources.GetContainerRankings": "Get container allocation rankings",
+		"api.v1.Resources.GetContainer":         "Get container details",
+		"api.v1.Resources.GetSchedulingPod":     "Get pod scheduling diagnostics",
+		"api.v1.Resources.GetDeviceConfig":      "Read the HAMi device configuration WebUI uses",
+		"api.v1.Resources.GetAbout":             "Read the WebUI build and the versions of the components it depends on",
 	}
 
-	files := []protoreflect.FileDescriptor{
+	dtoOnlyFiles := []protoreflect.FileDescriptor{
+		File_api_v1_about_proto,
 		File_api_v1_card_proto,
 		File_api_v1_container_proto,
-		File_api_v1_node_proto,
+		File_api_v1_device_config_proto,
 		File_api_v1_monitor_proto,
+		File_api_v1_node_proto,
+		File_api_v1_scheduling_proto,
+		File_api_v1_workload_proto,
+	}
+	for _, file := range dtoOnlyFiles {
+		if got := file.Services().Len(); got != 0 {
+			t.Errorf("%s defines %d service(s), want 0 legacy services", file.Path(), got)
+		}
 	}
 
-	for _, file := range files {
-		services := file.Services()
-		for serviceIndex := 0; serviceIndex < services.Len(); serviceIndex++ {
-			methods := services.Get(serviceIndex).Methods()
-			for methodIndex := 0; methodIndex < methods.Len(); methodIndex++ {
-				method := methods.Get(methodIndex)
-				wantSummary, ok := want[method.FullName()]
-				if !ok {
-					continue
-				}
-				if got := openAPISummary(t, method); got != wantSummary {
-					t.Errorf("%s summary = %q, want %q", method.FullName(), got, wantSummary)
-				}
-				delete(want, method.FullName())
+	services := File_api_v1_resources_proto.Services()
+	for serviceIndex := 0; serviceIndex < services.Len(); serviceIndex++ {
+		methods := services.Get(serviceIndex).Methods()
+		for methodIndex := 0; methodIndex < methods.Len(); methodIndex++ {
+			method := methods.Get(methodIndex)
+			wantSummary, ok := want[method.FullName()]
+			if !ok {
+				t.Errorf("unexpected method %s without checked summary", method.FullName())
+				continue
 			}
+			if got := openAPISummary(t, method); got != wantSummary {
+				t.Errorf("%s summary = %q, want %q", method.FullName(), got, wantSummary)
+			}
+			delete(want, method.FullName())
 		}
 	}
 

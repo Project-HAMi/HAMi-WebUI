@@ -77,6 +77,7 @@ check-proto-tools:
 
 .PHONY: generate-proto
 generate-proto: check-proto-tools
+	find api -type f \( -name '*_grpc.pb.go' -o -name '*_http.pb.go' \) -delete
 	kratos proto client .
 
 .PHONY: generate-wire

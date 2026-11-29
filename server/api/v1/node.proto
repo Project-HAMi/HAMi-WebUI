@@ -2,63 +2,9 @@ syntax = "proto3";
 
 package api.v1;
 
-import "google/api/annotations.proto";
 import "api/observability/v1/common.proto";
-import "protoc-gen-openapiv2/options/annotations.proto";
 
 option go_package = "vgpu/api/v1;v1";
-
-service Node {
-  rpc GetSummary (GetSummaryReq) returns (DeviceSummaryReply) {
-    option (google.api.http) = {
-      post: "/v1/summary"
-      body: "*"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Get cluster resource summary";
-    };
-  }
-
-  rpc GetAllNodes (GetAllNodesReq) returns (NodesReply) {
-    option (google.api.http) = {
-      post: "/v1/nodes"
-      body: "*"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "List nodes";
-    };
-  }
-
-  rpc GetNode (GetNodeReq) returns (NodeReply) {
-    option (google.api.http) = {
-      get: "/v1/node"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Get node details";
-    };
-  }
-}
-
-message GetSummaryReq {
-  message Filters {
-    string type = 1;
-    string node_uid = 2;
-    string device_id = 3;
-  }
-  Filters filters = 1;
-}
-
-message DeviceSummaryReply {
-  int32 vgpu_used = 1;
-  int32 vgpu_total = 2;
-  int32 core_used = 3;
-  int32 core_total = 4;
-  int32 memory_used = 5;
-  int32 memory_total = 6;
-  int32 gpu_count = 7;
-  int32 node_count = 8;
-  optional bool core_used_known = 9;
-}
 
 message GetAllNodesReq {
   message Filters {

@@ -8,7 +8,6 @@ import (
 )
 
 type SchedulingService struct {
-	pb.UnimplementedSchedulingServer
 	scheduling *biz.SchedulingUsecase
 }
 
