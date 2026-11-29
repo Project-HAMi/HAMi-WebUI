@@ -83,66 +83,6 @@ func TestGetAllContainersOrderIsIndependentOfRepositoryOrder(t *testing.T) {
 	}
 }
 
-func TestGetAllGPUTypesOrderIsIndependentOfRepositoryOrder(t *testing.T) {
-	devices := []*biz.DeviceInfo{
-		{Type: "NVIDIA-H100", Provider: biz.NvidiaGPUDevice},
-		{Type: "NVIDIA-A10", Provider: biz.NvidiaGPUDevice},
-		{Type: "Ascend-910B", Provider: biz.AscendGPUDevice},
-		{Type: "DCU-K100", Provider: biz.HygonGPUDevice},
-		{Type: "HCU-K100_AI", Provider: biz.HygonHCUDevice},
-		{Type: "NVIDIA-A10", Provider: biz.NvidiaGPUDevice},
-	}
-	repo := &capacityTestNodeRepo{}
-	service := NewCardService(biz.NewNodeUsecase(repo, log.DefaultLogger), nil, nil)
-	tests := []struct {
-		name    string
-		filters *pb.GetAllGpusReq_Filters
-		want    []string
-	}{
-		{name: "all unique types", want: []string{"Ascend-910B", "DCU-K100", "HCU-K100_AI", "NVIDIA-A10", "NVIDIA-H100"}},
-		{
-			name:    "HCU provider retains concrete model identity for the browser",
-			filters: &pb.GetAllGpusReq_Filters{Provider: biz.HygonHCUDevice},
-			want:    []string{"HCU-K100_AI"},
-		},
-		{
-			name:    "legacy DCU provider remains selectable",
-			filters: &pb.GetAllGpusReq_Filters{Provider: biz.HygonGPUDevice},
-			want:    []string{"DCU-K100"},
-		},
-		{
-			name:    "provider filter retains the matching subset order",
-			filters: &pb.GetAllGpusReq_Filters{Provider: biz.NvidiaGPUDevice},
-			want:    []string{"NVIDIA-A10", "NVIDIA-H100"},
-		},
-		{
-			name:    "no matching provider",
-			filters: &pb.GetAllGpusReq_Filters{Provider: "missing-provider"},
-			want:    []string{},
-		},
-	}
-	for inputName, input := range listOrderInputs(devices) {
-		t.Run(inputName, func(t *testing.T) {
-			repo.devices = input
-			for _, tt := range tests {
-				t.Run(tt.name, func(t *testing.T) {
-					reply, err := service.GetAllGPUTypes(context.Background(), &pb.GetAllGpusReq{Filters: tt.filters})
-					if err != nil {
-						t.Fatalf("GetAllGPUTypes: %v", err)
-					}
-					got := make([]string, 0, len(reply.List))
-					for _, item := range reply.List {
-						got = append(got, item.Type)
-					}
-					if !slices.Equal(got, tt.want) {
-						t.Fatalf("GPU type order = %v, want %v", got, tt.want)
-					}
-				})
-			}
-		})
-	}
-}
-
 func listOrderInputs[T any](items []T) map[string][]T {
 	reversed := slices.Clone(items)
 	slices.Reverse(reversed)

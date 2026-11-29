@@ -7,7 +7,6 @@ import (
 
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
 	"github.com/gookit/goutil/arrutil"
-	"github.com/jinzhu/copier"
 	"google.golang.org/protobuf/proto"
 
 	pb "vgpu/api/v1"
@@ -16,32 +15,17 @@ import (
 )
 
 type NodeService struct {
-	pb.UnimplementedNodeServer
-
-	uc      *biz.NodeUsecase
-	pod     *biz.PodUseCase
-	summary *biz.SummaryUseCase
-	source  resourceview.SnapshotSource
+	uc     *biz.NodeUsecase
+	pod    *biz.PodUseCase
+	source resourceview.SnapshotSource
 }
 
-func NewNodeService(uc *biz.NodeUsecase, pod *biz.PodUseCase, summary *biz.SummaryUseCase, source *resourceview.ObservedSnapshotSource) *NodeService {
+func NewNodeService(uc *biz.NodeUsecase, pod *biz.PodUseCase, source *resourceview.ObservedSnapshotSource) *NodeService {
 	var snapSource resourceview.SnapshotSource
 	if source != nil {
 		snapSource = source
 	}
-	return &NodeService{uc: uc, pod: pod, summary: summary, source: snapSource}
-}
-
-func (s *NodeService) GetSummary(ctx context.Context, req *pb.GetSummaryReq) (*pb.DeviceSummaryReply, error) {
-	filters := req.GetFilters()
-	if filters == nil {
-		filters = &pb.GetSummaryReq_Filters{}
-	}
-	var res = &pb.DeviceSummaryReply{}
-	t, err := s.summary.GetGPUSummary(ctx, filters.DeviceId, filters.NodeUid, filters.Type)
-	copier.Copy(&res, &t)
-	res.CoreUsedKnown = &t.CoreUsedKnown
-	return res, err
+	return &NodeService{uc: uc, pod: pod, source: snapSource}
 }
 
 func (s *NodeService) GetAllNodes(ctx context.Context, req *pb.GetAllNodesReq) (*pb.NodesReply, error) {

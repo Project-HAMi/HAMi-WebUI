@@ -8,7 +8,6 @@ import (
 var ProviderSet = wire.NewSet(
 	NewNodeUsecase,
 	NewPodUseCase,
-	NewSummaryUseCase,
 	NewSchedulingUsecase,
 )
 
@@ -29,10 +28,6 @@ const (
 	ContainerStatusNotReady    = "not_ready"
 	ContainerStatusError       = "error"
 	ContainerStatusTerminating = "terminating"
-
-	ComponentTypeDeployment  = "deployment"
-	ComponentTypeStatefulSet = "statefulset"
-	ComponentTypeDaemonSet   = "daemonset"
 )
 
 type ContainerDevice struct {

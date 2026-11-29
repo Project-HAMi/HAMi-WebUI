@@ -2,21 +2,7 @@ syntax = "proto3";
 
 package api.v1;
 
-import "google/api/annotations.proto";
-import "protoc-gen-openapiv2/options/annotations.proto";
-
 option go_package = "vgpu/api/v1;v1";
-
-service DeviceConfig {
-  rpc GetDeviceConfig (GetDeviceConfigReq) returns (DeviceConfigReply) {
-    option (google.api.http) = {
-      get: "/v1/device-config"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Read the HAMi device configuration WebUI uses";
-    };
-  }
-}
 
 message GetDeviceConfigReq {}
 

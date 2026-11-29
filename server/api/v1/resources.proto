@@ -3,6 +3,7 @@ syntax = "proto3";
 package api.v1;
 
 import "google/api/annotations.proto";
+import "protoc-gen-openapiv2/options/annotations.proto";
 import "api/v1/about.proto";
 import "api/v1/card.proto";
 import "api/v1/container.proto";
@@ -16,46 +17,79 @@ option go_package = "vgpu/api/v1;v1";
 service Resources {
   rpc ListNodes (ListNodesRequest) returns (NodesReply) {
     option (google.api.http) = { get: "/api/v1/nodes" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List nodes";
+    };
   }
 
   rpc GetNode (GetResourceNodeRequest) returns (NodeReply) {
     option (google.api.http) = { get: "/api/v1/nodes/{uid}" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get node details";
+    };
   }
 
   rpc ListNodeContainers (ListNodeContainersRequest) returns (ContainersReply) {
     option (google.api.http) = { get: "/api/v1/nodes/{uid}/containers" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List node containers";
+    };
   }
 
   rpc ListDevices (ListDevicesRequest) returns (GPUsReply) {
     option (google.api.http) = { get: "/api/v1/devices" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List accelerators";
+    };
   }
 
   rpc GetDevice (GetDeviceRequest) returns (GPUReply) {
     option (google.api.http) = { get: "/api/v1/device" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get accelerator details";
+    };
   }
 
   rpc ListContainers (ListContainersRequest) returns (WorkloadsReply) {
     option (google.api.http) = { get: "/api/v1/containers" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List containers";
+    };
   }
 
   rpc GetContainerRankings (GetContainerRankingsRequest) returns (WorkloadRankingsReply) {
     option (google.api.http) = { get: "/api/v1/containers/rankings" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get container allocation rankings";
+    };
   }
 
   rpc GetContainer (GetResourceContainerRequest) returns (ContainerReply) {
     option (google.api.http) = { get: "/api/v1/containers/{pod_uid}/{container}" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get container details";
+    };
   }
 
   rpc GetSchedulingPod (GetResourceSchedulingPodRequest) returns (SchedulingPodReply) {
     option (google.api.http) = { get: "/api/v1/scheduling/pods/{namespace}/{name}" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get pod scheduling diagnostics";
+    };
   }
 
   rpc GetDeviceConfig (GetDeviceConfigReq) returns (DeviceConfigReply) {
     option (google.api.http) = { get: "/api/v1/device-config" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Read the HAMi device configuration WebUI uses";
+    };
   }
 
   rpc GetAbout (GetAboutReq) returns (AboutReply) {
     option (google.api.http) = { get: "/api/v1/about" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Read the WebUI build and the versions of the components it depends on";
+    };
   }
 }
 

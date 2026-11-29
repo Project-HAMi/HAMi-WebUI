@@ -64,15 +64,11 @@ func TestUnconfiguredDevicesAddNoSchedulableCapacity(t *testing.T) {
 	}}}}
 	nodeUsecase := biz.NewNodeUsecase(nodeRepo, log.DefaultLogger)
 	podUsecase := biz.NewPodUseCase(podRepo, log.DefaultLogger)
-	nodes := NewNodeService(nodeUsecase, podUsecase, biz.NewSummaryUseCase(nodeRepo, podRepo, log.DefaultLogger), nil)
+	nodes := NewNodeService(nodeUsecase, podUsecase, nil)
 
 	node, err := nodes.GetNode(context.Background(), &pb.GetNodeReq{Uid: "node-uid-a"})
 	if err != nil || node.GetVgpuTotal() != 4 || node.GetMemoryTotal() != 65536 || node.GetVgpuUsed() != 1 || node.GetMemoryUsed() != 16384 {
 		t.Fatalf("node totals = %+v, %v", node, err)
-	}
-	summary, err := nodes.GetSummary(context.Background(), &pb.GetSummaryReq{})
-	if err != nil || summary.VgpuTotal != 4 || summary.MemoryTotal != 65536 || summary.VgpuUsed != 1 || summary.MemoryUsed != 16384 || summary.GpuCount != 2 {
-		t.Fatalf("summary = %+v, %v", summary, err)
 	}
 	cards, err := NewCardService(nodeUsecase, podUsecase, nil).GetAllGPUs(context.Background(), &pb.GetAllGpusReq{})
 	if err != nil || len(cards.List) != 2 || cards.List[0].Unconfigured || !cards.List[1].Unconfigured || cards.List[0].Vendor != "Ascend" {

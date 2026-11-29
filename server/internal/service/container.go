@@ -54,8 +54,6 @@ func containerStatusDetailReply(detail *biz.ContainerStatusDetail) *pb.Container
 }
 
 type ContainerService struct {
-	pb.UnimplementedContainerServer
-
 	node *biz.NodeUsecase
 	pod  *biz.PodUseCase
 }

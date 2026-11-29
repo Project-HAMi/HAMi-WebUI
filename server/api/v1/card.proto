@@ -2,41 +2,7 @@ syntax = "proto3";
 
 package api.v1;
 
-import "google/api/annotations.proto";
-import "protoc-gen-openapiv2/options/annotations.proto";
-
 option go_package = "vgpu/api/v1;v1";
-
-service Card {
-  rpc GetAllGPUs (GetAllGpusReq) returns (GPUsReply) {
-    option (google.api.http) = {
-      post: "/v1/gpus"
-      body: "*"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "List accelerators";
-    };
-  }
-
-  rpc GetAllGPUTypes (GetAllGpusReq) returns (GPUsReply) {
-    option (google.api.http) = {
-      post: "/v1/gpu-types"
-      body: "*"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "List accelerator types";
-    };
-  }
-
-  rpc GetGPU (GetGpuReq) returns (GPUReply) {
-    option (google.api.http) = {
-      get: "/v1/gpu"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Get accelerator details";
-    };
-  }
-}
 
 message GetGpuReq {
   string uid = 1;

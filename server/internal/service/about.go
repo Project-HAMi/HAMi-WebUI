@@ -42,7 +42,6 @@ var supportedHAMiMinors = []string{"2.10", "2.11"}
 var hamiReleaseVersion = regexp.MustCompile(`^v?(\d+)\.(\d+)\.\d+$`)
 
 type AboutService struct {
-	pb.UnimplementedAboutServer
 	snapshots   singleflight.Group
 	promClient  *prom.Client
 	nodeUsecase *biz.NodeUsecase

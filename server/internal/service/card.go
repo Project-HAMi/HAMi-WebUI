@@ -16,8 +16,6 @@ import (
 )
 
 type CardService struct {
-	pb.UnimplementedCardServer
-
 	node      *biz.NodeUsecase
 	pod       *biz.PodUseCase
 	source    resourceview.SnapshotSource
@@ -129,39 +127,6 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 
 	sort.SliceStable(res.List, func(i, j int) bool {
 		return res.List[i].Uuid < res.List[j].Uuid
-	})
-	return res, nil
-}
-
-func (s *CardService) GetAllGPUTypes(ctx context.Context, req *pb.GetAllGpusReq) (*pb.GPUsReply, error) {
-	deviceInfos, err := s.node.ListAllDevices(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var res = &pb.GPUsReply{List: []*pb.GPUReply{}}
-	seenTypes := make(map[string]struct{})
-
-	filters := req.GetFilters()
-	if filters == nil {
-		filters = &pb.GetAllGpusReq_Filters{}
-	}
-	provider := strings.Trim(filters.Provider, " ")
-	for _, device := range deviceInfos {
-		if provider != "" && provider != device.Provider {
-			continue
-		}
-
-		if _, exists := seenTypes[device.Type]; !exists {
-			seenTypes[device.Type] = struct{}{}
-			gpu := &pb.GPUReply{}
-			gpu.Type = device.Type
-			res.List = append(res.List, gpu)
-		}
-	}
-
-	sort.Slice(res.List, func(i, j int) bool {
-		return res.List[i].Type < res.List[j].Type
 	})
 	return res, nil
 }

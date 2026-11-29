@@ -330,10 +330,9 @@ func newGoldenHTTPHandler(empty bool) (nethttp.Handler, func()) {
 
 	nodeUC := biz.NewNodeUsecase(nodeRepo, logger)
 	podUC := biz.NewPodUseCase(podRepo, logger)
-	summaryUC := biz.NewSummaryUseCase(nodeRepo, podRepo, logger)
 	schedUC := biz.NewSchedulingUsecase(goldenSchedulingRepo{at: at})
 	snapSource := resourceview.WithObservations(goldenSnapshotSource{snapshot: snap}, obs)
-	nodeSvc := service.NewNodeService(nodeUC, podUC, summaryUC, snapSource)
+	nodeSvc := service.NewNodeService(nodeUC, podUC, snapSource)
 	ctrSvc := service.NewContainerService(nodeUC, podUC)
 	schedSvc := service.NewSchedulingService(schedUC)
 	deviceConfigSvc := service.NewDeviceConfigService(devicecatalog.Static{
