@@ -83,11 +83,12 @@ updates:
     labels:
       - dependencies
       - kind/cleanup
-    # Dockerfile toolchain versions must stay aligned with .node-version and
-    # package.json, so image updates need a coordinated maintainer PR.
+    # Dockerfile toolchain versions must stay aligned with .node-version,
+    # package.json, and server/.go-version, so image updates need a coordinated
+    # maintainer PR.
     open-pull-requests-limit: 0
 
-  - package-ecosystem: docker
+  - package-ecosystem: gomod
     directory: "/server"
     schedule:
       interval: weekly
@@ -95,6 +96,6 @@ updates:
     labels:
       - dependencies
       - kind/cleanup
-    # Dockerfile toolchain versions must stay aligned with server/.go-version,
-    # so image updates need a coordinated maintainer PR.
+    # Coordinate routine Go module bumps (such as k8s.io/* and kratos) in
+    # dedicated maintainer PRs; this still allows Dependabot security updates.
     open-pull-requests-limit: 0
