@@ -157,7 +157,7 @@ export default {
     searchKeyword: '搜索关键词',
   },
   about: {
-    sources: { vendor: '按设备厂商筛选', all: '全部厂商', plugins: '设备插件', exporters: '指标采集器', ready: '{ready}/{pods} Pod 就绪', up: '{ready}/{pods} 目标可采集', unidentifiedTargets: '无法确认这些目标对应的采集器', noMatch: '未发现匹配组件', unavailable: '未取得组件清单', connection: '连接状态', collapse: '收起', more: '再看 {count} 个', ascend: '昇腾', metax: '沐曦', hygon: '海光', mlu: '寒武纪' },
+    sources: { vendor: '按设备厂商筛选', scrollPrev: '向左滚动厂商标签', scrollNext: '向右滚动厂商标签', all: '全部厂商', plugins: '设备插件', exporters: '指标采集器', ready: '{ready}/{pods} Pod 就绪', up: '{ready}/{pods} 目标可采集', unidentifiedTargets: '无法确认这些目标对应的采集器', noMatch: '未发现匹配组件', unavailable: '未取得组件清单', connection: '连接状态', collapse: '收起', more: '再看 {count} 个', ascend: '昇腾', metax: '沐曦', hygon: '海光', mlu: '寒武纪' },
     topology: {
       viewReason: '查看原因',
       versionNotice: { unavailable: '未能读取 HAMi 版本', missing: '尚未发现 HAMi 版本', mixed: 'HAMi 版本不一致', unsupported: 'HAMi 版本不在支持范围内', unattributed: '部分 HAMi 版本来源未确认' },

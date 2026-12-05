@@ -1325,6 +1325,84 @@ test('Escape dismisses the full version before closing the About dialog', async(
   }
 })
 
+test('About panel vendor tabs show left and right scroll arrows when overflowing and scroll cleanly', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: 'en-US' })
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.route('**/api/v1/about', route => route.fulfill({
+      json: { checkedAt: '2026-11-17T12:00:00Z', kubernetesVersion: 'v1.31.0' },
+    }))
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await page.locator('.side-about').click()
+    await page.locator('.environment-sources').waitFor()
+
+    const prevBtn = page.getByRole('button', { name: 'Scroll vendor tabs left', exact: true })
+    const nextBtn = page.getByRole('button', { name: 'Scroll vendor tabs right', exact: true })
+    const tablist = page.locator('.environment-sources .source-tabs')
+    await prevBtn.waitFor()
+    await nextBtn.waitFor()
+
+    assert.equal(await prevBtn.isDisabled(), true, 'Left scroll arrow starts disabled at scrollLeft=0')
+    assert.equal(await nextBtn.isDisabled(), false, 'Right scroll arrow starts enabled when vendor tabs overflow')
+
+    // Click next arrow until the far right edge is reached.
+    for (let i = 0; i < 6 && !(await nextBtn.isDisabled()); i += 1) {
+      await nextBtn.click()
+      await waitUntil(async() => (await tablist.evaluate(el => el.scrollLeft)) > 0, 'Expected tablist to scroll right')
+    }
+    assert.equal(await nextBtn.isDisabled(), true, 'Right scroll arrow disables at the far right end')
+    assert.equal(await prevBtn.isDisabled(), false, 'Left scroll arrow enables after scrolling right')
+
+    // Last vendor tab is now visible and selectable inside the tablist bounds.
+    const lastTab = tablist.locator('[role="tab"]').last()
+    const visibility = await lastTab.evaluate((tab) => {
+      const parentRect = tab.parentElement.getBoundingClientRect()
+      const rect = tab.getBoundingClientRect()
+      return { left: rect.left, right: rect.right, parentLeft: parentRect.left, parentRight: parentRect.right }
+    })
+    assert.ok(visibility.left >= visibility.parentLeft - 1 && visibility.right <= visibility.parentRight + 1,
+      `Last vendor tab should sit cleanly inside tablist bounds: ${JSON.stringify(visibility)}`)
+    await lastTab.click()
+    assert.equal(await lastTab.getAttribute('aria-selected'), 'true')
+
+    // Pressing Enter on the left scroll arrow until scrollLeft=0 keeps keyboard focus inside the dialog.
+    await prevBtn.focus()
+    for (let i = 0; i < 6 && !(await prevBtn.isDisabled()); i += 1) {
+      await page.keyboard.press('Enter')
+    }
+    assert.equal(await prevBtn.isDisabled(), true, 'Left scroll arrow disables again at scrollLeft=0')
+    assert.equal(await nextBtn.isDisabled(), false, 'Right scroll arrow re-enables at scrollLeft=0')
+    assert.equal(
+      await page.evaluate(() => Boolean(document.activeElement?.closest('.about-dialog'))),
+      true,
+      'Keyboard focus must remain inside the About dialog after a scroll arrow disables',
+    )
+
+    // Keyboard End/Home from the first tab scrolls to both ends and keeps arrow state in sync.
+    const firstTab = tablist.locator('[role="tab"]').first()
+    await firstTab.click()
+    await firstTab.focus()
+    await page.keyboard.press('End')
+    await waitUntil(async() => await nextBtn.isDisabled(), 'End key should scroll to the last tab and disable right arrow')
+    assert.equal(await lastTab.getAttribute('aria-selected'), 'true')
+    await page.keyboard.press('Home')
+    await waitUntil(async() => await prevBtn.isDisabled(), 'Home key should scroll back to the first tab and disable left arrow')
+    assert.equal(await firstTab.getAttribute('aria-selected'), 'true')
+
+    // Chinese locale exposes localized scroll arrow aria-labels.
+    await page.keyboard.press('Escape')
+    await page.locator('.about-dialog').waitFor({ state: 'hidden' })
+    await page.getByRole('button', { name: '中文', exact: true }).click()
+    await page.locator('html[lang="zh-CN"]').waitFor()
+    await page.locator('.side-about').click()
+    await page.getByRole('button', { name: '向左滚动厂商标签', exact: true }).waitFor()
+    await page.getByRole('button', { name: '向右滚动厂商标签', exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
 test('browser language selects English without leaking active Chinese UI text', async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US' })
