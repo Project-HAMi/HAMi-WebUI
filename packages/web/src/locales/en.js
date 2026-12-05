@@ -158,7 +158,7 @@ export default {
     searchKeyword: 'Search keyword',
   },
   about: {
-    sources: { vendor: 'Filter by vendor', all: 'All vendors', plugins: 'Device plugins', exporters: 'Metric exporters', ready: '{ready}/{pods} pods ready', up: '{ready}/{pods} targets up', unidentifiedTargets: 'Could not identify the exporters for these targets', noMatch: 'No matching components', unavailable: 'Component inventory unavailable', connection: 'Connection', collapse: 'Show less', more: 'Show {count} more', ascend: 'Ascend', metax: 'MetaX', hygon: 'Hygon', mlu: 'Cambricon' },
+    sources: { vendor: 'Filter by vendor', scrollPrev: 'Scroll vendor tabs left', scrollNext: 'Scroll vendor tabs right', all: 'All vendors', plugins: 'Device plugins', exporters: 'Metric exporters', ready: '{ready}/{pods} pods ready', up: '{ready}/{pods} targets up', unidentifiedTargets: 'Could not identify the exporters for these targets', noMatch: 'No matching components', unavailable: 'Component inventory unavailable', connection: 'Connection', collapse: 'Show less', more: 'Show {count} more', ascend: 'Ascend', metax: 'MetaX', hygon: 'Hygon', mlu: 'Cambricon' },
     topology: {
       viewReason: 'View details',
       versionNotice: { unavailable: 'Could not read HAMi versions', missing: 'No HAMi version found', mixed: 'HAMi versions differ', unsupported: 'HAMi version outside support range', unattributed: 'Some HAMi version sources are unidentified' },

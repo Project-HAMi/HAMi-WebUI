@@ -1,29 +1,55 @@
 <template>
   <div ref="root" class="environment-sources">
-    <div
-      role="tablist"
-      :aria-label="t('about.sources.vendor')"
-      class="source-tabs"
-      @keydown="onTabKeydown"
-    >
+    <div ref="tabsBar" class="source-tabs-bar">
       <button
-        v-for="tab in tabs"
-        :key="tab"
-        :id="tabId(tab)"
+        v-if="hasOverflow"
+        ref="prevBtn"
         type="button"
-        role="tab"
-        :aria-selected="selected === tab"
-        :aria-controls="panelId"
-        :tabindex="selected === tab ? 0 : -1"
-        class="source-tab"
-        :class="{ 'is-active': selected === tab }"
-        @click="selected = tab"
+        class="source-tabs-nav source-tabs-nav--prev"
+        :disabled="!canScrollPrev"
+        :aria-label="t('about.sources.scrollPrev')"
+        @click="scrollTabs(-1)"
       >
-        <span class="vendor-tag">
-          <LayersIcon v-if="tab === 'cluster'" aria-hidden="true" />
-          <VendorMark v-else :vendor="tab" :size="15" />
-          {{ tab === 'cluster' ? t('catalog.cluster') : vendorName(tab) }}
-        </span>
+        <ChevronLeftIcon aria-hidden="true" />
+      </button>
+      <div
+        ref="tablist"
+        role="tablist"
+        :aria-label="t('about.sources.vendor')"
+        class="source-tabs"
+        @keydown="onTabKeydown"
+        @scroll="syncScrollBounds"
+      >
+        <button
+          v-for="tab in tabs"
+          :key="tab"
+          :id="tabId(tab)"
+          type="button"
+          role="tab"
+          :aria-selected="selected === tab"
+          :aria-controls="panelId"
+          :tabindex="selected === tab ? 0 : -1"
+          class="source-tab"
+          :class="{ 'is-active': selected === tab }"
+          @click="selectTab(tab, $event)"
+        >
+          <span class="vendor-tag">
+            <LayersIcon v-if="tab === 'cluster'" aria-hidden="true" />
+            <VendorMark v-else :vendor="tab" :size="15" />
+            {{ tab === 'cluster' ? t('catalog.cluster') : vendorName(tab) }}
+          </span>
+        </button>
+      </div>
+      <button
+        v-if="hasOverflow"
+        ref="nextBtn"
+        type="button"
+        class="source-tabs-nav source-tabs-nav--next"
+        :disabled="!canScrollNext"
+        :aria-label="t('about.sources.scrollNext')"
+        @click="scrollTabs(1)"
+      >
+        <ChevronRightIcon aria-hidden="true" />
       </button>
     </div>
     <div :id="panelId" role="tabpanel" :aria-labelledby="tabId(selected)">
@@ -91,9 +117,9 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, useId } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { ErrorCircleIcon, JumpIcon, LayersIcon } from 'tdesign-icons-vue-next';
+import { ChevronLeftIcon, ChevronRightIcon, ErrorCircleIcon, JumpIcon, LayersIcon } from 'tdesign-icons-vue-next';
 import VersionTag from './VersionTag.vue';
 import { shortVersion } from './about-display.mjs';
 import VendorMark from './VendorMark.vue';
@@ -101,7 +127,7 @@ import { componentCatalog } from './about-catalog.mjs';
 
 const props = defineProps({ groups: { type: Array, required: true }, checkedKeys: Array });
 const selected = defineModel({ type: String, required: true });
-const { t, te } = useI18n();
+const { t, te, locale } = useI18n();
 const idPrefix = useId();
 const panelId = `${idPrefix}-panel`;
 const tabId = (tab) => `${idPrefix}-tab-${tab}`;
@@ -109,12 +135,107 @@ const tabs = computed(() => [...new Set(['cluster', ...componentCatalog.map(item
   ...props.groups.flatMap(group => group.rows.map(row => row.vendor).filter(Boolean))])]);
 const vendorName = name => te('catalog.vendors.' + name) ? t('catalog.vendors.' + name) : name;
 const root = ref(null);
+const tabsBar = ref(null);
+const tablist = ref(null);
+const prevBtn = ref(null);
+const nextBtn = ref(null);
+const hasOverflow = ref(false);
+const canScrollPrev = ref(false);
+const canScrollNext = ref(false);
+let resizeObserver = null;
+let disposed = false;
+
+function syncScrollBounds() {
+  const list = tablist.value;
+  if (!list || !hasOverflow.value) {
+    canScrollPrev.value = false;
+    canScrollNext.value = false;
+    return;
+  }
+  const focusedNav = document.activeElement === prevBtn.value
+    ? 'prev'
+    : (document.activeElement === nextBtn.value ? 'next' : '');
+  canScrollPrev.value = list.scrollLeft > 1;
+  canScrollNext.value = list.scrollLeft + list.clientWidth < list.scrollWidth - 1;
+  if ((focusedNav === 'prev' && !canScrollPrev.value) || (focusedNav === 'next' && !canScrollNext.value)) {
+    nextTick(() => {
+      if (disposed) return;
+      const fallback = focusedNav === 'prev'
+        ? (canScrollNext.value ? nextBtn.value : null)
+        : (canScrollPrev.value ? prevBtn.value : null);
+      (fallback || root.value?.querySelector('[role="tab"][aria-selected="true"]'))?.focus();
+    });
+  }
+}
+
+function updateScrollState() {
+  if (disposed) return;
+  const bar = tabsBar.value;
+  const list = tablist.value;
+  if (!bar || !list || bar.clientWidth === 0) {
+    hasOverflow.value = false;
+    canScrollPrev.value = false;
+    canScrollNext.value = false;
+    return;
+  }
+  const style = getComputedStyle(bar);
+  const availableWidth = bar.clientWidth
+    - (parseFloat(style.paddingLeft) || 0)
+    - (parseFloat(style.paddingRight) || 0);
+  // Compare intrinsic tab strip width against the outer bar's inner width so toggling
+  // the arrow buttons never alters the overflow predicate and cannot oscillate.
+  const overflow = list.scrollWidth > availableWidth + 1;
+  const changed = overflow !== hasOverflow.value;
+  hasOverflow.value = overflow;
+  if (changed && overflow) {
+    nextTick(syncScrollBounds);
+    return;
+  }
+  syncScrollBounds();
+}
+
+function scrollTabs(direction) {
+  const list = tablist.value;
+  if (!list) return;
+  const step = Math.max(120, Math.round(list.clientWidth * 0.75));
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  list.scrollBy({ left: direction * step, behavior: reduced ? 'auto' : 'smooth' });
+  syncScrollBounds();
+}
+
+function selectTab(tab, event) {
+  selected.value = tab;
+  event?.currentTarget?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  nextTick(syncScrollBounds);
+}
+
 async function focusActiveTab() {
   await nextTick();
   const activeTab = root.value?.querySelector('[role="tab"][aria-selected="true"]');
   activeTab?.focus();
   activeTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  syncScrollBounds();
 }
+
+onMounted(() => {
+  nextTick(updateScrollState);
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => updateScrollState());
+    if (tabsBar.value) resizeObserver.observe(tabsBar.value);
+    if (tablist.value) resizeObserver.observe(tablist.value);
+  }
+  document.fonts?.ready?.then(() => updateScrollState());
+});
+
+onBeforeUnmount(() => {
+  disposed = true;
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+});
+
+watch([tabs, locale], () => {
+  nextTick(updateScrollState);
+});
 async function openVendor(vendor) {
   if (!tabs.value.includes(vendor)) return;
   selected.value = vendor;
@@ -160,17 +281,30 @@ function repositoryName(url) {
 
 <style scoped>
 .environment-sources { min-width: 0; background: white; border: 1px solid #dce4ed; border-radius: 8px; overflow: hidden; }
+.source-tabs-bar {
+  display: flex; align-items: center; gap: 4px; padding: 5px 9px; border-bottom: 1px solid #e2e8f0;
+}
 .source-tabs {
-  display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none;
-  padding: 5px 9px; border-bottom: 1px solid #e2e8f0;
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 2px;
+  overflow-x: auto; scrollbar-width: none;
 }
 .source-tabs::-webkit-scrollbar { display: none; }
+.source-tabs-nav {
+  flex: none; display: grid; place-items: center;
+  width: 28px; height: 28px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: #526477; line-height: 1; font-size: 14px;
+  cursor: pointer; transition: background-color 140ms ease, color 140ms ease;
+}
+.source-tabs-nav svg { width: 14px; height: 14px; }
+.source-tabs-nav:hover:not(:disabled) { background: #e9eff6; color: #183455; }
+.source-tabs-nav:focus-visible { outline: 2px solid var(--td-brand-color, #2563eb); outline-offset: -2px; }
+.source-tabs-nav:disabled { color: #b8c3ce; cursor: default; }
 .source-tab {
   flex: 0 0 auto; border: 0; padding: 0; background: transparent; cursor: pointer; font: inherit;
   border-radius: 5px;
 }
 .source-tab:focus-visible { outline: 2px solid var(--td-brand-color, #2563eb); outline-offset: -2px; }
-.vendor-tag { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 5px; color: #526477; font-size: 12px; line-height: 18px; }
+.vendor-tag { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 5px; color: #526477; font-size: 12px; line-height: 18px; white-space: nowrap; }
 .vendor-tag svg { width: 15px; height: 15px; }
 .source-tab:hover .vendor-tag { background: #f2f5f8; }
 .source-tab.is-active .vendor-tag { background: #e9eff6; color: #183455; font-weight: 600; }
