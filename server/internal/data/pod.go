@@ -163,7 +163,7 @@ func (r *podRepo) addPod(ctx context.Context, obj interface{}) {
 	}
 	nodeID := pod.Annotations[util.AssignedNodeAnnotations]
 	if nodeID == "" || biz.IsPodInTerminatedState(pod) {
-		r.delPod(pod)
+		r.deletePod(pod, true)
 		return
 	}
 	node := r.assignedNode(ctx, pod)
@@ -172,6 +172,10 @@ func (r *podRepo) addPod(ctx context.Context, obj interface{}) {
 	}
 	info := r.decodePodInfo(pod, node, r.ascend.Snapshot())
 	r.mutex.Lock()
+	if r.podLister != nil && !r.isCachedVersion(pod) {
+		r.mutex.Unlock()
+		return
+	}
 	r.pods[pod.UID] = info
 	r.mutex.Unlock()
 	r.log.Infof("Pod added: Name: %s, UID: %s, Namespace: %s, NodeID: %s", pod.Name, pod.UID, pod.Namespace, nodeID)
@@ -390,6 +394,10 @@ func (r *podRepo) onDeletedPod(obj interface{}) {
 }
 
 func (r *podRepo) delPod(pod *corev1.Pod) {
+	r.deletePod(pod, false)
+}
+
+func (r *podRepo) deletePod(pod *corev1.Pod, requireCurrent bool) {
 	if pod == nil {
 		return
 	}
@@ -401,6 +409,9 @@ func (r *podRepo) delPod(pod *corev1.Pod) {
 	}
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+	if requireCurrent && r.podLister != nil && !r.isCachedVersion(pod) {
+		return
+	}
 	if pi, ok := r.pods[pod.UID]; ok {
 		r.log.Infof("Deleted pod %s with node ID %s", pi.Name, pi.NodeID)
 		delete(r.pods, pod.UID)
@@ -834,25 +845,15 @@ func (r *podRepo) GetPodOwnerMeta(ctx context.Context, podUID string) (biz.PodOw
 }
 
 func (r *podRepo) podByUID(uid string) (*corev1.Pod, bool, error) {
-	if r.podIndexer != nil {
-		if objs, err := r.podIndexer.ByIndex(podUIDIndex, uid); err == nil {
-			for _, obj := range objs {
-				if pod, ok := obj.(*corev1.Pod); ok && pod != nil && string(pod.UID) == uid {
-					return pod, true, nil
-				}
-			}
-			return nil, false, nil
-		}
-	}
-	if r.podLister == nil {
+	if r.podIndexer == nil {
 		return nil, false, nil
 	}
-	pods, err := r.podLister.List(labels.Everything())
+	objs, err := r.podIndexer.ByIndex(podUIDIndex, uid)
 	if err != nil {
 		return nil, false, err
 	}
-	for _, pod := range pods {
-		if pod != nil && string(pod.UID) == uid {
+	for _, obj := range objs {
+		if pod, ok := obj.(*corev1.Pod); ok && pod != nil && string(pod.UID) == uid {
 			return pod, true, nil
 		}
 	}

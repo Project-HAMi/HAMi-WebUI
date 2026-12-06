@@ -1091,4 +1091,79 @@ func TestPodRepoGetPodOwnerMetaUsesUIDIndexAndMatchesList(t *testing.T) {
 	if _, _, err := repo.GetPodOwnerMeta(canceled, "pod-vllm-0"); err != context.Canceled {
 		t.Fatalf("GetPodOwnerMeta(canceled) err = %v, want context.Canceled", err)
 	}
+
+	// Missing podUIDIndex on a configured indexer must surface an error rather than scanning podLister.
+	unindexed := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+	})
+	if err := unindexed.Add(rsPod); err != nil {
+		t.Fatal(err)
+	}
+	brokenRepo := &podRepo{
+		podIndexer: unindexed,
+		podLister:  listerscorev1.NewPodLister(unindexed),
+	}
+	if _, _, err := brokenRepo.GetPodOwnerMeta(ctx, "pod-vllm-0"); err == nil {
+		t.Fatal("GetPodOwnerMeta with missing podUIDIndex unexpectedly succeeded via cluster scan fallback")
+	}
+}
+
+func TestAddPodIgnoresStaleCatalogReplayAgainstNewerCachedRV(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("stale_unassigned_replay_does_not_delete_live_rv2", func(t *testing.T) {
+		n, assigned := coldAllocationObjects("NVIDIA")
+		assigned.ResourceVersion = "14"
+		api, repo := startLedgerContractAPI(t, n, assigned)
+
+		staleUnassigned := assigned.DeepCopy()
+		staleUnassigned.ResourceVersion = "13"
+		staleUnassigned.Annotations = map[string]string{
+			"hami.io/PrivateNPU-devices-allocated": "NPU-0,PrivateNPU,8,10:;",
+		}
+
+		// Simulate a delayed onCatalogChange replay of RV13 after RV14 is live.
+		repo.addPod(ctx, staleUnassigned)
+
+		if rows, err := repo.ListAll(ctx); err != nil || len(rows) != 1 || rows[0].PodUID != string(assigned.UID) {
+			t.Fatalf("stale unassigned replay deleted live RV14 from ListAll: (%+v, %v)", rows, err)
+		}
+		holders, err := repo.NodeHolders(ctx, n.Name, string(n.UID))
+		if err != nil || len(holders.Containers) != 1 || holders.Reservations["GPU-a"].MemoryMiB != 4096 {
+			t.Fatalf("stale unassigned replay broke NodeHolders for live RV14: (%+v, %v)", holders, err)
+		}
+		if det, err := api.GetWorkloadGroup(ctx, &pb.GetWorkloadGroupRequest{Uid: string(assigned.UID)}); err != nil || det.Summary.Allocated.MemoryMib != 4096 {
+			t.Fatalf("stale unassigned replay degraded workload group: (%+v, %v)", det, err)
+		}
+	})
+
+	t.Run("stale_assigned_replay_does_not_resurrect_withdrawn_rv2", func(t *testing.T) {
+		n, assigned := coldAllocationObjects("NVIDIA")
+		assigned.ResourceVersion = "13"
+		assigned.Spec.Containers[0].Resources.Limits = nil
+		assigned.Spec.Containers[0].Resources.Requests = nil
+		_, repo := startLedgerContractAPI(t, n, assigned)
+
+		withdrawn := assigned.DeepCopy()
+		withdrawn.ResourceVersion = "14"
+		withdrawn.Annotations = nil
+		if err := repo.podIndexer.Update(withdrawn); err != nil {
+			t.Fatal(err)
+		}
+		repo.onUpdatePod(assigned, withdrawn)
+		repo.onFactsPod(withdrawn)
+
+		// Simulate a delayed onCatalogChange replay of assigned RV13 after RV14 withdrew.
+		repo.addPod(ctx, assigned)
+
+		if rows, err := repo.ListAll(ctx); err != nil || len(rows) != 0 {
+			t.Fatalf("stale assigned replay resurrected withdrawn RV14 in ListAll: (%+v, %v)", rows, err)
+		}
+		repo.mutex.RLock()
+		_, exists := repo.pods[assigned.UID]
+		repo.mutex.RUnlock()
+		if exists {
+			t.Fatal("stale assigned replay reinserted withdrawn Pod into r.pods")
+		}
+	})
 }

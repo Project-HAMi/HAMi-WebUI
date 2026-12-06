@@ -26,6 +26,7 @@ import (
 type wgTestPodRepo struct {
 	containers []*biz.Container
 	owners     map[string]biz.PodOwnerMeta
+	getErr     map[string]error
 	listCalls  atomic.Int32
 	getCalls   atomic.Int32
 }
@@ -48,6 +49,9 @@ func (r *wgTestPodRepo) ListPodOwnerMeta(context.Context) (map[string]biz.PodOwn
 }
 func (r *wgTestPodRepo) GetPodOwnerMeta(_ context.Context, podUID string) (biz.PodOwnerMeta, bool, error) {
 	r.getCalls.Add(1)
+	if err, ok := r.getErr[podUID]; ok {
+		return biz.PodOwnerMeta{}, false, err
+	}
 	meta, ok := r.owners[podUID]
 	return meta, ok, nil
 }
@@ -2386,9 +2390,9 @@ func TestAttachContainerOwnersUIDScopedMatchesBuildWorkloadGroups(t *testing.T) 
 	if got := podRepo.listCalls.Load(); got != 0 {
 		t.Fatalf("AttachContainerOwners called ListPodOwnerMeta %d times, want 0 (must stay UID-scoped)", got)
 	}
-	// 6 distinct requested Pod UIDs (including pod-missing) + on-demand LWS leader lookup (prewarm + resolve).
-	if got := podRepo.getCalls.Load(); got > 10 {
-		t.Fatalf("AttachContainerOwners called GetPodOwnerMeta %d times, expected bounded UID-scoped lookups (not 500 unrelated pods)", got)
+	// 6 distinct requested Pod UIDs (including pod-missing) + 1 memoized off-page LWS leader lookup.
+	if got := podRepo.getCalls.Load(); got != 7 {
+		t.Fatalf("AttachContainerOwners called GetPodOwnerMeta %d times, want exactly 7 (6 requested UIDs + 1 memoized leader lookup)", got)
 	}
 
 	// Build full workload groups to prove zero behavior drift between AttachContainerOwners and buildWorkloadGroups.
@@ -2454,6 +2458,65 @@ func TestAttachContainerOwnersUIDScopedMatchesBuildWorkloadGroups(t *testing.T) 
 	}
 	if single[0].Owner == nil || single[0].Owner.Kind != "ReplicaSet" || single[0].Owner.Uid != "rs-1" {
 		t.Fatalf("ownerLookup=false owner = %+v, want ReplicaSet/rs-1", single[0].Owner)
+	}
+
+	// Error on off-page LWS leader lookup must return early without writing a truncated Pod root.
+	for _, tc := range []struct {
+		name string
+		rows []*pb.ContainerReply
+	}{
+		{
+			name: "single_row_sequential",
+			rows: []*pb.ContainerReply{{PodUid: "pod-lws-worker", AppName: "lws-0-1", Name: "app", Namespace: "ml"}},
+		},
+		{
+			name: "multi_row_prewarm",
+			rows: []*pb.ContainerReply{
+				{PodUid: "pod-dep-a", AppName: "dep-a", Name: "app", Namespace: "ml"},
+				{PodUid: "pod-lws-worker", AppName: "lws-0-1", Name: "app", Namespace: "ml"},
+			},
+		},
+	} {
+		t.Run("leader_lookup_error_"+tc.name, func(t *testing.T) {
+			errRepo := &wgTestPodRepo{
+				owners: owners,
+				getErr: map[string]error{"pod-lws-leader": context.Canceled},
+			}
+			svcErr := NewWorkloadService(
+				NewContainerService(nodeUC, biz.NewPodUseCase(errRepo, log.DefaultLogger)),
+				biz.NewSchedulingUsecase(&schedulingTestRepository{}),
+				resolver,
+				nil,
+			)
+			svcErr.AttachContainerOwners(ctx, tc.rows)
+			for _, row := range tc.rows {
+				if row.PodUid == "pod-lws-worker" && row.Owner != nil {
+					t.Fatalf("leader lookup error wrote truncated owner %+v, want nil", row.Owner)
+				}
+			}
+		})
+	}
+
+	// resolvedDirect must distinguish identical UIDs when owner kind/name or namespace differs.
+	nsA := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs-a", UID: "shared-uid"}
+	nsB := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs-b", UID: "shared-uid"}
+	nsRepo := &wgTestPodRepo{owners: map[string]biz.PodOwnerMeta{
+		"pod-ns-a": {PodUID: "pod-ns-a", Namespace: "ns-a", Name: "a-0", Owner: nsA},
+		"pod-ns-b": {PodUID: "pod-ns-b", Namespace: "ns-b", Name: "b-0", Owner: nsB},
+	}}
+	nsSvc := NewWorkloadService(
+		NewContainerService(nodeUC, biz.NewPodUseCase(nsRepo, log.DefaultLogger)),
+		biz.NewSchedulingUsecase(&schedulingTestRepository{}),
+		nil,
+		nil,
+	)
+	nsRows := []*pb.ContainerReply{
+		{PodUid: "pod-ns-a", AppName: "a-0", Name: "app", Namespace: "ns-a"},
+		{PodUid: "pod-ns-b", AppName: "b-0", Name: "app", Namespace: "ns-b"},
+	}
+	nsSvc.AttachContainerOwners(ctx, nsRows)
+	if nsRows[0].Owner.GetName() != "rs-a" || nsRows[1].Owner.GetName() != "rs-b" {
+		t.Fatalf("resolvedDirect aliased distinct owners: got (%+v, %+v), want rs-a and rs-b", nsRows[0].Owner, nsRows[1].Owner)
 	}
 
 	// Concurrent calls with prewarmOwners and on-demand LWS leader resolution must remain race-free.

@@ -39,14 +39,11 @@ func NewLedger() *Ledger {
 // guard for event updates and catalog replays, so neither restores old objects.
 func (l *Ledger) Put(f *Facts, current func() bool) bool { return l.PutWithRevision(f, current, "") }
 
-// PutWithRevision binds facts to the producer's exact dependency snapshot.
-// Readers may use this opaque local token to detect pending dependent replays.
-func (l *Ledger) PutWithRevision(f *Facts, current func() bool, revision string, assignment ...NodeAssignment) bool {
-	var next *NodeAssignment
-	if len(assignment) > 0 {
-		next = &assignment[0]
-	}
-	committed, _ := l.put(f, current, revision, nil, next)
+// PutWithRevision binds facts to the producer's exact dependency snapshot while
+// preserving any stored NodeAssignment. Readers may use this opaque local token
+// to detect pending dependent replays.
+func (l *Ledger) PutWithRevision(f *Facts, current func() bool, revision string) bool {
+	committed, _ := l.put(f, current, revision, nil, nil)
 	return committed
 }
 

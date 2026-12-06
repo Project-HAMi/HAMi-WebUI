@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
@@ -255,6 +256,11 @@ func (s *WorkloadService) GetWorkloadGroup(ctx context.Context, req *pb.GetWorkl
 	}, nil
 }
 
+type directOwnerKey struct {
+	namespace string
+	owner     biz.WorkloadOwnerRef
+}
+
 // AttachContainerOwners resolves and attaches the owning workload root to each
 // container row whose Pod exists in the Pod cache, using UID-scoped lookups so
 // single-container and paginated container routes never scan the entire cluster.
@@ -262,43 +268,68 @@ func (s *WorkloadService) AttachContainerOwners(ctx context.Context, rows []*pb.
 	if s == nil || s.containers == nil || len(rows) == 0 {
 		return
 	}
-	seen := make(map[string]struct{}, len(rows))
-	cached := make(map[string]biz.PodOwnerMeta, len(rows))
+	type podMetaEntry struct {
+		meta biz.PodOwnerMeta
+		ok   bool
+	}
+	cached := make(map[string]podMetaEntry, len(rows))
 	podUIDs := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if row == nil || row.PodUid == "" {
 			continue
 		}
-		if _, done := seen[row.PodUid]; done {
+		if _, done := cached[row.PodUid]; done {
 			continue
 		}
-		seen[row.PodUid] = struct{}{}
 		meta, ok, err := s.containers.pod.GetPodOwnerMeta(ctx, row.PodUid)
 		if err != nil {
 			return
 		}
+		cached[row.PodUid] = podMetaEntry{meta: meta, ok: ok}
 		if ok {
-			cached[row.PodUid] = meta
 			podUIDs = append(podUIDs, row.PodUid)
 		}
 	}
 	if len(podUIDs) == 0 {
 		return
 	}
+	var (
+		lookupMu  sync.Mutex
+		lookupErr error
+	)
 	lookup := func(uid string) (biz.PodOwnerMeta, bool) {
-		if meta, ok := cached[uid]; ok {
-			return meta, true
+		lookupMu.Lock()
+		if entry, done := cached[uid]; done {
+			lookupMu.Unlock()
+			return entry.meta, entry.ok
 		}
-		// Resolve LWS leader Pods on demand by UID without listing the cluster.
-		meta, ok, err := s.containers.pod.GetPodOwnerMeta(ctx, uid)
-		if err != nil || !ok {
+		if lookupErr != nil {
+			lookupMu.Unlock()
 			return biz.PodOwnerMeta{}, false
 		}
-		return meta, true
+		lookupMu.Unlock()
+		// Resolve off-page LWS leader Pods on demand by UID without listing the cluster.
+		meta, ok, err := s.containers.pod.GetPodOwnerMeta(ctx, uid)
+		lookupMu.Lock()
+		defer lookupMu.Unlock()
+		if err != nil {
+			if lookupErr == nil {
+				lookupErr = err
+			}
+			return biz.PodOwnerMeta{}, false
+		}
+		if entry, done := cached[uid]; done {
+			return entry.meta, entry.ok
+		}
+		cached[uid] = podMetaEntry{meta: meta, ok: ok}
+		return meta, ok
 	}
 	s.prewarmOwners(ctx, lookup, podUIDs)
+	if lookupErr != nil || ctx.Err() != nil {
+		return
+	}
 	resolvedByPod := make(map[string]ownerChain, len(podUIDs))
-	resolvedDirect := make(map[string]ownerChain, len(podUIDs))
+	resolvedDirect := make(map[directOwnerKey]ownerChain, len(podUIDs))
 	for _, row := range rows {
 		if row == nil || row.PodUid == "" {
 			continue
@@ -307,10 +338,11 @@ func (s *WorkloadService) AttachContainerOwners(ctx context.Context, rows []*pb.
 			row.Owner = toProtoOwner(chain.root)
 			continue
 		}
-		meta, ok := cached[row.PodUid]
-		if !ok {
+		entry := cached[row.PodUid]
+		if !entry.ok {
 			continue
 		}
+		meta := entry.meta
 		podName := row.AppName
 		if podName == "" {
 			podName = meta.Name
@@ -321,14 +353,21 @@ func (s *WorkloadService) AttachContainerOwners(ctx context.Context, rows []*pb.
 		}
 		var chain ownerChain
 		if meta.Owner != nil && meta.Owner.UID != "" {
-			if cachedDirect, hit := resolvedDirect[meta.Owner.UID]; hit {
+			key := directOwnerKey{namespace: namespace, owner: *meta.Owner}
+			if cachedDirect, hit := resolvedDirect[key]; hit {
 				chain = cachedDirect
 			} else {
 				chain = s.resolveOwner(ctx, row.PodUid, podName, namespace, lookup)
-				resolvedDirect[meta.Owner.UID] = chain
+				if lookupErr != nil || ctx.Err() != nil {
+					return
+				}
+				resolvedDirect[key] = chain
 			}
 		} else {
 			chain = s.resolveOwner(ctx, row.PodUid, podName, namespace, lookup)
+			if lookupErr != nil || ctx.Err() != nil {
+				return
+			}
 		}
 		resolvedByPod[row.PodUid] = chain
 		row.Owner = toProtoOwner(chain.root)

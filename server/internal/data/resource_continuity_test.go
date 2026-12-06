@@ -122,7 +122,7 @@ func TestProductionContinuityZeroRecoveryAndNodeUIDReplacement(t *testing.T) {
 	})
 	// A dependent Node/catalog replay is not proved by matching Pod RV alone.
 	entry, _ := repo.facts.Get(p.UID)
-	repo.facts.PutWithRevision(entry.Facts, func() bool { return true }, "pending-dependent-replay", entry.Assignment)
+	repo.facts.PutWithRevision(entry.Facts, func() bool { return true }, "pending-dependent-replay")
 	pending := snapshot()
 	if pending.Devices[0].AllocationCoverage.Complete {
 		t.Fatal("old dependency revision accepted as complete")
@@ -135,7 +135,7 @@ func TestProductionContinuityZeroRecoveryAndNodeUIDReplacement(t *testing.T) {
 	for _, binding := range []struct{ bound, assigned string }{{"node-a", "node-b"}, {"", ""}} {
 		entry.Facts.NodeName = binding.bound
 		entry.Facts.Metadata.Annotations["hami.io/vgpu-node"] = binding.assigned
-		repo.facts.PutWithRevision(entry.Facts, func() bool { return true }, "pending-dependent-replay", entry.Assignment)
+		repo.facts.PutWithRevision(entry.Facts, func() bool { return true }, "pending-dependent-replay")
 		s := snapshot()
 		if s.Devices[0].AllocationCoverage.Complete || s.Devices[1].AllocationCoverage.Complete {
 			t.Fatalf("replay with bindings %+v must leave both nodes incomplete", binding)
