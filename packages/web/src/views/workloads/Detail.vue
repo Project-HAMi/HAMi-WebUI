@@ -145,6 +145,11 @@
                                     <svg-icon icon="jump" class="related-gpu-link-icon" aria-hidden="true" />
                                   </RouterLink>
                                 </TTooltip>
+                                <TTooltip v-else-if="row.uuid" :content="row.uuid" :overlay-inner-style="GPU_UUID_TOOLTIP_STYLE">
+                                  <span class="node-link-container node-link-container--plain">
+                                    <span class="text">{{ row.uuid }}</span>
+                                  </span>
+                                </TTooltip>
                                 <span v-else>--</span>
                               </td>
                             </tr>
@@ -421,8 +426,11 @@ const owningWorkloadLabel = computed(() => {
   return owner.kind ? `${owner.kind} / ${owner.name}` : owner.name;
 });
 const nodeUid = ref('');
+const resolvedNodeUid = computed(() => (
+  nodeUid.value || detail.value?.nodeUid || detail.value?.node_uid || ''
+));
 const nodeDetailLocation = computed(() => buildNodeDetailLocation({
-  uid: nodeUid.value,
+  uid: resolvedNodeUid.value,
   nodeName: detail.value?.nodeName || detail.value?.node_name,
 }));
 const cardTypeById = ref({});
@@ -474,7 +482,10 @@ const loadDeviceSplit = async (split, generation = workloadSplitGeneration) => {
   split.totalContainers = undefined;
   split.truncated = false;
   try {
-    const scopeNodeUid = detail.value?.nodeUid || undefined;
+    const scopeNodeUid = resolvedNodeUid.value || undefined;
+    const scopeNodeName = scopeNodeUid
+      ? undefined
+      : (detail.value?.nodeName || detail.value?.node_name || undefined);
     const [card, workloads] = await Promise.all([
       apiClient.getDevice(split.uuid, { nodeUid: scopeNodeUid, signal: controller.signal }).catch((error) => {
         if (error instanceof ApiClientError && error.status === 404 && error.reason === 'RESOURCE_GPU_NOT_FOUND') {
@@ -483,7 +494,7 @@ const loadDeviceSplit = async (split, generation = workloadSplitGeneration) => {
         throw error;
       }),
       apiClient.listContainers(
-        { deviceId: split.uuid, nodeUid: scopeNodeUid, page: 1, pageSize: 100 },
+        { deviceId: split.uuid, nodeUid: scopeNodeUid, nodeName: scopeNodeName, page: 1, pageSize: 100 },
         { signal: controller.signal },
       ),
     ]);
@@ -497,12 +508,23 @@ const loadDeviceSplit = async (split, generation = workloadSplitGeneration) => {
       }
     }
     const page = parseDeviceSplitPage(workloads, 100);
+    let containers = page.items;
     if (card) {
       split.device = { ...card, uuid: split.uuid, nodeUid: card.nodeUid || scopeNodeUid };
     } else {
-      const matchedContainer = page.items.find(
-        (item) => item?.podUid === detail.value?.podUid && item?.name === detail.value?.name,
-      ) || page.items[0];
+      const currentPodUid = detail.value?.podUid;
+      const currentName = detail.value?.name;
+      if (currentPodUid && currentName) {
+        const hasCurrent = containers.some(
+          (item) => item?.podUid === currentPodUid && item?.name === currentName,
+        );
+        if (!hasCurrent) {
+          containers = [detail.value, ...containers];
+        }
+      }
+      const matchedContainer = containers.find(
+        (item) => item?.podUid === currentPodUid && item?.name === currentName,
+      ) || containers[0];
       split.device = {
         uuid: split.uuid,
         nodeUid: scopeNodeUid,
@@ -510,9 +532,10 @@ const loadDeviceSplit = async (split, generation = workloadSplitGeneration) => {
         vendor: matchedContainer?.vendor || detail.value?.vendor || '',
         mode: '',
         memoryTotal: 0,
+        missing: true,
       };
     }
-    split.containers = page.items;
+    split.containers = containers;
     split.totalContainers = page.totalContainers;
     split.truncated = page.truncated;
     split.status = 'ready';
@@ -526,7 +549,7 @@ const loadDeviceSplit = async (split, generation = workloadSplitGeneration) => {
     }
   }
 };
-watch([() => detail.value?.podUid, () => detail.value?.nodeUid, splitDeviceIds], ([podUid, _nodeUid, uuids]) => {
+watch([() => detail.value?.podUid, resolvedNodeUid, splitDeviceIds], ([podUid, _nodeUid, uuids]) => {
   const generation = ++workloadSplitGeneration;
   abortSplitRequests();
   deviceSplits.value = podUid
@@ -566,12 +589,17 @@ const onRelatedGpuFocusout = (event) => {
 watch(requestedIdentity, () => {
   relatedGpuOpen.value = false;
 });
+const missingDeviceIds = computed(() => new Set(
+  deviceSplits.value
+    .filter((split) => split.status === 'ready' && split.device?.missing)
+    .map((split) => split.uuid),
+));
 const buildAcceleratorDetailLocation = (uuid) => (
-  uuid
+  uuid && !missingDeviceIds.value.has(uuid)
     ? {
         name: 'accelerator-detail',
         params: { uuid },
-        ...(nodeUid.value ? { query: { nodeUid: nodeUid.value } } : {}),
+        ...(resolvedNodeUid.value ? { query: { nodeUid: resolvedNodeUid.value } } : {}),
       }
     : null
 );
@@ -1202,8 +1230,8 @@ watch(
   border-radius: 3px;
   cursor: pointer;
 
-  &:hover,
-  &:focus-visible {
+  &:not(.node-link-container--plain):hover,
+  &:not(.node-link-container--plain):focus-visible {
     color: var(--td-brand-color, #2563eb);
 
     .text {
@@ -1216,9 +1244,14 @@ watch(
     }
   }
 
-  &:focus-visible {
+  &:not(.node-link-container--plain):focus-visible {
     outline: 2px solid var(--td-brand-color, #2563eb);
     outline-offset: 2px;
+  }
+
+  &.node-link-container--plain {
+    color: #697886;
+    cursor: default;
   }
 }
 

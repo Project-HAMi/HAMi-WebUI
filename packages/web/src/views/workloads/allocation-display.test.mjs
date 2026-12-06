@@ -132,6 +132,35 @@ test('container memory display preserves per-card values when uniform and shows 
     ],
   }), { value: '30 GiB', labelKey: 'task.totalCardMemory' });
 
+  // Repeated MIG slices on the same physical card must not report per-slice size as single-card memory.
+  assert.deepEqual(resolveContainerMemoryDisplay({
+    allocatedDevices: 3,
+    allocatedMem: 30720,
+    devices: [
+      { id: 'gpu-a', allocatedMem: 10240 },
+      { id: 'gpu-a', allocatedMem: 10240 },
+      { id: 'gpu-b', allocatedMem: 10240 },
+    ],
+  }), { value: '30 GiB', labelKey: 'task.totalCardMemory' });
+
+  assert.deepEqual(resolveContainerMemoryDisplay({
+    allocatedDevices: 2,
+    allocatedMem: 20480,
+    devices: [
+      { id: 'gpu-a', allocatedMem: 10240 },
+      { id: 'gpu-a', allocatedMem: 10240 },
+    ],
+  }), { value: '20 GiB', labelKey: 'task.totalCardMemory' });
+
+  assert.deepEqual(resolveContainerMemoryDisplay({
+    allocatedDevices: 2,
+    allocatedMem: 16384,
+    devices: [
+      { allocatedMem: 8192 },
+      { allocatedMem: 8192 },
+    ],
+  }), { value: '16 GiB', labelKey: 'task.totalCardMemory' });
+
   assert.deepEqual(resolveContainerMemoryDisplay({
     allocatedDevices: 2,
     allocatedMem: 14336,
@@ -171,6 +200,7 @@ test('container device models prefer per-device types before inventory arrives a
 
   const scopedMap = buildContainerCardTypeMap([
     { uuid: 'hcu-0', nodeUid: 'other-node', nodeName: 'hygon-0', type: 'OTHER-MODEL' },
+    { uuid: 'hcu-0', type: 'UNSCOPED-MODEL' },
     { uuid: 'gpu-0', nodeUid: 'node-mig', nodeName: 'nvidia-a100-mig-bad-000', type: 'NVIDIA-A100-SXM4-80GB' },
   ], { nodeUid: detail.nodeUid, nodeName: detail.nodeName });
 
@@ -182,6 +212,12 @@ test('container device models prefer per-device types before inventory arrives a
       { model: 'NVIDIA-A100-SXM4-80GB', count: 1 },
     ],
   });
+
+  // Node-less inventory rows only apply when the container itself has no node identity.
+  assert.deepEqual(
+    buildContainerCardTypeMap([{ uuid: 'hcu-0', type: 'UNSCOPED-MODEL' }], {}),
+    { 'hcu-0': 'UNSCOPED-MODEL' },
+  );
 });
 
 test('container split device IDs keep cards with empty allocationShape and deduplicate shared cards', () => {

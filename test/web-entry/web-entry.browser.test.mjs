@@ -11304,6 +11304,7 @@ test('deep-link Back falls back to owning list while in-app Back preserves filte
       await page.waitForURL((url) => url.pathname === item.expectedPathname && url.search === item.expectedSearch)
       assert.equal(new URL(page.url()).pathname, item.expectedPathname, `${item.name} deep-link Back pathname`)
       assert.equal(new URL(page.url()).search, item.expectedSearch, `${item.name} deep-link Back query`)
+      assert.equal(await page.evaluate(() => window.history.state?.back ?? null), null, `${item.name} deep-link Back must replace history entry`)
     } finally {
       await page.close()
     }
@@ -11422,12 +11423,52 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     owner: { apiVersion: 'v1', kind: 'Pod', name: 'hcu-share', uid: '3843a101-0c7d-4d7f-a15a-5f52a59f9a66' },
   }
 
+  const dupId = 'GPU-dup-container'
+  const delayedNodeUid = 'uid-node-lag'
+  const delayedNodeName = 'node-watch-lag'
+  const delayedNodeContainer = {
+    name: 'worker-0',
+    appName: 'lagging-node-pod',
+    podUid: 'pod-node-lag',
+    namespace: 'lab-l0',
+    nodeName: delayedNodeName,
+    nodeUid: '',
+    status: 'success',
+    type: 'NVIDIA',
+    vendor: 'NVIDIA',
+    allocatedDevices: 1,
+    allocatedCores: 50,
+    allocatedCoresKnown: true,
+    allocatedMem: 8192,
+    allocationShape: 'soft',
+    deviceIds: [dupId],
+    images: ['registry.k8s.io/pause:3.10'],
+    createTime: '2026-10-26T00:47:22+08:00',
+    devices: [
+      { id: dupId, type: 'NVIDIA', allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft', template: '' },
+    ],
+    owner: { apiVersion: 'v1', kind: 'Pod', name: 'lagging-node-pod', uid: 'pod-node-lag' },
+  }
+
   let releaseDevices
   const gateDevices = new Promise((resolve) => { releaseDevices = resolve })
+  let releaseLagNodes
+  const gateLagNodes = new Promise((resolve) => { releaseLagNodes = resolve })
+  const dupContainerQueries = []
+  await page.route('**/api/v1/nodes', async(route) => {
+    await gateLagNodes
+    return route.fulfill({
+      json: {
+        list: [{ uid: delayedNodeUid, name: delayedNodeName, ip: '10.0.0.9' }],
+        total: 1,
+      },
+    })
+  })
   await page.route('**/api/v1/containers/*/*', (route) => {
     const pathname = new URL(route.request().url()).pathname
     if (pathname.includes(migPlusHcu.podUid)) return route.fulfill({ json: migPlusHcu })
     if (pathname.includes(hcuShare.podUid)) return route.fulfill({ json: hcuShare })
+    if (pathname.includes(delayedNodeContainer.podUid)) return route.fulfill({ json: delayedNodeContainer })
     return route.continue()
   })
   await page.route('**/api/v1/devices', async(route) => {
@@ -11492,17 +11533,44 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
         json: { code: 404, reason: 'RESOURCE_GPU_NOT_FOUND', message: 'Accelerator device was not found' },
       })
     }
+    if (id === dupId) {
+      if (!nodeUid) {
+        return route.fulfill({
+          status: 409,
+          json: { code: 409, reason: 'AMBIGUOUS_DEVICE_ID', message: 'Multiple devices share this ID' },
+        })
+      }
+      if (nodeUid === delayedNodeUid) {
+        return route.fulfill({
+          json: {
+            uuid: dupId,
+            nodeUid: delayedNodeUid,
+            nodeName: delayedNodeName,
+            type: 'NVIDIA-H100-80GB',
+            vendor: 'NVIDIA',
+            mode: 'hami-core',
+            health: true,
+            vgpuUsed: 1,
+            vgpuTotal: 4,
+            coreUsed: 50,
+            coreTotal: 100,
+            coreUsedKnown: true,
+            memoryUsed: 8192,
+            memoryTotal: 81920,
+          },
+        })
+      }
+    }
     return route.continue()
   })
   await page.route('**/api/v1/containers?*', (route) => {
     const params = new URL(route.request().url()).searchParams
     const deviceId = params.get('device_id')
     const nodeUid = params.get('node_uid')
+    const nodeName = params.get('node_name')
     if (deviceId === hcuId && nodeUid === migNodeUid) {
-      return fulfillWorkloadFixture(route, {
-        items: [{ ...migPlusHcu, vendor: 'HCU', devices: [migPlusHcu.devices[0]], deviceIds: [hcuId] }],
-        total: 1,
-      })
+      // Return empty list to also verify 404 fallback merges the current container holder.
+      return fulfillWorkloadFixture(route, { items: [], total: 0 })
     }
     if (deviceId === migId && nodeUid === migNodeUid) {
       return fulfillWorkloadFixture(route, {
@@ -11512,6 +11580,13 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     }
     if (deviceId === hcuId && nodeUid === hcuNodeUid) {
       return fulfillWorkloadFixture(route, { items: [hcuShare], total: 1 })
+    }
+    if (deviceId === dupId) {
+      dupContainerQueries.push({ nodeUid: nodeUid || '', nodeName: nodeName || '' })
+      return fulfillWorkloadFixture(route, {
+        items: [{ ...delayedNodeContainer, nodeUid: delayedNodeUid }],
+        total: 1,
+      })
     }
     return route.continue()
   })
@@ -11549,13 +11624,17 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     assert.match(await hcuSplit.textContent(), /HCU-K100_AI/)
     assert.match(await hcuSplit.textContent(), /4 GiB/)
     assert.match(await hcuSplit.textContent(), /Compute 20%/)
+    assert.equal(await hcuSplit.locator('.split-row.is-current').count(), 1, '404 fallback must retain the current container as holder')
+    assert.equal(await hcuSplit.locator('a.device-split__uuid').count(), 0, 'Confirmed-missing 404 device must not render a dead accelerator link')
+    assert.equal((await hcuSplit.locator('span.device-split__uuid--plain').textContent()).trim(), hcuId)
     assert.equal(await hcuSplit.locator('.split-mig, .split-meters, .split-strip').count(), 0, 'Empty-mode HCU card must not fabricate a split chart')
     assert.equal(await hcuSplit.locator('.device-split__health').count(), 0)
+    assert.equal(await migSplit.locator('a.device-split__uuid').count(), 1)
     assert.equal(await migSplit.locator('.split-mig').count(), 1)
     assert.match(await migSplit.textContent(), /10 GiB/)
     assert.equal(await migSplit.locator('.device-split__health').count(), 0, 'Unverified registration health must not trigger false Abnormal badge')
 
-    // Keyboard-accessible Related GPU popup + real RouterLink + no fullwidth colon in EN.
+    // Keyboard-accessible Related GPU popup + real RouterLink for registered cards (plain text for confirmed 404) + no fullwidth colon in EN.
     const trigger = page.locator('.gpu-eye-trigger')
     await trigger.focus()
     assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
@@ -11569,17 +11648,19 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     const popupRows = await popup.locator('tbody tr').allTextContents()
     assert.ok(popupRows.some((row) => row.includes('HCU-K100_AI') && row.includes(hcuId)))
     assert.ok(popupRows.some((row) => row.includes('NVIDIA-A100-SXM4-80GB') && row.includes(migId)))
-    const firstLink = popup.locator('a.node-link-container').first()
-    const firstHref = await firstLink.getAttribute('href')
-    assert.equal(firstHref, `${basePath}accelerators/${hcuId}?nodeUid=${migNodeUid}`)
+    assert.equal(await popup.locator('span.node-link-container--plain', { hasText: hcuId }).count(), 1, 'Confirmed-missing 404 device must render as plain text in Related GPU popup')
+    assert.equal(await popup.locator('a.node-link-container').count(), 1, 'Only registered accelerators should render links')
+    const migLink = popup.locator('a.node-link-container').first()
+    const migHref = await migLink.getAttribute('href')
+    assert.equal(migHref, `${basePath}accelerators/${migId}?nodeUid=${migNodeUid}`)
     await page.keyboard.press('Tab')
-    assert.equal(await firstLink.evaluate((el) => el === document.activeElement), true, 'Tab from Related GPU trigger must focus first accelerator link')
+    assert.equal(await migLink.evaluate((el) => el === document.activeElement), true, 'Tab from Related GPU trigger must focus the registered accelerator link')
     await page.keyboard.press('Escape')
     await popup.waitFor({ state: 'hidden' })
     assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
     assert.equal(await trigger.evaluate((el) => el === document.activeElement), true, 'Escape must restore focus to Related GPU trigger')
 
-    // Switch to ZH and verify localized Total Card Memory label, then navigate via Space -> Tab -> Enter.
+    // Switch to ZH and verify localized Total Card Memory label, then navigate via Space -> Tab -> Enter to a real ready accelerator detail page.
     await page.getByRole('button', { name: '中文', exact: true }).click()
     await page.locator('html[lang="zh-CN"]').waitFor()
     assert.equal((await memoryCard.locator('.row-card-sub-title').textContent()).trim(), '总显存')
@@ -11588,7 +11669,8 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     await popup.waitFor({ state: 'visible' })
     await page.keyboard.press('Tab')
     await page.keyboard.press('Enter')
-    await page.waitForURL((url) => url.pathname === `${basePath}accelerators/${hcuId}` && url.searchParams.get('nodeUid') === migNodeUid)
+    await page.waitForURL((url) => url.pathname === `${basePath}accelerators/${migId}` && url.searchParams.get('nodeUid') === migNodeUid)
+    await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
 
     // Registered empty-mode single-card container (hcu-share) preserves Single-card Memory and shows occupancy without a fake chart or false Abnormal badge.
     await page.getByRole('button', { name: 'English', exact: true }).click()
@@ -11603,8 +11685,19 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     assert.equal(await singleHcuSplit.locator('.split-mig, .split-meters, .split-strip').count(), 0)
     assert.equal(await singleHcuSplit.locator('.device-split__health').count(), 0)
     assert.equal(await singleHcuSplit.locator('.split-row.is-current').count(), 1)
+
+    // When container detail omits nodeUid, listContainers falls back to nodeName and resolves cleanly once listNodes populates nodeUid.
+    await page.goto(`${target}${basePath}workloads/${delayedNodeContainer.podUid}/containers/${delayedNodeContainer.name}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
+    await waitUntil(() => dupContainerQueries.some((q) => !q.nodeUid && q.nodeName === delayedNodeName), 'Expected initial split holder query to scope by nodeName when nodeUid is empty')
+    releaseLagNodes()
+    const resolvedDupSplit = page.locator('.workload-split .device-split[aria-busy="false"]')
+    await waitUntil(async() => (await resolvedDupSplit.locator('.split-row.is-current').count()) === 1, 'Expected split card to recover once listNodes resolves nodeUid')
+    assert.ok(dupContainerQueries.some((q) => q.nodeUid === delayedNodeUid && !q.nodeName), 'Expected retry holder query to scope by resolved nodeUid')
+    assert.equal(await resolvedDupSplit.locator(`a.device-split__uuid[href="${basePath}accelerators/${dupId}?nodeUid=${delayedNodeUid}"]`).count(), 1)
   } finally {
     releaseDevices?.()
+    releaseLagNodes?.()
     await page.close()
   }
 })

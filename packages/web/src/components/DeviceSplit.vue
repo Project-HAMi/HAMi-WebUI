@@ -20,7 +20,10 @@
               </span>
             </t-tag>
           </span>
-          <RouterLink class="device-split__uuid" :to="{ name: 'accelerator-detail', params: { uuid: device.uuid }, ...(device.nodeUid ? { query: { nodeUid: device.nodeUid } } : {}) }" :title="device.uuid" :aria-label="$t('card.split.deviceLink', { id: device.uuid })">
+          <span v-if="device.missing" class="device-split__uuid device-split__uuid--plain" :title="device.uuid">
+            {{ device.uuid }}
+          </span>
+          <RouterLink v-else class="device-split__uuid" :to="{ name: 'accelerator-detail', params: { uuid: device.uuid }, ...(device.nodeUid ? { query: { nodeUid: device.nodeUid } } : {}) }" :title="device.uuid" :aria-label="$t('card.split.deviceLink', { id: device.uuid })">
             {{ device.uuid }}
           </RouterLink>
         </div>
@@ -561,8 +564,8 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   white-space: nowrap;
   transition: color 0.2s ease, text-decoration-color 0.2s ease;
 
-  &:hover,
-  &:focus-visible {
+  &:not(.device-split__uuid--plain):hover,
+  &:not(.device-split__uuid--plain):focus-visible {
     color: var(--split-current);
     text-decoration-color: currentColor;
   }
@@ -926,8 +929,8 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   text-underline-offset: 3px;
   transition: color 0.2s ease, text-decoration-color 0.2s ease;
 
-  &:hover,
-  &:focus-visible {
+  &:not(.device-split__uuid--plain):hover,
+  &:not(.device-split__uuid--plain):focus-visible {
     color: var(--split-current);
     text-decoration-color: currentColor;
   }

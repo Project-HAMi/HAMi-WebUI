@@ -80,7 +80,7 @@ export const buildContainerCardTypeMap = (cards = [], { nodeUid = '', nodeName =
       if (itemNodeName === targetNodeName) keys.forEach((key) => { scoped[key] = type; });
       continue;
     }
-    if ((!targetNodeUid && !targetNodeName) || (!itemNodeUid && !itemNodeName)) {
+    if (!targetNodeUid && !targetNodeName) {
       keys.forEach((key) => { fallback[key] = type; });
     }
   }
@@ -146,7 +146,7 @@ export const resolveContainerSplitDeviceIds = (detail = {}) => {
   return ordered;
 };
 
-// Show per-card memory only when every allocated card shares the same size; otherwise show total memory accurately.
+// Show per-card memory only when each entry maps to a distinct physical card with identical memory; otherwise show total.
 export const resolveContainerMemoryDisplay = (detail) => {
   if (!detail || typeof detail !== 'object') {
     return { value: '--', labelKey: 'task.singleCardMemory' };
@@ -157,12 +157,36 @@ export const resolveContainerMemoryDisplay = (detail) => {
   const deviceMemories = devices.map((device) => readNonNegativeNumber(device?.allocatedMem));
 
   if (devices.length > 1) {
-    const allKnown = deviceMemories.every((mem) => mem !== undefined);
-    const uniform = allKnown
-      && deviceMemories.every((mem) => mem === deviceMemories[0])
-      && (allocatedMem === undefined || Math.abs(deviceMemories[0] * devices.length - allocatedMem) <= 1);
-    if (uniform) {
-      return { value: formatGiB(deviceMemories[0]), labelKey: 'task.singleCardMemory' };
+    const byPhysicalId = new Map();
+    let hasMissingId = false;
+    let hasRepeatedPhysicalId = false;
+    let allKnown = true;
+    for (let index = 0; index < devices.length; index += 1) {
+      const id = readText(devices[index]?.id);
+      const mem = deviceMemories[index];
+      if (mem === undefined) allKnown = false;
+      if (!id) {
+        hasMissingId = true;
+        continue;
+      }
+      if (byPhysicalId.has(id)) {
+        hasRepeatedPhysicalId = true;
+        const prev = byPhysicalId.get(id);
+        byPhysicalId.set(id, prev !== undefined && mem !== undefined ? prev + mem : undefined);
+      } else {
+        byPhysicalId.set(id, mem);
+      }
+    }
+    const cardMemories = Array.from(byPhysicalId.values());
+    const uniformDistinctCards = !hasMissingId
+      && !hasRepeatedPhysicalId
+      && allKnown
+      && cardMemories.length === devices.length
+      && cardMemories.every((mem) => mem === cardMemories[0])
+      && (allocatedDevices === undefined || allocatedDevices === cardMemories.length)
+      && (allocatedMem === undefined || Math.abs(cardMemories[0] * cardMemories.length - allocatedMem) <= 1);
+    if (uniformDistinctCards) {
+      return { value: formatGiB(cardMemories[0]), labelKey: 'task.singleCardMemory' };
     }
     const totalMiB = allocatedMem !== undefined
       ? allocatedMem

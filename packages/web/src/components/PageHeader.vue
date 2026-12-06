@@ -71,7 +71,7 @@ const goBack = () => {
     router.back();
     return;
   }
-  router.push(props.fallbackTo || '/overview');
+  router.replace(props.fallbackTo || '/overview');
 };
 </script>
 
