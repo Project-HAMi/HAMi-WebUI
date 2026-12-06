@@ -189,7 +189,7 @@ import {
 import { getSplitIcon, getSplitModeKey } from './split-mode.mjs';
 import VendorMark from './VendorMark.vue';
 import MetricHelp from './MetricHelp.vue';
-import { cardHealth, cardHealthDisplay } from '@/views/accelerators/card-health.mjs';
+import { cardHealthDisplay } from '@/views/accelerators/card-health.mjs';
 import { getShapeUnknownReasonKey } from '@/views/workloads/allocation-display.mjs';
 import { buildWorkloadDetailLocation, formatWorkloadName } from '@/views/workloads/workload-identity.mjs';
 import { buildWorkloadGroupLocation } from '@/views/workloads/workload-group-display.mjs';
@@ -202,6 +202,7 @@ const props = defineProps({
   highlight: { type: Object, default: undefined },
   status: { type: String, default: 'ready' },
   showDevice: { type: Boolean, default: false },
+  healthStatus: { type: String, default: '' },
   stackSummary: { type: Boolean, default: false },
   showSharedCount: { type: Boolean, default: true },
   showSummary: { type: Boolean, default: true },
@@ -234,8 +235,8 @@ const split = computed(() => {
 });
 const openCells = computed(() => (split.value.cells || []).filter((cell) => cell.state !== 'used'));
 const deviceHealth = computed(() => (
-  props.showDevice && cardHealth(props.device) === 'unhealthy'
-    ? cardHealthDisplay(props.device, t)
+  props.showDevice && props.healthStatus === 'unhealthy'
+    ? cardHealthDisplay({ health: false }, t)
     : null
 ));
 const modeText = computed(() => {
@@ -420,7 +421,8 @@ const summary = computed(() => {
     parts.push({ text: value.total
       ? t('card.split.memoryUsed', { used: `${memoryPrefix}${memoryText(reportedUsed)}`, total: memoryText(value.total) })
       : t('card.split.memoryUnknown') });
-    if (value.over) parts.push({ text: t('card.split.memoryOver', { size: memoryText(value.over) }), warning: true });
+    const over = value.total ? Math.max(reportedUsed - value.total, 0) : 0;
+    if (over) parts.push({ text: t('card.split.memoryOver', { size: memoryText(over) }), warning: true });
   }
   if (value.truncated) {
     parts.push({

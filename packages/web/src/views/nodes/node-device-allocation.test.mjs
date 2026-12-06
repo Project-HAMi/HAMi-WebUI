@@ -297,3 +297,44 @@ test('init reservations keep scheduler totals separate from the app workload dia
   const [ambiguous] = build([device({ hasInitReservation: true, nodeAllocationComplete: false })], []);
   assert.equal(ambiguous.allocationStatus, 'partial');
 });
+
+test('node device health requires confirmed physical health or Ascend910C module evidence and ignores inventory failure', async () => {
+  const devices = [
+    device({ uuid: 'gpu-1-bad', vendor: 'NVIDIA', type: 'H100', health: false, vgpuUsed: 0, memoryUsed: 0, coreUsed: 0 }),
+    device({ uuid: 'gpu-2-missing', vendor: 'NVIDIA', type: 'H100', health: false, vgpuUsed: 0, memoryUsed: 0, coreUsed: 0 }),
+    device({ uuid: 'gpu-3-ok', vendor: 'NVIDIA', type: 'H100', health: true, vgpuUsed: 0, memoryUsed: 0, coreUsed: 0 }),
+    device({ uuid: 'gpu-4-910c', vendor: 'Ascend', type: 'Ascend910C', health: false, vgpuUsed: 0, memoryUsed: 0, coreUsed: 0 }),
+  ];
+  const physicalInventory = {
+    nodes: [{ name: node.name, uid: node.uid }],
+    devices: [
+      { node: node.name, provider: 'NVIDIA', deviceId: 'gpu-1-bad', healthy: false },
+      { node: node.name, provider: 'NVIDIA', deviceId: 'gpu-2-missing', healthy: undefined },
+      { node: node.name, provider: 'NVIDIA', deviceId: 'gpu-3-ok', healthy: true },
+    ],
+  };
+  const entries = build(devices, [], { physicalInventory });
+  assert.deepEqual(
+    entries.map((entry) => [entry.device.uuid, entry.health]),
+    [
+      ['gpu-1-bad', 'unhealthy'],
+      ['gpu-2-missing', 'unknown'],
+      ['gpu-3-ok', 'healthy'],
+      ['gpu-4-910c', 'unhealthy'],
+    ],
+  );
+
+  // Failing physical inventory must not block allocation loading or treat registration health: false as unhealthy.
+  const states = [];
+  const loader = createNodeDeviceAllocationLoader({
+    getDevices: async () => ({ list: [devices[0]] }),
+    getContainers: async () => ({ items: [] }),
+    getInventory: async () => { throw new Error('inventory down'); },
+    onChange: (state) => states.push(state),
+  });
+  await loader.load(node);
+  assert.equal(states.at(-1).status, 'ready');
+  assert.equal(states.at(-1).entries[0].allocationStatus, 'complete');
+  assert.equal(states.at(-1).entries[0].health, 'unknown');
+  loader.dispose();
+});

@@ -10880,6 +10880,12 @@ test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precisio
       vgpuUsed: 2, vgpuTotal: 4, coreUsed: 0, coreTotal: 100, coreUsedKnown: false, coreUnknownCount: 2,
       memoryUsed: 8192, memoryTotal: 65536,
     },
+    'k100-partial-mem': {
+      uuid: 'k100-partial-mem', nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', type: 'HCU-K100_AI', vendor: 'HCU',
+      health: true, mode: '', unconfigured: false, nodeAllocationComplete: true,
+      vgpuUsed: 1, vgpuTotal: 4, coreUsed: 25, coreTotal: 100, coreUsedKnown: true, coreUnknownCount: 0,
+      memoryUsed: 16384, memoryTotal: 65536,
+    },
     'ascend-unconf': {
       uuid: 'ascend-unconf', nodeName: 'ascend-910-legacy-000', nodeUid: 'node-ascend-legacy', type: 'Ascend910', vendor: 'Ascend',
       health: false, mode: 'template', unconfigured: true, nodeAllocationComplete: true,
@@ -10903,6 +10909,13 @@ test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precisio
       owner: { apiVersion: 'v1', kind: 'Pod', name: 'hcu-share', uid: 'pod-hcu-1' },
     }],
     'c500-unknown': [],
+    'k100-partial-mem': [{
+      name: 'worker-0', appName: 'hcu-partial', podUid: 'pod-hcu-partial', namespace: 'lab-team-a',
+      nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', status: 'success', type: 'HCU',
+      deviceIds: ['k100-partial-mem'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+      devices: [{ id: 'k100-partial-mem', type: 'HCU', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: '' }],
+      owner: { apiVersion: 'v1', kind: 'Pod', name: 'hcu-partial', uid: 'pod-hcu-partial' },
+    }],
     'ascend-unconf': [],
     'gpu-shared': [
       {
@@ -10966,6 +10979,13 @@ test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precisio
     const c500Readings = await readMetrics()
     assert.deepEqual(c500Readings, ['--', '--', '8 GiB (12.5%)', '--'])
     assert.match(await page.locator('.resource-card-sr-only').textContent(), /2 allocations have an unknown compute share/)
+
+    // 2b. Equal holder count with higher device memoryUsed still marks incomplete and reports 16 GiB (not 8 GiB).
+    await page.goto(`${target}${basePath}accelerators/k100-partial-mem?nodeUid=node-hygon`, { waitUntil: 'networkidle' })
+    const partialSplit = page.locator('.device-split-block .device-split[aria-busy="false"]')
+    await partialSplit.waitFor()
+    assert.match(await partialSplit.locator('.device-split__summary').textContent(), /16 GiB of 64 GiB allocated/)
+    assert.match(await partialSplit.locator('.device-split__item.is-warning').textContent(), /Showing visible app containers only/)
 
     // 3. P1-08: unconfigured Ascend910 never fabricates 32 GiB unallocated and adds no fault banner.
     await page.goto(`${target}${basePath}accelerators/ascend-unconf?nodeUid=node-ascend-legacy`, { waitUntil: 'networkidle' })
@@ -11058,6 +11078,11 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
       vgpuUsed: 0, vgpuTotal: 10, memoryUsed: 0, memoryTotal: 81920, coreUsed: 0, coreTotal: 100, coreUsedKnown: true,
     },
     {
+      uuid: 'GPU-missing-health', nodeUid: 'node-h100', nodeName: 'nvidia-h100-001', nodeAllocationComplete: true,
+      type: 'NVIDIA-H100-SXM5-80GB', vendor: 'NVIDIA', mode: 'hami-core', unconfigured: false, health: false,
+      vgpuUsed: 0, vgpuTotal: 10, memoryUsed: 0, memoryTotal: 81920, coreUsed: 0, coreTotal: 100, coreUsedKnown: true,
+    },
+    {
       uuid: 'GPU-ok-h100', nodeUid: 'node-h100', nodeName: 'nvidia-h100-001', nodeAllocationComplete: true,
       type: 'NVIDIA-H100-SXM5-80GB', vendor: 'NVIDIA', mode: 'hami-core', unconfigured: false, health: true,
       vgpuUsed: 0, vgpuTotal: 10, memoryUsed: 0, memoryTotal: 81920, coreUsed: 0, coreTotal: 100, coreUsedKnown: true,
@@ -11070,15 +11095,32 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
       type: 'Ascend910', vendor: 'Ascend', mode: 'template', health: true, unconfigured: true,
       coreTotal: 100, coreUsed: 0, coreUsedKnown: true, memoryTotal: 32768, memoryUsed: 0, vgpuTotal: 8, vgpuUsed: 0,
     },
+    {
+      uuid: 'k100-prec-0', nodeUid: 'node-hygon', nodeName: 'hygon-k100-000',
+      type: 'HCU-K100_AI', vendor: 'NVIDIA', mode: '', health: true, unconfigured: false,
+      coreTotal: 100, coreUsed: 25, coreUsedKnown: true, memoryTotal: 65536, memoryUsed: 8192, vgpuTotal: 4, vgpuUsed: 1,
+    },
   ]
 
+  const inventoryNodes = [
+    { name: 'nvidia-h100-001', uid: 'node-h100' },
+    { name: 'ascend-910-legacy-000', uid: 'node-ascend-legacy' },
+    { name: 'hygon-k100-000', uid: 'node-hygon' },
+  ]
+  const inventoryDevices = [
+    { node: 'nvidia-h100-001', deviceId: 'GPU-bad-h100', model: 'NVIDIA-H100-SXM5-80GB', provider: 'NVIDIA', healthy: false },
+    { node: 'nvidia-h100-001', deviceId: 'GPU-missing-health', model: 'NVIDIA-H100-SXM5-80GB', provider: 'NVIDIA' },
+    { node: 'nvidia-h100-001', deviceId: 'GPU-ok-h100', model: 'NVIDIA-H100-SXM5-80GB', provider: 'NVIDIA', healthy: true },
+    { node: 'ascend-910-legacy-000', deviceId: 'ascend-910-unconf-0', model: 'Ascend910', provider: 'Ascend', healthy: true },
+    { node: 'hygon-k100-000', deviceId: 'k100-prec-0', model: 'HCU-K100_AI', provider: 'NVIDIA', healthy: true },
+  ]
+
+  await page.route('**/api/v1/nodes/*/containers?*', (route) => {
+    const uid = new URL(route.request().url()).pathname.split('/').at(-2)
+    return route.fulfill({ json: { code: 0, allocationNodeUid: uid, items: [], total: 0 } })
+  })
   await page.route('**/api/v1/nodes/*', (route) => {
-    const pathname = new URL(route.request().url()).pathname
-    if (pathname.endsWith('/containers')) {
-      const uid = pathname.split('/').at(-2)
-      return route.fulfill({ json: { code: 0, allocationNodeUid: uid, items: [], total: 0 } })
-    }
-    const uid = pathname.split('/').at(-1)
+    const uid = new URL(route.request().url()).pathname.split('/').at(-1)
     return route.fulfill({ json: nodesByUid[uid] || {} })
   })
   await page.route('**/api/v1/devices?*', (route) => {
@@ -11087,7 +11129,14 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
     return route.fulfill({ json: { code: 0, list, total: list.length } })
   })
   await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { code: 0, list: listDevices, total: listDevices.length } }))
-  await routePhysicalFixture(page, listDevices)
+  await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({
+    json: {
+      nodes: inventoryNodes,
+      devices: inventoryDevices,
+      nodeCoverage: coverageFixture('node', inventoryNodes.length),
+      deviceCoverage: coverageFixture('device', inventoryDevices.length),
+    },
+  }))
 
   const readNodeWording = async() => ({
     memoryTitle: (await page.locator('.node-system-resource-cards .resource-card-sub-title').nth(1).textContent()).trim(),
@@ -11095,8 +11144,11 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
   })
 
   try {
-    // 1. P1-07: unhealthy idle H100 visibly displays Abnormal / 异常 in NodeDeviceAllocation without overflow.
-    for (const [locale, expectedBadge, sectionName] of [['en', 'Abnormal', 'Device allocation'], ['zh-CN', '异常', '设备分配']]) {
+    // 1. P1-07: confirmed unhealthy idle H100 displays Abnormal / 异常 alongside idle text, while omitted physical health stays unknown.
+    for (const [locale, expectedBadge, sectionName, idleText] of [
+      ['en', 'Abnormal', 'Device allocation', 'No allocations'],
+      ['zh-CN', '异常', '设备分配', '暂无分配'],
+    ]) {
       if (locale === 'zh-CN') {
         await page.getByRole('button', { name: '中文', exact: true }).click()
         await page.locator('html[lang="zh-CN"]').waitFor()
@@ -11105,12 +11157,20 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
       await page.goto(`${target}${basePath}nodes/node-h100`, { waitUntil: 'networkidle' })
       const section = page.getByRole('region', { name: sectionName, exact: true })
       const badCard = section.locator('article[data-device-id="GPU-bad-h100"]')
+      const missingCard = section.locator('article[data-device-id="GPU-missing-health"]')
       const okCard = section.locator('article[data-device-id="GPU-ok-h100"]')
       await badCard.waitFor()
       assert.equal(await badCard.getAttribute('data-device-health'), 'unhealthy')
       assert.equal(await badCard.locator('.device-split.is-unhealthy').count(), 1)
       assert.equal((await badCard.locator('.device-split__health').textContent()).trim(), expectedBadge)
+      assert.equal(await badCard.getByText(idleText, { exact: true }).count(), 1, 'Idle unhealthy card must reach complete state')
+      assert.equal(await missingCard.getAttribute('data-device-health'), 'unknown')
+      assert.equal(await missingCard.locator('.device-split.is-unhealthy').count(), 0)
+      assert.equal(await missingCard.locator('.device-split__health').count(), 0, 'Omitted physical health must not show Abnormal even when registration health is false')
+      assert.equal(await missingCard.getByText(idleText, { exact: true }).count(), 1)
+      assert.equal(await okCard.getAttribute('data-device-health'), 'healthy')
       assert.equal(await okCard.locator('.device-split__health').count(), 0)
+      assert.equal(await okCard.getByText(idleText, { exact: true }).count(), 1)
       for (const width of [1280, 390]) {
         await page.setViewportSize({ width, height: 800 })
         const overflow = await badCard.evaluate((el) => el.scrollWidth > el.clientWidth + 1)
@@ -11181,6 +11241,11 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
       assert.equal(badgeGeometry.cellOverflow, false, `Status cell overflowed at ${width}px: ${JSON.stringify(badgeGeometry)}`)
       assert.ok(badgeGeometry.width >= 60 && badgeGeometry.height >= 16)
     }
+
+    // 4. P2-01 list parity: compute remaining preserves 2-decimal precision (0.75/1 instead of 0.8/1).
+    const precRow = page.locator('.accelerator-table tbody tr', { has: page.getByRole('link', { name: 'k100-prec-0', exact: true }) })
+    await precRow.waitFor()
+    assert.equal((await precRow.locator('.card-remaining-statistics .count').first().textContent()).trim(), '0.75/1')
   } finally {
     await page.close()
   }

@@ -231,14 +231,21 @@ export const parseDeviceSplitPage = (result, pageSize = 100) => {
   return { items, totalContainers, truncated };
 };
 
-export const hasIncompleteOccupancy = (device = {}, holders = [], truncated = false) => Boolean(
-  truncated
-    || device.hasInitReservation === true
-    || device.nodeAllocationComplete === false
-    || positive(device.vgpuUsed) > holders.length
-    || (positive(device.memoryUsed) > 0 && holders.length === 0)
-    || (positive(device.coreUsed) > 0 && holders.length === 0),
-);
+export const hasIncompleteOccupancy = (device = {}, holders = [], truncated = false) => {
+  const holderMemory = holders.reduce((sum, holder) => sum + positive(holder.memoryMiB), 0);
+  const holderCores = holders.reduce(
+    (sum, holder) => (holder.coresKnown ? sum + positive(holder.cores) : sum),
+    0,
+  );
+  return Boolean(
+    truncated
+      || device.hasInitReservation === true
+      || device.nodeAllocationComplete === false
+      || positive(device.vgpuUsed) > holders.length
+      || positive(device.memoryUsed) > holderMemory
+      || ((device.coreUsedKnown !== false || holders.length === 0) && positive(device.coreUsed) > holderCores),
+  );
+};
 
 export const buildDeviceSplit = ({
   device = {},

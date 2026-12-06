@@ -23,7 +23,7 @@
           :key="entry.device.uuid"
           class="node-device"
           :data-device-id="entry.device.uuid"
-          :data-device-health="cardHealth(entry.device)"
+          :data-device-health="entry.health"
           tabindex="-1"
         >
           <DeviceSplit
@@ -31,6 +31,7 @@
             :device="entry.device"
             :containers="entry.containers"
             show-device
+            :health-status="entry.health"
             stack-summary
             :show-holders="false"
             :show-shared-count="false"
@@ -103,6 +104,7 @@
           :device="selected.device"
           :containers="selected.containers"
           show-device
+          :health-status="selected.health"
           stack-summary
           :show-chart="selected.allocationStatus === 'complete'"
           :show-summary="selected.allocationStatus === 'complete'"
@@ -125,7 +127,6 @@ import { useI18n } from 'vue-i18n';
 import { ChevronDownIcon, ChevronRightIcon, CloseIcon } from 'tdesign-icons-vue-next';
 import RefreshButton from '@/components/RefreshButton.vue';
 import DeviceSplit from '@/components/DeviceSplit.vue';
-import { cardHealth } from '@/views/accelerators/card-health.mjs';
 import useNodeDeviceAllocation from './useNodeDeviceAllocation';
 import { readAllocationNumber } from './node-device-allocation.mjs';
 

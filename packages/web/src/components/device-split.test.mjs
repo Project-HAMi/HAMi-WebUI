@@ -332,6 +332,28 @@ test('unknown-mode cards with reported core or memory usage and empty holders re
   assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', vgpuUsed: 0, memoryUsed: 0, coreUsed: 0 }, []), false);
 });
 
+test('equal holder counts still mark incomplete when device memory or known core totals exceed visible holders', () => {
+  const memMismatch = buildDeviceSplit({
+    device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 16384, memoryTotal: 65536, coreUsed: 25, coreUsedKnown: true },
+    containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
+  });
+  assert.equal(memMismatch.incomplete, true);
+  assert.equal(memMismatch.freeKnown, false);
+  assert.equal(memMismatch.free, 0);
+
+  const coreMismatch = buildDeviceSplit({
+    device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 8192, memoryTotal: 65536, coreUsed: 50, coreUsedKnown: true },
+    containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
+  });
+  assert.equal(coreMismatch.incomplete, true);
+
+  const exact = buildDeviceSplit({
+    device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 8192, memoryTotal: 65536, coreUsed: 25, coreUsedKnown: true },
+    containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
+  });
+  assert.equal(exact.incomplete, false);
+});
+
 test('holderSecondaryIdentity distinguishes pods and containers sharing one owner without repeating the owner name', () => {
   assert.equal(
     holderSecondaryIdentity({
