@@ -24,16 +24,6 @@
             :options="statusOptions"
             :aria-label="$t('dashboard.nodeStatus')"
           />
-          <t-select
-            class="inventory-filter-select"
-            v-model="filters.type"
-            clearable
-            filterable
-            :filter="filterOption"
-            :popup-props="{ overlayClassName: 'select-option-label-popup', overlayInnerStyle: fitPopupToOptions }"
-            :placeholder="$t('node.allTypes')"
-            :options="cardTypeOptions"
-          />
           <t-input
             v-model="filters.keyword"
             class="list-keyword-search inventory-filter-search"
@@ -45,8 +35,10 @@
               <search-icon aria-hidden="true" />
             </template>
           </t-input>
+          <FilterPopover :facets="filterFacets" @select="onFilterSelect" @clear="clearScopeFilters" />
         </div>
       </toolbar>
+      <ActiveFilterTags :tags="filterTags" @remove="removeScopeFilter" @clear="clearScopeFilters" />
       <stateful-table
         :status="tableStatus"
         :refreshing="tableRefreshing"
@@ -88,11 +80,12 @@ import PreviewBar from '@/components/previewBar.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
 import SegmentedControl from '@/components/SegmentedControl/index.vue';
 import Toolbar from '@/components/TablePlus/Toolbar.vue';
+import FilterPopover from '@/components/TablePlus/FilterPopover.vue';
+import ActiveFilterTags from '@/components/TablePlus/ActiveFilterTags.vue';
 import StatefulTable from '@/components/TablePlus/StatefulTable.vue';
 import TablePagination from '@/components/TablePlus/Pagination.vue';
 import TextPlus from '@/components/TextPlus.vue';
 import { buildNodeDetailLocation } from './detail-location.mjs';
-import SelectOptionLabel from '@/components/SelectOptionLabel.vue';
 import { roundToDecimal, getResourceColor } from '@/utils';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { SearchIcon } from 'tdesign-icons-vue-next';
@@ -101,8 +94,7 @@ import { useI18n } from 'vue-i18n';
 import useTableColumnVisibility from '@/hooks/useTableColumnVisibility';
 import useLocalPagination from '@/hooks/useLocalPagination';
 import { readQuery, sameQuery, writeQuery } from '@/hooks/route-filters.mjs';
-import { createOptionFilter, matchesKeywords, parseKeywords } from '@/utils/keyword-search.mjs';
-import { fitPopupToOptions } from '@/utils/select-popup.mjs';
+import { matchesKeywords, parseKeywords } from '@/utils/keyword-search.mjs';
 import useFetchList from '@/hooks/useFetchList';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
 import {
@@ -119,6 +111,10 @@ const filters = reactive({
   type: undefined,
   keyword: '',
 });
+// GPU type lives in the filter popover and reads back as a removable tag.
+const filterTags = computed(() => (filters.type ? [{ key: 'type', label: t('card.model'), value: filters.type }] : []));
+const removeScopeFilter = (key) => { filters[key] = undefined; };
+const clearScopeFilters = () => { filters.type = undefined; };
 // Filter the full result before paginating so option counts cover every match.
 const tableState = useFetchList(async () => {
   const reply = await apiClient.listNodes();
@@ -134,7 +130,6 @@ const {
   refreshing: tableRefreshing,
   status: tableStatus,
 } = tableState;
-const filterOption = createOptionFilter();
 const vendorDistribution = computed(() => buildNodeVendorDistribution(tableData.value));
 const rankings = computed(() => buildNodeRankings(tableData.value));
 const nodeModels = computed(() => [...new Set(tableData.value.flatMap((node) => node.type ?? []))]
@@ -144,15 +139,20 @@ const statusOptions = computed(() => [
   { value: 'schedulable', label: t('node.schedulable'), count: statusNodeCount.value('schedulable') },
   { value: 'temporarilyUnschedulable', label: t('node.temporarilyUnschedulable'), count: statusNodeCount.value('temporarilyUnschedulable') },
 ]);
-const cardTypeOptions = computed(() => [
-  // An empty value keeps "All" pickable without showing its label as typed text before a filter is chosen.
-  { label: t('node.allTypes'), value: '' },
-  ...nodeModels.value.map((type) => ({
+const filterFacets = computed(() => [{
+  key: 'type',
+  label: t('card.model'),
+  value: filters.type,
+  allLabel: t('node.allTypes'),
+  options: nodeModels.value.map((type) => ({
     label: type,
     value: type,
-    content: () => <SelectOptionLabel label={type} {...nodeCount(typeNodeCounts.value.get(type))} />,
+    ...nodeCount(typeNodeCounts.value.get(type)),
   })),
-]);
+}]);
+const onFilterSelect = ({ key, value }) => {
+  filters[key] = value || undefined;
+};
 
 const handleClick = ({ data: { uid, name } = {} }) => {
   const node = tableData.value.find((row) => (uid && row.uid === uid) || row.name === name);

@@ -1,7 +1,10 @@
 <template>
   <div class="home-block" :class="{ 'home-block--detail': variant === 'detail' }">
     <div class="home-block-header" v-if="title">
-      <div class="title">{{ title }}</div>
+      <div class="title">
+        <span class="title__text">{{ title }}</span>
+        <slot name="title-suffix" />
+      </div>
       <div class="extra">
         <slot name="extra" />
       </div>
@@ -34,6 +37,10 @@ defineProps({
     align-items: center;
     justify-content: space-between;
     .title {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
       color: #1d2b3a;
       font-family: var(--td-font-family);
       font-size: 16px;
@@ -41,6 +48,12 @@ defineProps({
       font-weight: 500;
       line-height: 20px; /* 142.857% */
       margin-bottom: 0;
+
+      &__text {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
     }
   }
 }
@@ -49,7 +62,7 @@ defineProps({
   padding: 12px 16px 16px;
   box-shadow: none;
 
-  > .home-block-header > .title {
+  > .home-block-header .title {
     line-height: 28px;
   }
 

@@ -36,15 +36,23 @@ const REASON_SUMMARY_KEYS = Object.freeze({
   PostStartHookError: 'start',
 });
 
-const getSummary = (code, detail, hasPastFailure, translate) => {
+const getSummary = (code, detail, hasPastFailure, translate, scope = '') => {
   const summary = (key) => translate(`task.statusInfo.${key}`);
   // Current state wins over stale termination/readiness evidence.
   if (code === 'unknown' || code === 'terminating' || code === 'closed' || code === 'not_ready') {
     return summary(`summary.${code}`);
   }
   if (code === 'success') {
-    if (detail.podReady === 'False') return summary('podNotReady');
-    if (detail.podReady === 'Unknown') return summary('podReadinessUnknown');
+    if (detail.podReady === 'False') {
+      if (scope === 'group') return summary('groupScopeNotReady');
+      if (scope === 'pod') return summary('podScopeNotReady');
+      return summary('podNotReady');
+    }
+    if (detail.podReady === 'Unknown') {
+      if (scope === 'group') return summary('groupScopeReadinessUnknown');
+      if (scope === 'pod') return summary('podScopeReadinessUnknown');
+      return summary('podReadinessUnknown');
+    }
     if (hasPastFailure) return summary(detail.lastTerminationReason === 'OOMKilled' ? 'recoveredOom' : 'recoveredFailure');
     return summary('summary.success');
   }
@@ -88,7 +96,7 @@ export const getWorkloadStatus = (workload = {}, translate, now = Date.now()) =>
     || (hasText(detail.lastTerminationReason) && detail.lastTerminationReason !== 'Completed')
   );
 
-  const lines = [getSummary(code, detail, hasPastFailure, translate)];
+  const lines = [getSummary(code, detail, hasPastFailure, translate, workload.scope)];
   const addNumber = (key, value) => lines.push(`${translate(`task.statusInfo.${key}`)}: ${value}`);
   // One conclusion and at most two useful numbers; full evidence remains in the API.
   if (!['unknown', 'terminating', 'closed'].includes(code)) {

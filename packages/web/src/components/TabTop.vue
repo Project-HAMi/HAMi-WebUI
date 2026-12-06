@@ -32,6 +32,9 @@
         <span class="tab-top-sr-only" role="status">{{ t('common.loading') }}</span>
       </template>
       <template v-else>
+        <p v-if="activeStatus === 'error' && displayItems.length" class="tab-top-error" role="alert">
+          {{ $t('dashboard.metricQueryFailed') }}
+        </p>
         <div
           v-for="item in displayItems"
           :key="item.physicalKey ?? item.name"
@@ -92,8 +95,13 @@ const props = defineProps({
   config: Array,
   onClick: Function,
 });
+const emit = defineEmits(['tab-change']);
 const { t } = useI18n();
 const tabActive = ref('');
+
+watch(tabActive, (val) => {
+  if (val) emit('tab-change', val);
+});
 
 watch(
   () => props.config,
@@ -274,6 +282,17 @@ const handleItemClick = (item) => {
   text-decoration: underline;
   text-decoration-skip-ink: none;
   text-underline-offset: 4px;
+}
+
+.tab-top-error {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid #f7d6d4;
+  border-radius: 6px;
+  background: #fef0ef;
+  color: #d54941;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .tab-top-empty {

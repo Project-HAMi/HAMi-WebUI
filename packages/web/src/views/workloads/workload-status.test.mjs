@@ -245,3 +245,39 @@ test('an unconfirmed state reads as abnormal and explains the likely cause', () 
   assert.equal(result.hasDetails, true);
   assert.equal(result.description, '无法确认状态，常见于节点失联。');
 });
+
+test('pod and group scope readiness messages avoid container wording when podReady is False or Unknown', () => {
+  const podNotReady = getWorkloadStatus({
+    status: 'success',
+    scope: 'pod',
+    statusDetail: { podReady: 'False' },
+  }, english);
+  assert.equal(podNotReady.hasDetails, true);
+  assert.equal(podNotReady.description, en.task.statusInfo.podScopeNotReady);
+  assert.doesNotMatch(podNotReady.description, /This container is ready/);
+
+  const podUnknownZh = getWorkloadStatus({
+    status: 'success',
+    scope: 'pod',
+    statusDetail: { podReady: 'Unknown' },
+  }, chinese);
+  assert.equal(podUnknownZh.hasDetails, true);
+  assert.equal(podUnknownZh.description, zh.task.statusInfo.podScopeReadinessUnknown);
+  assert.doesNotMatch(podUnknownZh.description, /当前容器已就绪/);
+
+  const groupNotReady = getWorkloadStatus({
+    status: 'success',
+    scope: 'group',
+    statusDetail: { podReady: 'False' },
+  }, english);
+  assert.equal(groupNotReady.hasDetails, true);
+  assert.equal(groupNotReady.description, en.task.statusInfo.groupScopeNotReady);
+
+  const groupUnknownZh = getWorkloadStatus({
+    status: 'success',
+    scope: 'group',
+    statusDetail: { podReady: 'Unknown' },
+  }, chinese);
+  assert.equal(groupUnknownZh.hasDetails, true);
+  assert.equal(groupUnknownZh.description, zh.task.statusInfo.groupScopeReadinessUnknown);
+});

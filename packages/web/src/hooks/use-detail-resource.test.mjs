@@ -162,3 +162,52 @@ test('switching entities aborts the in-flight AbortSignal and suppresses abort r
   assert.equal(state.status.value, REQUEST_STATUS.READY);
   assert.equal(state.data.value.uuid, 'gpu-b');
 });
+
+test('consumeCached performs single-use handoff without request or loading flicker and retry bypasses cache', async () => {
+  const source = ref('alias-uid');
+  const cache = new Map();
+  const requests = [];
+  const statuses = [];
+  const state = useDetailResource({
+    source,
+    consumeCached: (key) => {
+      if (!cache.has(key)) return undefined;
+      const val = cache.get(key);
+      cache.delete(key);
+      return val;
+    },
+    request: async (key) => {
+      requests.push(key);
+      if (key === 'alias-uid') {
+        const reply = { uuid: 'canonical-uid', redirectUid: 'canonical-uid', version: 1 };
+        cache.set('canonical-uid', reply);
+        return reply;
+      }
+      return { uuid: key, version: 2 };
+    },
+    classify: (payload, key) => classifyDetailPayload(
+      payload?.uuid === key || (payload?.redirectUid && payload?.uuid === payload.redirectUid) ? { uuid: key } : payload,
+      { identityKeys: ['uuid'], expectedIdentity: { uuid: key } },
+    ),
+  });
+
+  await flushPromises();
+  assert.deepEqual(requests, ['alias-uid']);
+  assert.equal(state.status.value, REQUEST_STATUS.READY);
+
+  // Switching source to canonical-uid consumes the handoff once without firing a second request or clearing to loading.
+  statuses.push(state.status.value);
+  source.value = 'canonical-uid';
+  await nextTick();
+  statuses.push(state.status.value);
+  assert.deepEqual(statuses, [REQUEST_STATUS.READY, REQUEST_STATUS.READY]);
+  assert.deepEqual(requests, ['alias-uid']);
+  assert.equal(state.data.value.version, 1);
+
+  // Even if cache is repopulated, retry() must pass skipCache: true and hit request().
+  cache.set('canonical-uid', { uuid: 'canonical-uid', version: 99 });
+  await state.retry();
+  assert.deepEqual(requests, ['alias-uid', 'canonical-uid']);
+  assert.equal(state.data.value.version, 2);
+  assert.equal(cache.has('canonical-uid'), true);
+});

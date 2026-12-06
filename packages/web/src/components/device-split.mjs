@@ -19,13 +19,20 @@ const workloadOf = (container) => ({
   container: container.name,
   appName: container.appName,
   namespace: container.namespace,
+  owner: container.owner?.uid && container.owner?.name ? container.owner : null,
 });
 
-const isCurrent = (workload, highlight) => Boolean(
-  highlight?.podUid && highlight?.container
-    && workload.podUid === highlight.podUid
-    && workload.container === highlight.container,
-);
+const isCurrent = (workload, highlight) => {
+  if (!workload?.podUid) return false;
+  if (Array.isArray(highlight?.podUids) && highlight.podUids.length > 0) {
+    return highlight.podUids.includes(workload.podUid);
+  }
+  return Boolean(
+    highlight?.podUid && highlight?.container
+      && workload.podUid === highlight.podUid
+      && workload.container === highlight.container,
+  );
+};
 
 // One entry per allocation on the device; a container can hold two MIG
 // instances of one GPU.
@@ -106,7 +113,9 @@ export const buildMigSplit = (device, holders, { truncated = false, incomplete =
     });
   const occupied = Array(slots).fill(false);
   blocks.forEach((block) => covers(block.placement).forEach((slot) => { occupied[slot] = true; }));
-  const completeProfiles = profiles.length > 0 && !truncated && !incomplete;
+  const overlapping = laneEnds.length > 1;
+  const beyondRegistered = registered > 0 && reach > registered;
+  const completeProfiles = profiles.length > 0 && !truncated && !incomplete && !overlapping && !beyondRegistered;
   const fits = completeProfiles ? fitting(profiles, occupied) : [];
   const usable = Array(slots).fill(false);
   fits.forEach((fit) => fit.open.forEach((placement) => covers(placement).forEach((slot) => { usable[slot] = true; })));
@@ -117,7 +126,7 @@ export const buildMigSplit = (device, holders, { truncated = false, incomplete =
     blocks,
     // The rows read in the order the slices are drawn.
     holders: blocks,
-    // Without registered profiles or full container visibility, open slots remain unknown.
+    // Without registered profiles, full container visibility, or valid placement, open slots remain unknown.
     cells: occupied.map((used, slot) => {
       if (used) return { slot, state: 'used' };
       if (!completeProfiles) return { slot, state: 'unknown' };
@@ -126,8 +135,8 @@ export const buildMigSplit = (device, holders, { truncated = false, incomplete =
     fits: completeProfiles
       ? fits.filter((fit) => fit.count > 0).map(({ name, count }) => ({ name, count }))
       : undefined,
-    overlapping: laneEnds.length > 1,
-    beyondRegistered: registered > 0 && reach > registered,
+    overlapping,
+    beyondRegistered,
     truncated,
   };
 };

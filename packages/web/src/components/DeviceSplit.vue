@@ -144,15 +144,16 @@
           </span>
           <span class="split-row__compute">{{ computeLabel(holder) }}</span>
           <span class="split-row__holder">
-            <span v-if="holder.current">{{ workloadText(holder.workload) }}</span>
+            <span v-if="holder.current" :title="holderTitle(holder.workload)">{{ workloadText(holder.workload) }}</span>
             <RouterLink
               v-else-if="locationOf(holder)"
               class="split-row__link"
               :to="locationOf(holder)"
+              :title="holderTitle(holder.workload)"
               @focus="active = holder.key"
               @blur="active = ''"
             >{{ workloadText(holder.workload) }}</RouterLink>
-            <span v-else>{{ workloadText(holder.workload) }}</span>
+            <span v-else :title="holderTitle(holder.workload)">{{ workloadText(holder.workload) }}</span>
             <span v-if="holder.current" class="split-row__self">{{ $t('card.split.thisWorkload') }}</span>
           </span>
         </li>
@@ -174,6 +175,7 @@ import VendorMark from './VendorMark.vue';
 import MetricHelp from './MetricHelp.vue';
 import { getShapeUnknownReasonKey } from '@/views/workloads/allocation-display.mjs';
 import { buildWorkloadDetailLocation, formatWorkloadName } from '@/views/workloads/workload-identity.mjs';
+import { buildWorkloadGroupLocation } from '@/views/workloads/workload-group-display.mjs';
 
 const props = defineProps({
   device: { type: Object, required: true },
@@ -266,8 +268,16 @@ const computeLabel = (holder) => `${t('card.split.compute')} ${computeText(holde
 const joinParts = (parts) => parts.filter(Boolean).join(t('card.split.separator'));
 const placementText = (holder) => (split.value.kind === 'mig' && holder.placement ? slotText(holder.placement) : '');
 const workloadText = (workload) => {
+  if (workload.owner?.name) {
+    return workload.namespace ? `${workload.namespace} / ${workload.owner.name}` : workload.owner.name;
+  }
   const name = formatWorkloadName({ appName: workload.appName, name: workload.container });
   return workload.namespace ? `${workload.namespace} / ${name}` : name;
+};
+const holderTitle = (workload) => {
+  const containerName = formatWorkloadName({ appName: workload.appName, name: workload.container });
+  const base = workload.namespace ? `${workload.namespace} / ${containerName}` : containerName;
+  return workload.owner?.name ? `${workload.owner.kind || 'Workload'} ${workload.owner.name} (${base})` : base;
 };
 const hasStranded = computed(() => (split.value.cells || []).some((cell) => cell.state === 'stranded'));
 const stripGaps = computed(() => {
@@ -275,7 +285,15 @@ const stripGaps = computed(() => {
   return Math.max(parts - 1, 0) * 4;
 });
 const stripWidth = (share) => `calc((100% - var(--gaps)) * ${share})`;
-const locationOf = (holder) => buildWorkloadDetailLocation({ podUid: holder.workload.podUid, name: holder.workload.container });
+const locationOf = (holder) => {
+  if (holder.workload.owner?.uid) {
+    return buildWorkloadGroupLocation(
+      { owner: holder.workload.owner },
+      { deviceId: props.device?.uuid, nodeUid: props.device?.nodeUid },
+    );
+  }
+  return buildWorkloadDetailLocation({ podUid: holder.workload.podUid, name: holder.workload.container });
+};
 const partClass = (holder) => ({
   'is-current': holder.current,
   'is-active': active.value === holder.key,
@@ -860,14 +878,20 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   .split-rows,
   .split-rows.is-mig,
   .split-rows.is-shared {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
 
   .split-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 2px 12px;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 4px 12px;
+    min-height: 0;
     padding: 8px 12px;
+    line-height: 18px;
   }
 
   .split-row__holder {

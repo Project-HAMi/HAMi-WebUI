@@ -55,3 +55,26 @@ test('application locales map to document language tags', () => {
 test('English and Chinese expose the same translation keys', () => {
   assert.deepEqual(leafKeyPaths(en), leafKeyPaths(zh));
 });
+
+test('PR 2 workload and overview locale keys align across English and Chinese', () => {
+  const requiredKeys = [
+    ['task.group.unreadyCount', en.task.group.unreadyCount, zh.task.group.unreadyCount],
+    ['task.group.schedulingResourceNamesHint', en.task.group.schedulingResourceNamesHint, zh.task.group.schedulingResourceNamesHint],
+    ['dashboard.resourceSummary.workloadStatusHelp', en.dashboard.resourceSummary.workloadStatusHelp, zh.dashboard.resourceSummary.workloadStatusHelp],
+    ['task.group.cardsCount', en.task.group.cardsCount, zh.task.group.cardsCount],
+    ['task.group.columnDevices', en.task.group.columnDevices, zh.task.group.columnDevices],
+    ['task.group.gpuCount', en.task.group.gpuCount, zh.task.group.gpuCount],
+  ];
+  for (const [key, enVal, zhVal] of requiredKeys) {
+    assert.equal(typeof enVal, 'string', `${key} missing in en`);
+    assert.equal(typeof zhVal, 'string', `${key} missing in zh`);
+    assert.ok(enVal.trim().length > 0, `${key} empty in en`);
+    assert.ok(zhVal.trim().length > 0, `${key} empty in zh`);
+  }
+  assert.match(en.task.group.unreadyCount, /\{count\}/);
+  assert.match(zh.task.group.unreadyCount, /\{count\}/);
+  assert.match(en.task.group.cardsCount, /\{count\}/);
+  assert.match(zh.task.group.cardsCount, /\{count\}/);
+  assert.match(en.task.group.schedulingResourceNamesHint, /scheduling\.resourceNames/);
+  assert.match(zh.task.group.schedulingResourceNamesHint, /scheduling\.resourceNames/);
+});

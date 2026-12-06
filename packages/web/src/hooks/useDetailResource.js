@@ -28,6 +28,7 @@ const useDetailResource = ({
   entityKey: getEntityKey = defaultEntityKey,
   isValidSource = (value) => value !== undefined && value !== null && value !== '',
   initialData = () => ({}),
+  consumeCached,
 }) => {
   const createInitialData =
     typeof initialData === 'function' ? initialData : () => initialData;
@@ -48,10 +49,28 @@ const useDetailResource = ({
     onScopeDispose(abortActive);
   }
 
-  const load = async (sourceValue = unref(source)) => {
+  const load = async (sourceValue = unref(source), { skipCache = false } = {}) => {
     abortActive();
     const emptyData = createInitialData();
     const currentEntityKey = getEntityKey(sourceValue);
+
+    if (!skipCache && isValidSource(sourceValue) && typeof consumeCached === 'function') {
+      const cached = consumeCached(sourceValue);
+      if (cached !== undefined) {
+        state.entityKey = currentEntityKey;
+        const requestId = state.requestId + 1;
+        state.requestId = requestId;
+        resolveDetailResourceRequest(state, {
+          data: cached,
+          initialData: emptyData,
+          status: classify(cached, sourceValue),
+          requestId,
+          entityKey: currentEntityKey,
+        });
+        return;
+      }
+    }
+
     const requestId = startDetailResourceRequest(state, emptyData, {
       entityKey: currentEntityKey,
     });
@@ -93,11 +112,11 @@ const useDetailResource = ({
     }
   };
 
-  watch(source, load, { immediate: true });
+  watch(source, (sourceValue) => load(sourceValue), { immediate: true });
 
   return {
     ...toRefs(state),
-    retry: () => load(unref(source)),
+    retry: () => load(unref(source), { skipCache: true }),
   };
 };
 
