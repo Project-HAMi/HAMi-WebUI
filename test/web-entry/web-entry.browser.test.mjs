@@ -10861,3 +10861,392 @@ test('PR #400 regressions: refresh clears stale pod dimming, navigation closes s
     await page.close()
   }
 })
+
+test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precision, and shared-controller holders', { timeout: 60_000 }, async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
+  const containerQueries = []
+
+  const devicesById = {
+    'k100-0': {
+      uuid: 'k100-0', nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', type: 'HCU-K100_AI', vendor: 'HCU',
+      health: true, mode: '', unconfigured: false, nodeAllocationComplete: true,
+      vgpuUsed: 1, vgpuTotal: 4, coreUsed: 25, coreTotal: 100, coreUsedKnown: true, coreUnknownCount: 0,
+      memoryUsed: 8192, memoryTotal: 65536, utilizationRatio: 0.25,
+    },
+    'c500-unknown': {
+      uuid: 'c500-unknown', nodeName: 'metax-c500-000', nodeUid: 'node-metax', type: 'C500', vendor: 'Metax',
+      health: true, mode: '', unconfigured: false, nodeAllocationComplete: true,
+      vgpuUsed: 2, vgpuTotal: 4, coreUsed: 0, coreTotal: 100, coreUsedKnown: false, coreUnknownCount: 2,
+      memoryUsed: 8192, memoryTotal: 65536,
+    },
+    'k100-partial-mem': {
+      uuid: 'k100-partial-mem', nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', type: 'HCU-K100_AI', vendor: 'HCU',
+      health: true, mode: '', unconfigured: false, nodeAllocationComplete: true,
+      vgpuUsed: 1, vgpuTotal: 4, coreUsed: 25, coreTotal: 100, coreUsedKnown: true, coreUnknownCount: 0,
+      memoryUsed: 16384, memoryTotal: 65536,
+    },
+    'ascend-unconf': {
+      uuid: 'ascend-unconf', nodeName: 'ascend-910-legacy-000', nodeUid: 'node-ascend-legacy', type: 'Ascend910', vendor: 'Ascend',
+      health: false, mode: 'template', unconfigured: true, nodeAllocationComplete: true,
+      vgpuUsed: 0, vgpuTotal: 8, coreUsed: 0, coreTotal: 100, coreUsedKnown: true, coreUnknownCount: 0,
+      memoryUsed: 0, memoryTotal: 32768,
+    },
+    'gpu-shared': {
+      uuid: 'gpu-shared', nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', type: 'NVIDIA-A100-SXM4-80GB', vendor: 'NVIDIA',
+      health: true, mode: 'hami-core', unconfigured: false, nodeAllocationComplete: true,
+      vgpuUsed: 3, vgpuTotal: 10, coreUsed: 75, coreTotal: 100, coreUsedKnown: true, coreUnknownCount: 0,
+      memoryUsed: 24576, memoryTotal: 81920,
+    },
+  }
+
+  const containersByDevice = {
+    'k100-0': [{
+      name: 'worker-0', appName: 'hcu-share', podUid: 'pod-hcu-1', namespace: 'lab-team-a',
+      nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', status: 'success', type: 'HCU',
+      deviceIds: ['k100-0'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+      devices: [{ id: 'k100-0', type: 'HCU', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: '' }],
+      owner: { apiVersion: 'v1', kind: 'Pod', name: 'hcu-share', uid: 'pod-hcu-1' },
+    }],
+    'c500-unknown': [],
+    'k100-partial-mem': [{
+      name: 'worker-0', appName: 'hcu-partial', podUid: 'pod-hcu-partial', namespace: 'lab-team-a',
+      nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', status: 'success', type: 'HCU',
+      deviceIds: ['k100-partial-mem'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+      devices: [{ id: 'k100-partial-mem', type: 'HCU', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: '' }],
+      owner: { apiVersion: 'v1', kind: 'Pod', name: 'hcu-partial', uid: 'pod-hcu-partial' },
+    }],
+    'ascend-unconf': [],
+    'gpu-shared': [
+      {
+        name: 'vllm', appName: 'llm-serve-7f8c-abc12', podUid: 'pod-llm-1', namespace: 'lab-team-a',
+        nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', status: 'success', type: 'NVIDIA',
+        deviceIds: ['gpu-shared'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+        devices: [{ id: 'gpu-shared', type: 'NVIDIA', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft' }],
+        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'llm-serve', uid: 'dep-llm' },
+      },
+      {
+        name: 'vllm', appName: 'llm-serve-7f8c-def34', podUid: 'pod-llm-2', namespace: 'lab-team-a',
+        nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', status: 'success', type: 'NVIDIA',
+        deviceIds: ['gpu-shared'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+        devices: [{ id: 'gpu-shared', type: 'NVIDIA', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft' }],
+        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'llm-serve', uid: 'dep-llm' },
+      },
+      {
+        name: 'main', appName: 'solo-app-0', podUid: 'pod-solo-1', namespace: 'lab-team-a',
+        nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', status: 'success', type: 'NVIDIA',
+        deviceIds: ['gpu-shared'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+        devices: [{ id: 'gpu-shared', type: 'NVIDIA', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft' }],
+        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'solo-app', uid: 'dep-solo' },
+      },
+    ],
+  }
+
+  await page.route('**/api/v1/device?**', (route) => {
+    const id = new URL(route.request().url()).searchParams.get('id')
+    return route.fulfill({ json: devicesById[id] || {} })
+  })
+  await page.route(workloadListPattern, (route) => {
+    const params = new URL(route.request().url()).searchParams
+    const deviceId = params.get('device_id') || ''
+    containerQueries.push({ deviceId, nodeUid: params.get('node_uid') || '' })
+    return fulfillWorkloadFixture(route, { items: containersByDevice[deviceId] || [] })
+  })
+
+  const readMetrics = () => page.locator('.resource-card-footer-reading').evaluateAll((nodes) =>
+    nodes.map((node) => node.textContent.trim().replace(/\s+/g, ' ')))
+
+  try {
+    // 1. P1-06 + P2-01: unknown-mode K100 loads & displays holders without a split diagram, and preserves 0.25 compute precision without -- (--).
+    await page.goto(`${target}${basePath}accelerators/k100-0?nodeUid=node-hygon`, { waitUntil: 'networkidle' })
+    const k100Split = page.locator('.device-split-block .device-split[aria-busy="false"]')
+    await k100Split.waitFor()
+    assert.ok(containerQueries.some((q) => q.deviceId === 'k100-0' && q.nodeUid === 'node-hygon'), 'Unknown-mode device must still load holders')
+    assert.equal(await k100Split.locator('.split-strip, .split-mig, .split-meters').count(), 0, 'Unknown split mode must not render a split diagram')
+    assert.match(await k100Split.locator('.device-split__summary').textContent(), /8 GiB of 64 GiB allocated/)
+    assert.equal(await k100Split.locator('.split-row').count(), 1)
+    assert.match(await k100Split.locator('.split-row__link').textContent(), /lab-team-a \/ hcu-share/)
+    assert.deepEqual(await readMetrics(), ['0.25 (25%)', '0.25 (25%)', '8 GiB (12.5%)', '--'])
+
+    // 2. P1-06 + P2-01: allocated > 0 with empty attribution reports unknown attribution honestly and preserves nothingCounted note without -- (--).
+    await page.goto(`${target}${basePath}accelerators/c500-unknown?nodeUid=node-metax`, { waitUntil: 'networkidle' })
+    const c500Split = page.locator('.device-split-block .device-split[aria-busy="false"]')
+    await c500Split.waitFor()
+    assert.match(await c500Split.locator('.device-split__summary').textContent(), /8 GiB of 64 GiB allocated/)
+    const c500Empty = (await c500Split.locator('.device-split__empty').textContent()).trim()
+    assert.equal(c500Empty, '2 allocations are reported on this device, but occupying workloads could not be identified.')
+    assert.doesNotMatch(c500Empty, /No workload holds this device/)
+    const c500Readings = await readMetrics()
+    assert.deepEqual(c500Readings, ['--', '--', '8 GiB (12.5%)', '--'])
+    assert.match(await page.locator('.resource-card-sr-only').textContent(), /2 allocations have an unknown compute share/)
+
+    // 2b. Equal holder count with higher device memoryUsed still marks incomplete and reports 16 GiB (not 8 GiB).
+    await page.goto(`${target}${basePath}accelerators/k100-partial-mem?nodeUid=node-hygon`, { waitUntil: 'networkidle' })
+    const partialSplit = page.locator('.device-split-block .device-split[aria-busy="false"]')
+    await partialSplit.waitFor()
+    assert.match(await partialSplit.locator('.device-split__summary').textContent(), /16 GiB of 64 GiB allocated/)
+    assert.match(await partialSplit.locator('.device-split__item.is-warning').textContent(), /Showing visible app containers only/)
+
+    // 3. P1-08: unconfigured Ascend910 never fabricates 32 GiB unallocated and adds no fault banner.
+    await page.goto(`${target}${basePath}accelerators/ascend-unconf?nodeUid=node-ascend-legacy`, { waitUntil: 'networkidle' })
+    const unconfSplit = page.locator('.device-split-block .device-split[aria-busy="false"]')
+    await unconfSplit.waitFor()
+    assert.equal(await unconfSplit.locator('.split-strip, .split-strip__rest').count(), 0)
+    const unconfText = await unconfSplit.textContent()
+    assert.match(unconfText, /Device not configured; allocatable capacity unknown/)
+    assert.doesNotMatch(unconfText, /32 GiB unallocated|0 GiB of 32 GiB/)
+    assert.deepEqual(await readMetrics(), ['--', '--', '--', '--'])
+    assert.doesNotMatch(await page.locator('main, body').first().textContent(), /Please check GPU hardware issue|Please check NPU hardware issue/)
+
+    // Switch to Chinese and verify unconfigured + unknown-attribution copy.
+    await page.getByRole('button', { name: '中文', exact: true }).click()
+    await page.locator('html[lang="zh-CN"]').waitFor()
+    assert.match(await unconfSplit.textContent(), /设备未配置，可分配容量未知/)
+    assert.doesNotMatch(await unconfSplit.textContent(), /未分配 32 GiB|已分配 0 GiB \/ 32 GiB/)
+
+    await page.goto(`${target}${basePath}accelerators/c500-unknown?nodeUid=node-metax`, { waitUntil: 'networkidle' })
+    await c500Split.waitFor()
+    assert.equal((await c500Split.locator('.device-split__empty').textContent()).trim(), '检测到 2 个分配记录，但暂无法确认具体占用工作负载。')
+
+    // 4. PR #400 #14: shared-controller holders keep the workload group link and display pod / container secondary text with clean narrow wrapping.
+    await page.getByRole('button', { name: 'English', exact: true }).click()
+    await page.locator('html[lang="en"]').waitFor()
+    await page.goto(`${target}${basePath}accelerators/gpu-shared?nodeUid=node-nvidia`, { waitUntil: 'networkidle' })
+    const sharedSplit = page.locator('.device-split-block .device-split[aria-busy="false"]')
+    await sharedSplit.waitFor()
+    const rows = sharedSplit.locator('.split-row')
+    assert.equal(await rows.count(), 3)
+    const llmLinks = sharedSplit.locator(`.split-row__link[href^="${basePath}workloads/dep-llm"]`)
+    assert.equal(await llmLinks.count(), 2, 'Shared controller rows must retain their workload group RouterLink')
+    assert.deepEqual(
+      (await sharedSplit.locator('.split-row__detail').allTextContents()).map((text) => text.trim()),
+      ['llm-serve-7f8c-abc12 / vllm', 'llm-serve-7f8c-def34 / vllm'],
+      'Only shared-controller holders should show concise pod / container disambiguator text without hover',
+    )
+    assert.equal(await rows.nth(2).locator('.split-row__detail').count(), 0)
+
+    await page.setViewportSize({ width: 390, height: 900 })
+    const narrowGeometry = await sharedSplit.evaluate((el) => {
+      const box = el.getBoundingClientRect()
+      const details = Array.from(el.querySelectorAll('.split-row__detail')).map((node) => {
+        const rect = node.getBoundingClientRect()
+        return { text: node.textContent.trim(), width: rect.width, height: rect.height, within: rect.right <= box.right + 1 }
+      })
+      return { overflow: el.scrollWidth > el.clientWidth + 1, details }
+    })
+    assert.equal(narrowGeometry.overflow, false, `Shared holder rows overflowed at 390px: ${JSON.stringify(narrowGeometry)}`)
+    assert.ok(narrowGeometry.details.every((item) => item.width > 0 && item.height > 0 && item.within))
+  } finally {
+    await page.close()
+  }
+})
+
+test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and unconfigured list tag clipping', { timeout: 60_000 }, async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1280, height: 800 } })
+
+  const nodesByUid = {
+    'node-h100': {
+      uid: 'node-h100', name: 'nvidia-h100-001', ip: '192.0.2.50', isReady: true, isSchedulable: true,
+      providers: ['NVIDIA'], type: ['NVIDIA-H100-SXM5-80GB'], cardCnt: 2,
+      coreTotal: 200, memoryTotal: 163840, coreAllocationPercent: 0, memoryAllocationPercent: 0,
+      inventoryCoverage: coverageFixture('device', 2),
+    },
+    'node-ascend': {
+      uid: 'node-ascend', name: 'ascend-910b3-000', ip: '192.0.2.51', isReady: true, isSchedulable: true,
+      providers: ['Ascend'], type: ['Ascend910B3'], cardCnt: 8,
+      coreTotal: 800, memoryTotal: 524288, coreAllocationPercent: 9.375, memoryAllocationPercent: 9.375,
+      inventoryCoverage: coverageFixture('device', 8),
+    },
+    'node-mixed': {
+      uid: 'node-mixed', name: 'mixed-node-000', ip: '192.0.2.52', isReady: true, isSchedulable: true,
+      providers: ['Ascend', 'NVIDIA'], type: ['Ascend910B3', 'NVIDIA-A100'], cardCnt: 4,
+      coreTotal: 400, memoryTotal: 262144, coreAllocationPercent: 10, memoryAllocationPercent: 10,
+      inventoryCoverage: coverageFixture('device', 4),
+    },
+    'node-incomplete': {
+      uid: 'node-incomplete', name: 'ascend-910c-000', ip: '192.0.2.53', isReady: true, isSchedulable: true,
+      providers: ['Ascend'], type: ['Ascend910C'],
+      inventoryCoverage: { entity: 'device', observed: 0, complete: false },
+    },
+  }
+
+  const h100Devices = [
+    {
+      uuid: 'GPU-bad-h100', nodeUid: 'node-h100', nodeName: 'nvidia-h100-001', nodeAllocationComplete: true,
+      type: 'NVIDIA-H100-SXM5-80GB', vendor: 'NVIDIA', mode: 'hami-core', unconfigured: false, health: false,
+      vgpuUsed: 0, vgpuTotal: 10, memoryUsed: 0, memoryTotal: 81920, coreUsed: 0, coreTotal: 100, coreUsedKnown: true,
+    },
+    {
+      uuid: 'GPU-missing-health', nodeUid: 'node-h100', nodeName: 'nvidia-h100-001', nodeAllocationComplete: true,
+      type: 'NVIDIA-H100-SXM5-80GB', vendor: 'NVIDIA', mode: 'hami-core', unconfigured: false, health: false,
+      vgpuUsed: 0, vgpuTotal: 10, memoryUsed: 0, memoryTotal: 81920, coreUsed: 0, coreTotal: 100, coreUsedKnown: true,
+    },
+    {
+      uuid: 'GPU-ok-h100', nodeUid: 'node-h100', nodeName: 'nvidia-h100-001', nodeAllocationComplete: true,
+      type: 'NVIDIA-H100-SXM5-80GB', vendor: 'NVIDIA', mode: 'hami-core', unconfigured: false, health: true,
+      vgpuUsed: 0, vgpuTotal: 10, memoryUsed: 0, memoryTotal: 81920, coreUsed: 0, coreTotal: 100, coreUsedKnown: true,
+    },
+  ]
+
+  const listDevices = [
+    {
+      uuid: 'ascend-910-unconf-0', nodeUid: 'node-ascend-legacy', nodeName: 'ascend-910-legacy-000',
+      type: 'Ascend910', vendor: 'Ascend', mode: 'template', health: true, unconfigured: true,
+      coreTotal: 100, coreUsed: 0, coreUsedKnown: true, memoryTotal: 32768, memoryUsed: 0, vgpuTotal: 8, vgpuUsed: 0,
+    },
+    {
+      uuid: 'k100-prec-0', nodeUid: 'node-hygon', nodeName: 'hygon-k100-000',
+      type: 'HCU-K100_AI', vendor: 'NVIDIA', mode: '', health: true, unconfigured: false,
+      coreTotal: 100, coreUsed: 25, coreUsedKnown: true, memoryTotal: 65536, memoryUsed: 8192, vgpuTotal: 4, vgpuUsed: 1,
+    },
+  ]
+
+  const inventoryNodes = [
+    { name: 'nvidia-h100-001', uid: 'node-h100' },
+    { name: 'ascend-910-legacy-000', uid: 'node-ascend-legacy' },
+    { name: 'hygon-k100-000', uid: 'node-hygon' },
+  ]
+  const inventoryDevices = [
+    { node: 'nvidia-h100-001', deviceId: 'GPU-bad-h100', model: 'NVIDIA-H100-SXM5-80GB', provider: 'NVIDIA', healthy: false },
+    { node: 'nvidia-h100-001', deviceId: 'GPU-missing-health', model: 'NVIDIA-H100-SXM5-80GB', provider: 'NVIDIA' },
+    { node: 'nvidia-h100-001', deviceId: 'GPU-ok-h100', model: 'NVIDIA-H100-SXM5-80GB', provider: 'NVIDIA', healthy: true },
+    { node: 'ascend-910-legacy-000', deviceId: 'ascend-910-unconf-0', model: 'Ascend910', provider: 'Ascend', healthy: true },
+    { node: 'hygon-k100-000', deviceId: 'k100-prec-0', model: 'HCU-K100_AI', provider: 'NVIDIA', healthy: true },
+  ]
+
+  await page.route('**/api/v1/nodes/*/containers?*', (route) => {
+    const uid = new URL(route.request().url()).pathname.split('/').at(-2)
+    return route.fulfill({ json: { code: 0, allocationNodeUid: uid, items: [], total: 0 } })
+  })
+  await page.route('**/api/v1/nodes/*', (route) => {
+    const uid = new URL(route.request().url()).pathname.split('/').at(-1)
+    return route.fulfill({ json: nodesByUid[uid] || {} })
+  })
+  await page.route('**/api/v1/devices?*', (route) => {
+    const nodeUid = new URL(route.request().url()).searchParams.get('node_uid')
+    const list = nodeUid === 'node-h100' ? h100Devices : []
+    return route.fulfill({ json: { code: 0, list, total: list.length } })
+  })
+  await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { code: 0, list: listDevices, total: listDevices.length } }))
+  await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({
+    json: {
+      nodes: inventoryNodes,
+      devices: inventoryDevices,
+      nodeCoverage: coverageFixture('node', inventoryNodes.length),
+      deviceCoverage: coverageFixture('device', inventoryDevices.length),
+    },
+  }))
+
+  const readNodeWording = async() => ({
+    memoryTitle: (await page.locator('.node-system-resource-cards .resource-card-sub-title').nth(1).textContent()).trim(),
+    trendTitles: (await page.locator('.line-box .home-block-header').allTextContents()).map((text) => text.trim()),
+  })
+
+  try {
+    // 1. P1-07: confirmed unhealthy idle H100 displays Abnormal / 异常 alongside idle text, while omitted physical health stays unknown.
+    for (const [locale, expectedBadge, sectionName, idleText] of [
+      ['en', 'Abnormal', 'Device allocation', 'No allocations'],
+      ['zh-CN', '异常', '设备分配', '暂无分配'],
+    ]) {
+      if (locale === 'zh-CN') {
+        await page.getByRole('button', { name: '中文', exact: true }).click()
+        await page.locator('html[lang="zh-CN"]').waitFor()
+      }
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await page.goto(`${target}${basePath}nodes/node-h100`, { waitUntil: 'networkidle' })
+      const section = page.getByRole('region', { name: sectionName, exact: true })
+      const badCard = section.locator('article[data-device-id="GPU-bad-h100"]')
+      const missingCard = section.locator('article[data-device-id="GPU-missing-health"]')
+      const okCard = section.locator('article[data-device-id="GPU-ok-h100"]')
+      await badCard.waitFor()
+      assert.equal(await badCard.getAttribute('data-device-health'), 'unhealthy')
+      assert.equal(await badCard.locator('.device-split.is-unhealthy').count(), 1)
+      assert.equal((await badCard.locator('.device-split__health').textContent()).trim(), expectedBadge)
+      assert.equal(await badCard.getByText(idleText, { exact: true }).count(), 1, 'Idle unhealthy card must reach complete state')
+      assert.equal(await missingCard.getAttribute('data-device-health'), 'unknown')
+      assert.equal(await missingCard.locator('.device-split.is-unhealthy').count(), 0)
+      assert.equal(await missingCard.locator('.device-split__health').count(), 0, 'Omitted physical health must not show Abnormal even when registration health is false')
+      assert.equal(await missingCard.getByText(idleText, { exact: true }).count(), 1)
+      assert.equal(await okCard.getAttribute('data-device-health'), 'healthy')
+      assert.equal(await okCard.locator('.device-split__health').count(), 0)
+      assert.equal(await okCard.getByText(idleText, { exact: true }).count(), 1)
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 800 })
+        const overflow = await badCard.evaluate((el) => el.scrollWidth > el.clientWidth + 1)
+        assert.equal(overflow, false, `Unhealthy card overflowed at ${width}px (${locale})`)
+      }
+    }
+
+    // 2. P1-14 remaining: pure Ascend -> NPU, pure NVIDIA -> GPU, mixed/incomplete -> neutral Accelerator / 算力卡.
+    await page.setViewportSize({ width: 1280, height: 800 })
+    const wordingExpectations = [
+      ['node-ascend', {
+        zh: { memoryTitle: '可调度 NPU 显存', trendTitles: ['NPU 算力趋势', 'NPU 显存趋势'] },
+        en: { memoryTitle: 'Schedulable NPU Memory', trendTitles: ['NPU Compute Trend', 'NPU Memory Trend'] },
+      }],
+      ['node-h100', {
+        zh: { memoryTitle: '可调度 GPU 显存', trendTitles: ['GPU 算力趋势', 'GPU 显存趋势'] },
+        en: { memoryTitle: 'Schedulable GPU Memory', trendTitles: ['GPU Compute Trend', 'GPU Memory Trend'] },
+      }],
+      ['node-mixed', {
+        zh: { memoryTitle: '可调度算力卡显存', trendTitles: ['算力卡算力趋势', '算力卡显存趋势'] },
+        en: { memoryTitle: 'Schedulable Accelerator Memory', trendTitles: ['Accelerator Compute Trend', 'Accelerator Memory Trend'] },
+      }],
+      ['node-incomplete', {
+        zh: { memoryTitle: '可调度算力卡显存', trendTitles: ['算力卡算力趋势', '算力卡显存趋势'] },
+        en: { memoryTitle: 'Schedulable Accelerator Memory', trendTitles: ['Accelerator Compute Trend', 'Accelerator Memory Trend'] },
+      }],
+    ]
+    for (const [uid, expected] of wordingExpectations) {
+      await page.goto(`${target}${basePath}nodes/${uid}`, { waitUntil: 'networkidle' })
+      await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
+      assert.deepEqual(await readNodeWording(), expected.zh, `ZH wording mismatch for ${uid}`)
+    }
+    await page.getByRole('button', { name: 'English', exact: true }).click()
+    await page.locator('html[lang="en"]').waitFor()
+    for (const [uid, expected] of wordingExpectations) {
+      await page.goto(`${target}${basePath}nodes/${uid}`, { waitUntil: 'networkidle' })
+      await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
+      assert.deepEqual(await readNodeWording(), expected.en, `EN wording mismatch for ${uid}`)
+    }
+
+    // 3. P1-10: EN Not configured badge in accelerators list does not clip horizontally or vertically at width 150.
+    for (const [width, height] of [[1440, 900], [1280, 800], [720, 800]]) {
+      await page.setViewportSize({ width, height })
+      await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
+      const row = page.locator('.accelerator-table tbody tr', { has: page.getByRole('link', { name: 'ascend-910-unconf-0', exact: true }) })
+      await row.waitFor()
+      const badgeGeometry = await row.evaluate((tr) => {
+        const tag = tr.querySelector('.unconfigured-tag')
+        const cell = tag?.closest('td')
+        if (!tag || !cell) return null
+        const tagRect = tag.getBoundingClientRect()
+        const cellRect = cell.getBoundingClientRect()
+        return {
+          text: tag.textContent.trim(),
+          width: tagRect.width,
+          height: tagRect.height,
+          clippedRight: tagRect.right > cellRect.right + 1,
+          clippedLeft: tagRect.left < cellRect.left - 1,
+          clippedBottom: tagRect.bottom > cellRect.bottom + 1,
+          cellOverflow: cell.scrollWidth > cell.clientWidth + 1,
+        }
+      })
+      assert.ok(badgeGeometry, 'Missing unconfigured status badge')
+      assert.equal(badgeGeometry.text, 'Not configured')
+      assert.equal(badgeGeometry.clippedRight, false, `Not configured badge clipped right at ${width}px: ${JSON.stringify(badgeGeometry)}`)
+      assert.equal(badgeGeometry.clippedLeft, false, `Not configured badge clipped left at ${width}px: ${JSON.stringify(badgeGeometry)}`)
+      assert.equal(badgeGeometry.clippedBottom, false, `Not configured badge clipped bottom at ${width}px: ${JSON.stringify(badgeGeometry)}`)
+      assert.equal(badgeGeometry.cellOverflow, false, `Status cell overflowed at ${width}px: ${JSON.stringify(badgeGeometry)}`)
+      assert.ok(badgeGeometry.width >= 60 && badgeGeometry.height >= 16)
+    }
+
+    // 4. P2-01 list parity: compute remaining preserves 2-decimal precision (0.75/1 instead of 0.8/1).
+    const precRow = page.locator('.accelerator-table tbody tr', { has: page.getByRole('link', { name: 'k100-prec-0', exact: true }) })
+    await precRow.waitFor()
+    assert.equal((await precRow.locator('.card-remaining-statistics .count').first().textContent()).trim(), '0.75/1')
+  } finally {
+    await page.close()
+  }
+})

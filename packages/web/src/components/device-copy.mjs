@@ -9,3 +9,11 @@ export const deviceWording = (text, vendor) => (
 export const sharedVendor = (vendors = []) => (
   vendors.length && vendors.every((vendor) => vendor && vendor === vendors[0]) ? vendors[0] : ''
 );
+
+// Confirmed single-vendor nodes keep their vendor term; mixed or incomplete nodes stay neutral.
+export const confirmedNodeVendor = (node) => {
+  const coverage = node?.inventoryCoverage;
+  if (coverage?.complete !== true) return '';
+  if (coverage.observed !== undefined && !(Number(coverage.observed) > 0)) return '';
+  return Array.isArray(node?.providers) ? sharedVendor(node.providers) : '';
+};

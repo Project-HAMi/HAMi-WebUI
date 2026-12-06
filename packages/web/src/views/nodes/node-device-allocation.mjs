@@ -1,4 +1,6 @@
-import { buildDeviceSplit } from '../../components/device-split.mjs';
+import { buildDeviceSplit, coreRoundingTolerance } from '../../components/device-split.mjs';
+import { resolveNodeDeviceHealth } from '../../api/physical-inventory.mjs';
+import { cardHealth } from '../accelerators/card-health.mjs';
 
 export const readAllocationNumber = (value) => {
   if (typeof value !== 'number' && typeof value !== 'string') return undefined;
@@ -59,12 +61,20 @@ const completeAllocation = (device, records) => {
     memory += allocatedMemory;
     cores += allocatedCores;
   }
+  const deviceCores = readAllocationNumber(device.coreUsed);
   return device.coreUsedKnown === true
     && readAllocationNumber(device.memoryUsed) === memory
-    && readAllocationNumber(device.coreUsed) === cores;
+    && deviceCores !== undefined
+    && Math.abs(deviceCores - cores) <= coreRoundingTolerance(records.length);
 };
 
-export const buildNodeDeviceAllocations = ({ node, devices = [], containers = [], containersAvailable = true }) => {
+export const buildNodeDeviceAllocations = ({
+  node,
+  devices = [],
+  containers = [],
+  containersAvailable = true,
+  physicalInventory = null,
+}) => {
   const byDevice = new Map();
   let incompleteIdentity = false;
   for (const container of containers) {
@@ -81,9 +91,12 @@ export const buildNodeDeviceAllocations = ({ node, devices = [], containers = []
     }
   }
 
-  return devices
+  const nodeDevices = devices
     .filter((device) => device && identity(device.uuid) && device.nodeUid === node.uid)
-    .sort((left, right) => left.uuid.localeCompare(right.uuid))
+    .sort((left, right) => left.uuid.localeCompare(right.uuid));
+  const confirmedHealth = resolveNodeDeviceHealth(nodeDevices, physicalInventory);
+
+  return nodeDevices
     .map((device) => {
       const deviceContainers = byDevice.get(device.uuid) || [];
       const records = deviceContainers.flatMap((container) => container.devices.filter((record) => record?.id === device.uuid));
@@ -103,13 +116,30 @@ export const buildNodeDeviceAllocations = ({ node, devices = [], containers = []
         allocationStatus = 'partial';
         split = undefined;
       }
-      return { device, containers: deviceContainers, allocationStatus, containerCount, split };
+      const health = cardHealth({
+        health: confirmedHealth.has(device.uuid) ? confirmedHealth.get(device.uuid) : undefined,
+      });
+      return { device, containers: deviceContainers, allocationStatus, containerCount, split, health };
     });
+};
+
+const applyNodeDeviceHealth = (entries, physicalInventory) => {
+  const confirmedHealth = resolveNodeDeviceHealth(entries.map((entry) => entry.device), physicalInventory);
+  let changed = false;
+  const next = entries.map((entry) => {
+    const health = cardHealth({
+      health: confirmedHealth.has(entry.device.uuid) ? confirmedHealth.get(entry.device.uuid) : undefined,
+    });
+    if (health === entry.health) return entry;
+    changed = true;
+    return { ...entry, health };
+  });
+  return changed ? next : null;
 };
 
 // Inventory and holders are separate snapshots. A missing reservation must not
 // turn into a free slice when the node-filtered holder list lags the inventory.
-export const createNodeDeviceAllocationLoader = ({ getDevices, getContainers, onChange }) => {
+export const createNodeDeviceAllocationLoader = ({ getDevices, getContainers, getInventory, onChange }) => {
   let controller;
   let generation = 0;
   let disposed = false;
@@ -130,25 +160,41 @@ export const createNodeDeviceAllocationLoader = ({ getDevices, getContainers, on
     const requestController = new AbortController();
     controller = requestController;
     onChange({ entries: [], status: 'loading' });
+    let physicalInventory = null;
+    let inventorySettled = !getInventory;
+    const inventoryPromise = getInventory
+      ? Promise.resolve()
+        .then(() => getInventory(requestController.signal))
+        .then((value) => { physicalInventory = value ?? null; })
+        .catch(() => {})
+        .finally(() => { inventorySettled = true; })
+      : null;
     const [devicesResult, containersResult] = await Promise.allSettled([
       Promise.resolve().then(() => getDevices(node, requestController.signal)),
       Promise.resolve().then(() => getContainers(node, requestController.signal)),
     ]);
     if (disposed || current !== generation) return;
     if (devicesResult.status !== 'fulfilled' || !validInventory(devicesResult.value?.list, node)) {
+      requestController.abort();
       onChange({ entries: [], status: 'error' });
       return;
     }
     const containersAvailable = containersResult.status === 'fulfilled' && Array.isArray(containersResult.value?.items);
-    onChange({
-      entries: buildNodeDeviceAllocations({
-        node,
-        devices: devicesResult.value.list,
-        containers: containersAvailable ? containersResult.value.items : [],
-        containersAvailable,
-      }),
-      status: 'ready',
+    const entries = buildNodeDeviceAllocations({
+      node,
+      devices: devicesResult.value.list,
+      containers: containersAvailable ? containersResult.value.items : [],
+      containersAvailable,
+      physicalInventory,
     });
+    onChange({ entries, status: 'ready' });
+    if (inventoryPromise && !inventorySettled) {
+      inventoryPromise.then(() => {
+        if (disposed || current !== generation || !physicalInventory) return;
+        const hydrated = applyNodeDeviceHealth(entries, physicalInventory);
+        if (hydrated) onChange({ entries: hydrated, status: 'ready' });
+      });
+    }
   };
   return {
     load,

@@ -23,6 +23,7 @@
           :key="entry.device.uuid"
           class="node-device"
           :data-device-id="entry.device.uuid"
+          :data-device-health="entry.health"
           tabindex="-1"
         >
           <DeviceSplit
@@ -30,6 +31,7 @@
             :device="entry.device"
             :containers="entry.containers"
             show-device
+            :health-status="entry.health"
             stack-summary
             :show-holders="false"
             :show-shared-count="false"
@@ -102,6 +104,7 @@
           :device="selected.device"
           :containers="selected.containers"
           show-device
+          :health-status="selected.health"
           stack-summary
           :show-chart="selected.allocationStatus === 'complete'"
           :show-summary="selected.allocationStatus === 'complete'"
@@ -131,7 +134,8 @@ const props = defineProps({ node: { type: Object, default: null } });
 const { t } = useI18n();
 const { entries, status, retry } = useNodeDeviceAllocation(computed(() => props.node));
 const expanded = ref(false);
-const selected = ref(null);
+const selectedDeviceId = ref('');
+const selected = computed(() => entries.value.find((entry) => entry.device.uuid === selectedDeviceId.value) || null);
 const section = ref(null);
 const expandButton = ref(null);
 const drawerContent = ref(null);
@@ -190,12 +194,12 @@ const toggleExpanded = async (event) => {
 };
 const openOccupancy = async (entry, event) => {
   opener = event.currentTarget;
-  selected.value = entry;
+  selectedDeviceId.value = entry.device.uuid;
   await nextTick();
   drawerContent.value?.closest('[role="dialog"]')?.focus();
 };
 const closeOccupancy = async () => {
-  selected.value = null;
+  selectedDeviceId.value = '';
   await nextTick();
   requestAnimationFrame(() => {
     if (!selected.value && opener?.isConnected) opener.focus({ preventScroll: true });
@@ -225,7 +229,7 @@ const onDialogKeydown = (event) => {
 };
 watch(() => props.node?.uid, () => {
   expanded.value = false;
-  selected.value = null;
+  selectedDeviceId.value = '';
   opener = null;
 });
 </script>

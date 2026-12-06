@@ -1,3 +1,5 @@
+import { formatWorkloadName } from '../views/workloads/workload-identity.mjs';
+
 const positive = (value) => {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : 0;
@@ -21,6 +23,19 @@ const workloadOf = (container) => ({
   namespace: container.namespace,
   owner: container.owner?.uid && container.owner?.name ? container.owner : null,
 });
+
+// Concise Pod / container disambiguator when multiple holders share an owning workload.
+export const holderSecondaryIdentity = (workload = {}) => {
+  if (!workload?.owner?.name) return '';
+  const ownerName = String(workload.owner.name).trim();
+  const pod = typeof workload.appName === 'string' ? workload.appName.trim() : '';
+  const container = typeof workload.container === 'string' ? workload.container.trim() : '';
+  if (pod && pod !== ownerName) {
+    return formatWorkloadName({ appName: pod, name: container });
+  }
+  if (container && container !== ownerName) return container;
+  return '';
+};
 
 const isCurrent = (workload, highlight) => {
   if (!workload?.podUid) return false;
@@ -113,14 +128,16 @@ export const buildMigSplit = (device, holders, { truncated = false, incomplete =
     });
   const occupied = Array(slots).fill(false);
   blocks.forEach((block) => covers(block.placement).forEach((slot) => { occupied[slot] = true; }));
+  const unconfigured = Boolean(device.unconfigured);
   const overlapping = laneEnds.length > 1;
   const beyondRegistered = registered > 0 && reach > registered;
-  const completeProfiles = profiles.length > 0 && !truncated && !incomplete && !overlapping && !beyondRegistered;
+  const completeProfiles = !unconfigured && profiles.length > 0 && !truncated && !incomplete && !overlapping && !beyondRegistered;
   const fits = completeProfiles ? fitting(profiles, occupied) : [];
   const usable = Array(slots).fill(false);
   fits.forEach((fit) => fit.open.forEach((placement) => covers(placement).forEach((slot) => { usable[slot] = true; })));
   return {
     kind: 'mig',
+    unconfigured,
     slots,
     lanes: Math.max(laneEnds.length, 1),
     blocks,
@@ -143,15 +160,17 @@ export const buildMigSplit = (device, holders, { truncated = false, incomplete =
 
 // Templates and whole cards are fixed parts of the device memory.
 export const buildMemorySplit = (device, holders, { truncated = false, incomplete = false } = {}) => {
-  const total = positive(device.memoryTotal);
+  const unconfigured = Boolean(device.unconfigured);
+  const total = unconfigured ? 0 : positive(device.memoryTotal);
   const used = holders.reduce((sum, holder) => sum + holder.memoryMiB, 0);
   const scale = Math.max(total, used);
-  const freeKnown = !truncated && !incomplete && total > 0;
+  const freeKnown = !unconfigured && !truncated && !incomplete && total > 0;
   return {
     kind: 'memory',
+    unconfigured,
     total,
     used,
-    free: (truncated || incomplete) ? 0 : Math.max(total - used, 0),
+    free: freeKnown ? Math.max(total - used, 0) : 0,
     freeKnown,
     over: total ? Math.max(used - total, 0) : 0,
     truncated,
@@ -172,20 +191,24 @@ const meter = (total, parts) => {
 
 // HAMi-core shares the whole device: each holder has a memory and a compute
 // quota, and nothing is carved out.
-export const buildSharedSplit = (device, holders, { truncated = false, incomplete = false } = {}) => ({
-  kind: 'shared',
-  memory: meter(positive(device.memoryTotal), holders.map((holder) => ({
-    key: holder.key, value: holder.memoryMiB, current: holder.current,
-  }))),
-  compute: meter(positive(device.coreTotal) || 100, holders
-    .filter((holder) => holder.coresKnown && holder.cores > 0)
-    .map((holder) => ({ key: holder.key, value: holder.cores, current: holder.current }))),
-  unlimited: holders.filter((holder) => holder.coresKnown && holder.cores === 0).length,
-  holderCount: holders.length,
-  limit: positive(device.vgpuTotal),
-  truncated,
-  incomplete,
-});
+export const buildSharedSplit = (device, holders, { truncated = false, incomplete = false } = {}) => {
+  const unconfigured = Boolean(device.unconfigured);
+  return {
+    kind: 'shared',
+    unconfigured,
+    memory: meter(unconfigured ? 0 : positive(device.memoryTotal), holders.map((holder) => ({
+      key: holder.key, value: holder.memoryMiB, current: holder.current,
+    }))),
+    compute: meter(unconfigured ? 0 : (positive(device.coreTotal) || 100), holders
+      .filter((holder) => holder.coresKnown && holder.cores > 0)
+      .map((holder) => ({ key: holder.key, value: holder.cores, current: holder.current }))),
+    unlimited: holders.filter((holder) => holder.coresKnown && holder.cores === 0).length,
+    holderCount: holders.length,
+    limit: unconfigured ? 0 : positive(device.vgpuTotal),
+    truncated,
+    incomplete,
+  };
+};
 
 export const splitKind = (device, holders) => {
   const placed = holders.every((holder) => holder.placement);
@@ -208,13 +231,29 @@ export const parseDeviceSplitPage = (result, pageSize = 100) => {
   return { items, totalContainers, truncated };
 };
 
-export const hasIncompleteOccupancy = (device = {}, holders = [], truncated = false) => Boolean(
-  truncated
-    || device.hasInitReservation === true
-    || device.nodeAllocationComplete === false
-    || positive(device.vgpuUsed) > holders.length
-    || (positive(device.memoryUsed) > 0 && holders.length === 0),
-);
+// Backend integer core percentages use half-up rounding, so k shares can differ from the aggregate by at most floor(k / 2).
+export const coreRoundingTolerance = (count) => Math.floor(Math.max(0, Number(count) || 0) / 2);
+
+export const hasIncompleteOccupancy = (device = {}, holders = [], truncated = false) => {
+  const holderMemory = holders.reduce((sum, holder) => sum + positive(holder.memoryMiB), 0);
+  let holderCores = 0;
+  let knownCoreCount = 0;
+  for (const holder of holders) {
+    if (!holder.coresKnown) continue;
+    holderCores += positive(holder.cores);
+    knownCoreCount += 1;
+  }
+  const coreTolerance = coreRoundingTolerance(knownCoreCount);
+  return Boolean(
+    truncated
+      || device.hasInitReservation === true
+      || device.nodeAllocationComplete === false
+      || positive(device.vgpuUsed) > holders.length
+      || positive(device.memoryUsed) > holderMemory
+      || ((device.coreUsedKnown !== false || holders.length === 0)
+        && positive(device.coreUsed) > holderCores + coreTolerance),
+  );
+};
 
 export const buildDeviceSplit = ({
   device = {},
@@ -237,6 +276,7 @@ export const buildDeviceSplit = ({
   return {
     holders,
     ...split,
+    unconfigured: Boolean(device.unconfigured),
     incomplete,
     truncated: isTruncated,
     totalContainers: hasKnownTotal ? parsedTotal : undefined,

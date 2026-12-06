@@ -1,4 +1,4 @@
-import apiClient from '@/api/client.mjs';
+import apiClient from './client.mjs';
 import { physicalDeviceKey, readOverviewInventory } from './overview-inventory.mjs';
 import { physicalModelDistribution } from './model-distribution.mjs';
 import { matchDeviceRegistration, registrationDetail } from './device-detail-link.mjs';
@@ -31,17 +31,35 @@ export async function getPhysicalCardList(signal) {
   return { list, models: physicalModelDistribution(inventory.devices, inventory.deviceCoverage) };
 }
 
+// Resolve confirmed health for registered devices using physical inventory.
+// Registration payloads serialize omitted proto3 bool health as false.
+export function resolveNodeDeviceHealth(devices = [], inventory) {
+  const resolved = new Map();
+  if (!inventory || !Array.isArray(devices) || !devices.length) return resolved;
+  const match = matchDeviceRegistration(devices);
+  const nodeByName = new Map(inventory.nodes.map((row) => [row.name, row]));
+  for (const physical of inventory.devices) {
+    const node = nodeByName.get(physical.node);
+    if (!node?.uid) continue;
+    const card = match({ ...physical, nodeUid: node.uid }, physical.deviceId);
+    if (card) resolved.set(card.uuid, physical.healthy);
+  }
+  for (const card of devices) {
+    if (!card?.uuid || resolved.has(card.uuid)) continue;
+    const node = nodeByName.get(card.nodeName);
+    if (!node?.uid || node.uid !== card.nodeUid) continue;
+    // Ascend910C registers modules, so its node detail can show the module's own
+    // registration. An unmatched physical ID provides no health evidence.
+    if (card.vendor === 'Ascend' && card.type === 'Ascend910C') {
+      resolved.set(card.uuid, card.health);
+    }
+  }
+  return resolved;
+}
+
 // The registration detail returns a boolean even when its health field was absent.
 export async function getDetailHealth(card, signal) {
   const inventory = readOverviewInventory(await apiClient.getOverviewInventory({ signal }));
-  const node = inventory.nodes.find((row) => row.name === card.nodeName);
-  if (!node?.uid || node.uid !== card.nodeUid) return {};
-  const match = matchDeviceRegistration([card]);
-  const device = inventory.devices.find((row) =>
-    row.node === node.name && match({ ...row, nodeUid: node.uid }, row.deviceId));
-  if (device) return { health: device.healthy };
-  // Ascend910C registers modules, so its node detail can show the module's own
-  // registration. An unmatched physical ID provides no health evidence.
-  const moduleRegistration = card.vendor === 'Ascend' && card.type === 'Ascend910C';
-  return moduleRegistration ? card : {};
+  const resolved = resolveNodeDeviceHealth([card], inventory);
+  return resolved.has(card?.uuid) ? { health: resolved.get(card.uuid) } : {};
 }

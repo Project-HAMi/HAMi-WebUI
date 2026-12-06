@@ -42,4 +42,11 @@ test('overview workload status help describes workload groups and topology uses 
   assert.equal(zh.task.group.statusPartialRunning, '部分运行');
   assert.equal(en.task.group.statusPartial, 'Partly ready');
   assert.equal(en.task.group.statusPartialRunning, 'Partly running');
+
+  assert.equal(zh.dashboard.acceleratorMemoryTotal, '可调度算力卡显存');
+  assert.equal(zh.dashboard.acceleratorComputeTrend, '算力卡算力趋势');
+  assert.equal(zh.dashboard.acceleratorMemoryTrend, '算力卡显存趋势');
+  assert.equal(en.dashboard.acceleratorMemoryTotal, 'Schedulable Accelerator Memory');
+  assert.equal(en.dashboard.acceleratorComputeTrend, 'Accelerator Compute Trend');
+  assert.equal(en.dashboard.acceleratorMemoryTrend, 'Accelerator Memory Trend');
 });

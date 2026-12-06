@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildDeviceSplit, collectHolders, parseDeviceSplitPage } from './device-split.mjs';
+import {
+  buildDeviceSplit,
+  collectHolders,
+  coreRoundingTolerance,
+  hasIncompleteOccupancy,
+  holderSecondaryIdentity,
+  parseDeviceSplitPage,
+} from './device-split.mjs';
 
 // An A100 as HAMi's plugin registers it: 8 slices, 1g only in 0-6, 7g spans all 8.
 const a100 = {
@@ -290,4 +297,123 @@ test('collectHolders preserves owning workload metadata when provided', () => {
     { ...container('p1', 'gw', [{ id: 'GPU-C', allocationShape: 'soft', allocatedMem: 4096 }]), owner },
   ]);
   assert.deepEqual(holder.workload.owner, owner);
+});
+
+test('unconfigured devices never advertise free memory, shared limits, or open MIG slots', () => {
+  const ascend = buildDeviceSplit({
+    device: { uuid: 'ascend-legacy', mode: 'template', memoryTotal: 32768, unconfigured: true },
+    containers: [],
+  });
+  assert.equal(ascend.kind, 'memory');
+  assert.equal(ascend.unconfigured, true);
+  assert.deepEqual([ascend.total, ascend.free, ascend.freeKnown], [0, 0, false]);
+
+  const shared = buildDeviceSplit({
+    device: { uuid: 'gpu-unconf', mode: 'hami-core', memoryTotal: 24576, coreTotal: 100, vgpuTotal: 8, unconfigured: true },
+    containers: [],
+  });
+  assert.equal(shared.kind, 'shared');
+  assert.equal(shared.unconfigured, true);
+  assert.deepEqual([shared.memory.total, shared.compute.total, shared.limit], [0, 0, 0]);
+
+  const migSplit = buildDeviceSplit({
+    device: { ...a100, unconfigured: true },
+    containers: [],
+  });
+  assert.equal(migSplit.kind, 'mig');
+  assert.equal(migSplit.unconfigured, true);
+  assert.equal(migSplit.fits, undefined);
+  assert.ok(migSplit.cells.every((cell) => cell.state === 'unknown'));
+});
+
+test('unknown-mode cards with reported core or memory usage and empty holders remain incomplete', () => {
+  assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', coreUsed: 25 }, []), true);
+  assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', memoryUsed: 8192 }, []), true);
+  assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', vgpuUsed: 1 }, []), true);
+  assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', vgpuUsed: 0, memoryUsed: 0, coreUsed: 0 }, []), false);
+});
+
+test('equal holder counts still mark incomplete when device memory or known core totals exceed visible holders', () => {
+  const memMismatch = buildDeviceSplit({
+    device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 16384, memoryTotal: 65536, coreUsed: 25, coreUsedKnown: true },
+    containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
+  });
+  assert.equal(memMismatch.incomplete, true);
+  assert.equal(memMismatch.freeKnown, false);
+  assert.equal(memMismatch.free, 0);
+
+  const coreMismatch = buildDeviceSplit({
+    device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 8192, memoryTotal: 65536, coreUsed: 50, coreUsedKnown: true },
+    containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
+  });
+  assert.equal(coreMismatch.incomplete, true);
+
+  // Single-holder integer rounding cannot drift: 26% vs 25% must flag incomplete.
+  assert.deepEqual([0, 1, 2, 3, 4].map(coreRoundingTolerance), [0, 0, 1, 1, 2]);
+  const singleHolderDrift = buildDeviceSplit({
+    device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 8192, memoryTotal: 65536, coreUsed: 26, coreUsedKnown: true },
+    containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
+  });
+  assert.equal(singleHolderDrift.incomplete, true);
+
+  const exact = buildDeviceSplit({
+    device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 8192, memoryTotal: 65536, coreUsed: 25, coreUsedKnown: true },
+    containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
+  });
+  assert.equal(exact.incomplete, false);
+
+  // Two Ascend910A vir04 holders report 13% each (round(4/30*100)) while device coreUsed reports 27% (round(8/30*100)).
+  const roundedHolders = [
+    container('p1', 'worker-a', [{ id: 'npu-0', allocationShape: 'template', template: 'vir04', allocatedMem: 8192, allocatedCores: 13, allocatedCoresKnown: true }]),
+    container('p2', 'worker-b', [{ id: 'npu-0', allocationShape: 'template', template: 'vir04', allocatedMem: 8192, allocatedCores: 13, allocatedCoresKnown: true }]),
+  ];
+  const roundedExact = buildDeviceSplit({
+    device: { uuid: 'npu-0', mode: 'template', vgpuUsed: 2, memoryUsed: 16384, memoryTotal: 32768, coreUsed: 27, coreUsedKnown: true },
+    containers: roundedHolders,
+  });
+  assert.equal(roundedExact.incomplete, false);
+  assert.equal(roundedExact.freeKnown, true);
+  assert.equal(roundedExact.free, 16384);
+
+  const missingCoreBeyondRounding = buildDeviceSplit({
+    device: { uuid: 'npu-0', mode: 'template', vgpuUsed: 2, memoryUsed: 16384, memoryTotal: 32768, coreUsed: 40, coreUsedKnown: true },
+    containers: roundedHolders,
+  });
+  assert.equal(missingCoreBeyondRounding.incomplete, true);
+  assert.equal(missingCoreBeyondRounding.freeKnown, false);
+});
+
+test('holderSecondaryIdentity distinguishes pods and containers sharing one owner without repeating the owner name', () => {
+  assert.equal(
+    holderSecondaryIdentity({
+      owner: { kind: 'Deployment', name: 'llm-serve', uid: 'dep-1' },
+      appName: 'llm-serve-7f8c-abc12',
+      container: 'vllm',
+    }),
+    'llm-serve-7f8c-abc12 / vllm',
+  );
+  assert.equal(
+    holderSecondaryIdentity({
+      owner: { kind: 'Pod', name: 'eight-device-job', uid: 'pod-1' },
+      appName: 'eight-device-job',
+      container: 'worker-0',
+    }),
+    'worker-0',
+  );
+  assert.equal(
+    holderSecondaryIdentity({
+      owner: { kind: 'Pod', name: 'solo', uid: 'pod-2' },
+      appName: 'solo',
+      container: 'solo',
+    }),
+    '',
+  );
+  assert.equal(
+    holderSecondaryIdentity({
+      owner: null,
+      appName: 'standalone-pod',
+      container: 'worker',
+    }),
+    '',
+  );
 });

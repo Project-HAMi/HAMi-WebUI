@@ -240,7 +240,7 @@ const handleClick = (params) => {
   if (params.data.detailTo) router.push(params.data.detailTo);
 };
 
-const getRemainingTotalText = ({ total, used, unit = '', divisor = 1 }) => {
+const getRemainingTotalText = ({ total, used, unit = '', divisor = 1, digits = 1 }) => {
   const totalNum = Number(total || 0);
   if (!totalNum) return null;
   const usedNum = Number(used || 0);
@@ -248,8 +248,8 @@ const getRemainingTotalText = ({ total, used, unit = '', divisor = 1 }) => {
   const remaining = Math.max(0, totalNum - usedNum);
   const unitText = unit ? ` ${unit}` : '';
   return {
-    remaining: roundToDecimal(remaining / normalizedDivisor, 1),
-    total: roundToDecimal(totalNum / normalizedDivisor, 1),
+    remaining: roundToDecimal(remaining / normalizedDivisor, digits),
+    total: roundToDecimal(totalNum / normalizedDivisor, digits),
     unitText,
   };
 };
@@ -288,11 +288,13 @@ const baseColumns = computed(() => [
     render: (row) => {
       const { icon, text } = cardHealthDisplay(row, t);
       return (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-          <svg-icon icon={icon} style={{ fontSize: '16px' }} />
-          <span>{text}</span>
+        <div class="card-status-cell">
+          <span class="card-status-cell__primary">
+            <svg-icon icon={icon} style={{ fontSize: '16px', flexShrink: 0 }} />
+            <span>{text}</span>
+          </span>
           {row.unconfigured ? <UnconfiguredTag /> : null}
-        </span>
+        </div>
       );
     },
   },
@@ -327,7 +329,7 @@ const baseColumns = computed(() => [
     width: 220,
     render: ({ coreTotal, coreUsed, coreUsedKnown, isExternal, unconfigured }) => {
       if (isExternal || unconfigured || coreUsedKnown === false || !coreTotal) return <span>--</span>;
-      const stats = getRemainingTotalText({ total: coreTotal, used: coreUsed, divisor: 100 });
+      const stats = getRemainingTotalText({ total: coreTotal, used: coreUsed, divisor: 100, digits: 2 });
       if (!stats) return <span>--</span>;
       return (
         <div class="card-remaining-statistics">
@@ -649,6 +651,21 @@ onMounted(() => {
 :deep(.card-id-cell-name) {
   display: flex;
   line-height: 20px;
+}
+
+:deep(.card-status-cell) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+:deep(.card-status-cell__primary) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 :deep(.card-split-mode) {

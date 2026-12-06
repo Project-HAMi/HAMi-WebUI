@@ -37,7 +37,7 @@
           </block-box>
           <block-box class="node-overview-panel node-workload-panel" :title="$t('node.detail.resourceOverview')" variant="detail">
             <ul class="node-system-resource-cards">
-              <li v-for="(title, index) in [$t('dashboard.computePowerTotal'), $t('dashboard.memoryTotal')]" :key="title" class="resource-overview-card">
+              <li v-for="(title, index) in [$t('dashboard.computePowerTotal'), memoryTotalTitle]" :key="title" class="resource-overview-card">
                 <div class="resource-card">
                   <div class="resource-card-header">
                     <div class="resource-card-icon"><LoadingValue :height="24" width="24px" /></div>
@@ -61,8 +61,8 @@
         </section>
         <TrendTimeFilter :model-value="times" class="node-trend-filter" loading />
         <div class="line-box">
-          <ResourceTrend kind="compute" />
-          <ResourceTrend kind="memory" />
+          <ResourceTrend kind="compute" neutral />
+          <ResourceTrend kind="memory" neutral />
         </div>
       </template>
     <section class="node-overview-wrap">
@@ -163,7 +163,7 @@
                     {{ gpuMemoryTotalText }}
                   </div>
                   <div class="resource-card-sub-title">
-                    {{ $t('dashboard.memoryTotal') }}
+                    {{ memoryTotalTitle }}
                   </div>
                 </div>
               </div>
@@ -232,8 +232,8 @@
     />
 
     <div class="line-box">
-      <ResourceTrend kind="compute" :series="computeTrend" />
-      <ResourceTrend kind="memory" :series="memoryTrend" />
+      <ResourceTrend kind="compute" :series="computeTrend" :vendor="nodeVendor" :neutral="useNeutralDeviceWording" />
+      <ResourceTrend kind="memory" :series="memoryTrend" :vendor="nodeVendor" :neutral="useNeutralDeviceWording" />
     </div>
     </detail-page-state>
   </div>
@@ -257,6 +257,7 @@ import useDetailResource from '@/hooks/useDetailResource';
 import apiClient, { ApiClientError } from '@/api/client.mjs';
 import { useTelemetryTrends } from '@/hooks/useTelemetryTrends.mjs';
 import ResourceTrend from '@/components/ResourceTrend.vue';
+import { confirmedNodeVendor, deviceWording } from '@/components/device-copy.mjs';
 import { useI18n } from 'vue-i18n';
 import { getResourceColor, roundToDecimal } from '@/utils';
 import { getNodeSchedulingEligibilityStatus } from '@/views/nodes/node-status.mjs';
@@ -308,6 +309,15 @@ const {
 const allocationNode = computed(() => detailStatus.value === REQUEST_STATUS.READY
   ? { uid: detail.value.uid, name: detail.value.name }
   : null);
+const nodeVendor = computed(() => (
+  detailStatus.value === REQUEST_STATUS.READY ? confirmedNodeVendor(detail.value) : ''
+));
+const useNeutralDeviceWording = computed(() => !nodeVendor.value);
+const memoryTotalTitle = computed(() => (
+  useNeutralDeviceWording.value
+    ? t('dashboard.acceleratorMemoryTotal')
+    : deviceWording(t('dashboard.memoryTotal'), nodeVendor.value)
+));
 const headerName = computed(() =>
   detailStatus.value === REQUEST_STATUS.READY
     ? detail.value.name
