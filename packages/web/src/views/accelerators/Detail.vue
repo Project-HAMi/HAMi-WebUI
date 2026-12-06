@@ -101,11 +101,19 @@
                     </div>
                     <div class="resource-card-footer-value">
                       <span class="resource-card-footer-reading">
-                        <span class="resource-card-footer-metric resource-card-footer-metric--allocated">{{ computeAllocUsedText }}</span>&nbsp;
-                        <t-tooltip v-if="computeAllocNote" :content="computeAllocNote">
-                          <span>(<span class="resource-card-footer-percent">{{ computeAllocPercentText }}</span>)</span>
+                        <t-tooltip v-if="computeAllocNote && computeAllocPercentText === '--'" :content="computeAllocNote">
+                          <span class="resource-card-footer-metric resource-card-footer-metric--allocated">{{ computeAllocUsedText }}</span>
                         </t-tooltip>
-                        <span v-else>(<span class="resource-card-footer-percent">{{ computeAllocPercentText }}</span>)</span>
+                        <template v-else>
+                          <span class="resource-card-footer-metric resource-card-footer-metric--allocated">{{ computeAllocUsedText }}</span>
+                          <template v-if="computeAllocPercentText !== '--'">
+                            {{ ' ' }}
+                            <t-tooltip v-if="computeAllocNote" :content="computeAllocNote">
+                              <span>(<span class="resource-card-footer-percent">{{ computeAllocPercentText }}</span>)</span>
+                            </t-tooltip>
+                            <span v-else>(<span class="resource-card-footer-percent">{{ computeAllocPercentText }}</span>)</span>
+                          </template>
+                        </template>
                       </span>
                       <span v-if="computeAllocNote" class="resource-card-sr-only">{{ computeAllocNote }}</span>
                       <t-progress
@@ -130,7 +138,9 @@
                     <div class="resource-card-footer-value">
                       <span class="resource-card-footer-reading">
                         <span class="resource-card-footer-metric">{{ computeUsageUsedText }}</span>
-                        (<span class="resource-card-footer-percent">{{ computeUsagePercentText }}</span>)
+                        <span v-if="computeUsagePercentText !== '--'">
+                          (<span class="resource-card-footer-percent">{{ computeUsagePercentText }}</span>)
+                        </span>
                       </span>
                       <t-progress
                         v-if="computeUsagePercentProgress !== undefined"
@@ -175,7 +185,9 @@
                     <div class="resource-card-footer-value">
                       <span class="resource-card-footer-reading">
                         <span class="resource-card-footer-metric resource-card-footer-metric--allocated">{{ memoryAllocUsedText }}</span>
-                        (<span class="resource-card-footer-percent">{{ memoryAllocPercentText }}</span>)
+                        <span v-if="memoryAllocPercentText !== '--'">
+                          (<span class="resource-card-footer-percent">{{ memoryAllocPercentText }}</span>)
+                        </span>
                       </span>
                       <t-progress
                         v-if="memoryAllocPercentProgress !== undefined"
@@ -203,7 +215,7 @@
                     <div class="resource-card-footer-value">
                       <span class="resource-card-footer-reading">
                         <span class="resource-card-footer-metric">{{ memoryUsageUsedText }}</span>
-                        <span v-if="!migInstanceMemory || migInstanceMemory.percent !== undefined">
+                        <span v-if="memoryUsagePercentText !== '--'">
                           (<span class="resource-card-footer-percent">{{ memoryUsagePercentText }}</span>)
                         </span>
                       </span>
@@ -235,6 +247,7 @@
         :total-containers="splitTotal"
         :truncated="splitTruncated"
         :status="splitStatus"
+        :show-chart="hasKnownSplitMode"
         :show-shared-count="false"
         @retry="loadSplit"
       />
@@ -410,8 +423,9 @@ const detailCardUuid = computed(() =>
 const detailNodeUid = computed(() =>
   isDetailReady.value ? detail.value.nodeUid || detail.value.node_uid || '' : '',
 );
-// Plugins that register no split mode leave nothing to lay out.
-const splitVisible = computed(() => Boolean(isDetailReady.value && getSplitModeKey(detail.value?.mode)));
+// Only the split diagram depends on a registered split mode; holders load for every card.
+const hasKnownSplitMode = computed(() => Boolean(isDetailReady.value && getSplitModeKey(detail.value?.mode)));
+const splitVisible = computed(() => Boolean(detailCardUuid.value));
 const cardContainers = ref([]);
 const splitTotal = ref(undefined);
 const splitTruncated = ref(false);
@@ -423,10 +437,11 @@ const loadSplit = async () => {
   splitController = null;
   const generation = ++splitGeneration;
   const uuid = detailCardUuid.value;
+  cardContainers.value = [];
   splitStatus.value = 'loading';
   splitTotal.value = undefined;
   splitTruncated.value = false;
-  if (!uuid || !splitVisible.value) return;
+  if (!uuid) return;
   const controller = new AbortController();
   splitController = controller;
   try {
@@ -548,7 +563,7 @@ const toFiniteNumber = (value) => {
 const computeTotalText = computed(() => {
   if (!isDetailReady.value || detail.value?.unconfigured) return '--';
   const total = toFiniteNumber(detail.value?.coreTotal);
-  return total === undefined || total <= 0 ? '--' : `${roundToDecimal(total / 100, 1)}`;
+  return total === undefined || total <= 0 ? '--' : `${roundToDecimal(total / 100, 2)}`;
 });
 
 const memoryTotalText = computed(() => {
@@ -557,11 +572,11 @@ const memoryTotalText = computed(() => {
   return totalMiB === undefined || totalMiB <= 0 ? '--' : `${roundToDecimal(totalMiB / 1024, 1)} GiB`;
 });
 
-const formatUsedValue = (v, unit, divisor = 1) => {
+const formatUsedValue = (v, unit, divisor = 1, digits = 1) => {
   const n = Number(v);
   if (!Number.isFinite(n)) return '--';
   const normalizedDivisor = Number(divisor) > 0 ? Number(divisor) : 1;
-  const text = `${roundToDecimal(n / normalizedDivisor, 1)}`;
+  const text = `${roundToDecimal(n / normalizedDivisor, digits)}`;
   return unit && String(unit).trim() ? `${text} ${unit}` : text;
 };
 
@@ -586,7 +601,7 @@ const computeAllocNothingCounted = computed(() =>
 const computeAllocUsedText = computed(() =>
   computeAllocNothingCounted.value
     ? '--'
-    : formatUsedValue(computeAllocUsedRaw.value, ' ', 100),
+    : formatUsedValue(computeAllocUsedRaw.value, '', 100, 2),
 );
 
 const computeUsageRatioRaw = computed(() => (
@@ -594,7 +609,7 @@ const computeUsageRatioRaw = computed(() => (
 ));
 
 const computeUsageUsedText = computed(() =>
-  formatUsedValue(computeUsageRatioRaw.value, ' '),
+  formatUsedValue(computeUsageRatioRaw.value, '', 1, 2),
 );
 
 const memoryAllocUsedMiB = computed(() => (

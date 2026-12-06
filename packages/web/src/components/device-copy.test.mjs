@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import en from '../locales/en.js';
 import zh from '../locales/zh.js';
-import { deviceWording, sharedVendor } from './device-copy.mjs';
+import { confirmedNodeVendor, deviceWording, sharedVendor } from './device-copy.mjs';
 
 test('Ascend devices are called NPUs and other providers keep GPU wording', () => {
   assert.equal(deviceWording(zh.card.model, 'Ascend'), 'NPU 型号');
@@ -21,4 +21,29 @@ test('a vendor is shared only when every item reports the same one', () => {
   assert.equal(sharedVendor(['Ascend', 'NVIDIA']), '');
   assert.equal(sharedVendor(['Ascend', undefined]), '');
   assert.equal(sharedVendor([]), '');
+});
+
+test('confirmedNodeVendor requires complete physical inventory with a single provider', () => {
+  assert.equal(
+    confirmedNodeVendor({ providers: ['Ascend'], inventoryCoverage: { entity: 'device', observed: 8, total: 8, complete: true } }),
+    'Ascend',
+  );
+  assert.equal(
+    confirmedNodeVendor({ providers: ['NVIDIA'], inventoryCoverage: { entity: 'device', observed: 4, total: 4, complete: true } }),
+    'NVIDIA',
+  );
+  assert.equal(
+    confirmedNodeVendor({ providers: ['Ascend', 'NVIDIA'], inventoryCoverage: { entity: 'device', observed: 8, total: 8, complete: true } }),
+    '',
+  );
+  assert.equal(
+    confirmedNodeVendor({ providers: ['Ascend'], inventoryCoverage: { entity: 'device', observed: 0, complete: false } }),
+    '',
+  );
+  assert.equal(
+    confirmedNodeVendor({ providers: ['Ascend'], inventoryCoverage: { entity: 'device', observed: 0, total: 0, complete: true } }),
+    '',
+  );
+  assert.equal(confirmedNodeVendor({ providers: [] }), '');
+  assert.equal(confirmedNodeVendor(null), '');
 });

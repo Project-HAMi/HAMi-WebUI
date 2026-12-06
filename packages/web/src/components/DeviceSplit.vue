@@ -1,5 +1,5 @@
 <template>
-  <section class="device-split" :aria-busy="status === 'loading'">
+  <section class="device-split" :class="{ 'is-unhealthy': Boolean(deviceHealth) }" :aria-busy="status === 'loading'">
     <header v-if="showDevice || (showSummary && hasSummary)" class="device-split__head" :class="{ 'has-device': showDevice, 'has-stacked-summary': showDevice && stackSummary }">
       <div v-if="showDevice" class="device-split__device">
         <span class="device-split__icon" aria-hidden="true">
@@ -8,11 +8,17 @@
           </VendorMark>
         </span>
         <div class="device-split__identity">
-          <span class="device-split__model">
+          <span class="device-split__model" :class="{ 'has-health': Boolean(deviceHealth) }">
             <span class="device-split__name">
               <EllipsisText :text="device.type || '--'" mode="end" tooltip="overflow" focusable />
             </span>
             <t-tag v-if="modeText" class="device-split__mode" size="small" theme="primary" variant="light" max-width="100%" :title="modeText">{{ modeText }}</t-tag>
+            <t-tag v-if="deviceHealth" class="device-split__health" size="small" theme="danger" variant="light">
+              <span class="device-split__health-content">
+                <svg-icon :icon="deviceHealth.icon" aria-hidden="true" />
+                <span>{{ deviceHealth.text }}</span>
+              </span>
+            </t-tag>
           </span>
           <RouterLink class="device-split__uuid" :to="{ name: 'accelerator-detail', params: { uuid: device.uuid }, ...(device.nodeUid ? { query: { nodeUid: device.nodeUid } } : {}) }" :title="device.uuid" :aria-label="$t('card.split.deviceLink', { id: device.uuid })">
             {{ device.uuid }}
@@ -46,7 +52,7 @@
 
     <template v-else>
       <slot name="chart">
-        <div v-if="showChart && split.kind === 'mig' && split.slots" class="split-mig" aria-hidden="true">
+        <div v-if="showChart && !split.unconfigured && split.kind === 'mig' && split.slots" class="split-mig" aria-hidden="true">
           <div class="split-mig__grid" :style="{ '--slots': split.slots, '--lanes': split.lanes }">
             <span
               v-for="cell in openCells"
@@ -72,7 +78,7 @@
           </div>
         </div>
 
-        <div v-else-if="showChart && split.kind === 'shared' && (split.holders.length || split.incomplete || !showHolders)" class="split-meters">
+        <div v-else-if="showChart && !split.unconfigured && split.kind === 'shared' && (split.holders.length || split.incomplete || !showHolders)" class="split-meters">
           <div v-for="row in meters" :key="row.key" class="split-meter">
             <span class="split-meter__name">{{ row.name }}</span>
             <div class="split-meter__track" :class="{ 'is-unlimited': row.unlimited }" aria-hidden="true">
@@ -89,7 +95,7 @@
         </div>
 
         <div
-          v-else-if="showChart && split.kind === 'memory'"
+          v-else-if="showChart && !split.unconfigured && split.kind === 'memory' && (split.blocks.length || (split.free && split.freeKnown !== false))"
           class="split-strip"
           aria-hidden="true"
           :style="{ '--gaps': `${stripGaps}px` }"
@@ -114,7 +120,7 @@
           </span>
         </div>
 
-        <ul v-if="showChart && !showHolders && split.kind === 'mig' && split.holders.length" class="device-split__sr-only" :aria-label="$t('card.split.partitions')">
+        <ul v-if="showChart && !split.unconfigured && !showHolders && split.kind === 'mig' && split.holders.length" class="device-split__sr-only" :aria-label="$t('card.split.partitions')">
           <li v-for="holder in split.holders" :key="holder.key">{{ labelOf(holder) }} {{ placementText(holder) }}</li>
         </ul>
       </slot>
@@ -144,21 +150,25 @@
           </span>
           <span class="split-row__compute">{{ computeLabel(holder) }}</span>
           <span class="split-row__holder">
-            <span v-if="holder.current" :title="holderTitle(holder.workload)">{{ workloadText(holder.workload) }}</span>
-            <RouterLink
-              v-else-if="locationOf(holder)"
-              class="split-row__link"
-              :to="locationOf(holder)"
-              :title="holderTitle(holder.workload)"
-              @focus="active = holder.key"
-              @blur="active = ''"
-            >{{ workloadText(holder.workload) }}</RouterLink>
-            <span v-else :title="holderTitle(holder.workload)">{{ workloadText(holder.workload) }}</span>
-            <span v-if="holder.current" class="split-row__self">{{ $t('card.split.thisWorkload') }}</span>
+            <span class="split-row__holder-main">
+              <span v-if="holder.current" class="split-row__name" :title="holderTitle(holder.workload)">{{ workloadText(holder.workload) }}</span>
+              <RouterLink
+                v-else-if="locationOf(holder)"
+                class="split-row__link split-row__name"
+                :to="locationOf(holder)"
+                :title="holderTitle(holder.workload)"
+                @focus="active = holder.key"
+                @blur="active = ''"
+              >{{ workloadText(holder.workload) }}</RouterLink>
+              <span v-else class="split-row__name" :title="holderTitle(holder.workload)">{{ workloadText(holder.workload) }}</span>
+              <span v-if="holder.current" class="split-row__self">{{ $t('card.split.thisWorkload') }}</span>
+            </span>
+            <span v-if="holderDetails.get(holder.key)" class="split-row__detail" :title="holderDetails.get(holder.key)">{{ holderDetails.get(holder.key) }}</span>
           </span>
         </li>
       </ul>
-      <p v-else-if="showHolders && !split.incomplete" class="device-split__empty">{{ $t('card.split.empty') }}</p>
+      <p v-else-if="showHolders && split.incomplete" class="device-split__empty device-split__empty--incomplete">{{ incompleteEmptyText }}</p>
+      <p v-else-if="showHolders" class="device-split__empty">{{ $t('card.split.empty') }}</p>
     </template>
     <footer v-if="$slots.footer" class="device-split__footer"><slot name="footer" /></footer>
   </section>
@@ -169,10 +179,17 @@ import { computed, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import EllipsisText from '@/components/EllipsisText.vue';
-import { buildDeviceSplit, collectHolders, hasIncompleteOccupancy, splitKind } from './device-split.mjs';
+import {
+  buildDeviceSplit,
+  collectHolders,
+  hasIncompleteOccupancy,
+  holderSecondaryIdentity,
+  splitKind,
+} from './device-split.mjs';
 import { getSplitIcon, getSplitModeKey } from './split-mode.mjs';
 import VendorMark from './VendorMark.vue';
 import MetricHelp from './MetricHelp.vue';
+import { cardHealth, cardHealthDisplay } from '@/views/accelerators/card-health.mjs';
 import { getShapeUnknownReasonKey } from '@/views/workloads/allocation-display.mjs';
 import { buildWorkloadDetailLocation, formatWorkloadName } from '@/views/workloads/workload-identity.mjs';
 import { buildWorkloadGroupLocation } from '@/views/workloads/workload-group-display.mjs';
@@ -202,6 +219,7 @@ const split = computed(() => {
     return {
       holders,
       kind: splitKind(props.device, holders),
+      unconfigured: Boolean(props.device.unconfigured),
       truncated: props.truncated,
       incomplete: hasIncompleteOccupancy(props.device, holders, props.truncated),
     };
@@ -215,6 +233,11 @@ const split = computed(() => {
   });
 });
 const openCells = computed(() => (split.value.cells || []).filter((cell) => cell.state !== 'used'));
+const deviceHealth = computed(() => (
+  props.showDevice && cardHealth(props.device) === 'unhealthy'
+    ? cardHealthDisplay(props.device, t)
+    : null
+));
 const modeText = computed(() => {
   const key = getSplitModeKey(props.device.mode);
   return key ? t(key) : props.strictValues ? t('task.allocation.shape.unknown') : '';
@@ -279,6 +302,42 @@ const holderTitle = (workload) => {
   const base = workload.namespace ? `${workload.namespace} / ${containerName}` : containerName;
   return workload.owner?.name ? `${workload.owner.kind || 'Workload'} ${workload.owner.name} (${base})` : base;
 };
+const holderDetails = computed(() => {
+  const membersByOwner = new Map();
+  for (const holder of split.value.holders) {
+    const ownerUid = holder.workload.owner?.uid;
+    if (!ownerUid) continue;
+    const memberKey = `${holder.workload.podUid || holder.workload.appName || ''}/${holder.workload.container || ''}`;
+    if (!membersByOwner.has(ownerUid)) membersByOwner.set(ownerUid, new Set());
+    membersByOwner.get(ownerUid).add(memberKey);
+  }
+  const details = new Map();
+  for (const holder of split.value.holders) {
+    const ownerUid = holder.workload.owner?.uid;
+    if (!ownerUid || (membersByOwner.get(ownerUid)?.size ?? 0) <= 1) continue;
+    const secondary = holderSecondaryIdentity(holder.workload);
+    if (secondary) details.set(holder.key, secondary);
+  }
+  return details;
+});
+const positiveNumber = (value) => {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+};
+const incompleteEmptyText = computed(() => {
+  const reportedCount = Math.trunc(positiveNumber(props.device.vgpuUsed));
+  if (reportedCount > 0) {
+    return t('card.split.unattributedCount', { count: reportedCount }, reportedCount);
+  }
+  if (
+    positiveNumber(props.device.memoryUsed) > 0
+    || positiveNumber(props.device.coreUsed) > 0
+    || props.device.hasInitReservation === true
+  ) {
+    return t('card.split.unattributed');
+  }
+  return t('card.split.attributionUnknown');
+});
 const hasStranded = computed(() => (split.value.cells || []).some((cell) => cell.state === 'stranded'));
 const stripGaps = computed(() => {
   const parts = (split.value.blocks || []).length + (split.value.free ? 1 : 0);
@@ -308,10 +367,14 @@ const meters = computed(() => {
   const { memory, compute, unlimited, incomplete } = split.value;
   if (split.value.kind !== 'shared') return [];
   const prefix = incomplete ? '≥ ' : '';
+  const memoryUsed = incomplete ? Math.max(memory.used, positiveNumber(props.device.memoryUsed)) : memory.used;
+  const computeUsed = incomplete && props.device.coreUsedKnown !== false
+    ? Math.max(compute.used, positiveNumber(props.device.coreUsed))
+    : compute.used;
   const memoryValue = memory.total
-    ? `${prefix}${memoryText(memory.used)} / ${memoryText(memory.total)}`
-    : joinParts([`${prefix}${memoryText(memory.used)}`, t('card.split.memoryUnknown')]);
-  const computeValue = [`${prefix}${trimmed(compute.used)}% / ${trimmed(compute.total)}%`];
+    ? `${prefix}${memoryText(memoryUsed)} / ${memoryText(memory.total)}`
+    : joinParts([`${prefix}${memoryText(memoryUsed)}`, t('card.split.memoryUnknown')]);
+  const computeValue = [`${prefix}${trimmed(computeUsed)}% / ${trimmed(compute.total)}%`];
   if (unlimited) computeValue.push(t('card.split.unlimitedCount', { count: unlimited }));
   return [
     { key: 'memory', name: t('card.split.memory'), meter: memory, value: memoryValue },
@@ -326,8 +389,12 @@ const meters = computed(() => {
 const summary = computed(() => {
   const value = split.value;
   const parts = [];
-  if (value.kind === 'mig') {
-    parts.push({ text: t('card.split.instances', { count: value.blocks.length }, value.blocks.length) });
+  if (value.unconfigured) {
+    parts.push({ text: t('card.split.unconfigured') });
+  } else if (value.kind === 'mig') {
+    if (!value.incomplete || value.blocks.length > 0) {
+      parts.push({ text: t('card.split.instances', { count: value.blocks.length }, value.blocks.length) });
+    }
     // Each count is an alternative: what fits if only that profile is placed.
     if (value.fits?.length) {
       const list = value.fits.map((fit) => `${fit.name} ×${fit.count}`).join(t('card.split.listSeparator'));
@@ -343,8 +410,15 @@ const summary = computed(() => {
     }
     if (value.memory.over) parts.push({ text: t('card.split.memoryOver', { size: memoryText(value.memory.over) }), warning: true });
   } else {
+    const reportedUsed = value.incomplete
+      ? Math.max(value.used, positiveNumber(props.device.memoryUsed))
+      : value.used;
+    const memoryPrefix = value.incomplete
+      && (props.device.nodeAllocationComplete === false || value.truncated || reportedUsed === 0)
+      ? '≥ '
+      : '';
     parts.push({ text: value.total
-      ? t('card.split.memoryUsed', { used: memoryText(value.used), total: memoryText(value.total) })
+      ? t('card.split.memoryUsed', { used: `${memoryPrefix}${memoryText(reportedUsed)}`, total: memoryText(value.total) })
       : t('card.split.memoryUnknown') });
     if (value.over) parts.push({ text: t('card.split.memoryOver', { size: memoryText(value.over) }), warning: true });
   }
@@ -356,7 +430,7 @@ const summary = computed(() => {
       }),
       warning: true,
     });
-  } else if (value.incomplete) {
+  } else if (value.incomplete && (!props.showHolders || value.holders.length > 0)) {
     parts.push({
       text: t('card.split.incompleteNotice'),
       warning: true,
@@ -384,6 +458,10 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   border-radius: 8px;
   background: #f5f7fa;
   container: device-split / inline-size;
+
+  &.is-unhealthy {
+    box-shadow: inset 0 0 0 1px rgb(213 73 65 / 32%);
+  }
 }
 
 .device-split__head {
@@ -450,6 +528,23 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   flex: 0 0 auto;
   min-width: 0;
   max-width: 50%;
+}
+
+.device-split__health {
+  flex: 0 0 auto;
+}
+
+.device-split__health-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+
+  :deep(svg) {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+  }
 }
 
 .device-split__uuid {
@@ -719,7 +814,7 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   grid-template-columns: subgrid;
   align-items: center;
   min-height: 36px;
-  padding: 0 12px;
+  padding: 6px 12px;
   border-radius: 6px;
   background: #fff;
   box-shadow: inset 0 0 0 1px transparent;
@@ -791,17 +886,35 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
 
 .split-row__holder {
   display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  color: #324558;
+}
+
+.split-row__holder-main {
+  display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
   overflow: hidden;
-  color: #324558;
   white-space: nowrap;
+}
 
-  > :first-child {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+.split-row__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.split-row__detail {
+  min-width: 0;
+  color: #697886;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .split-row__link {
@@ -854,6 +967,10 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   margin: 0;
   color: #939ea9;
   font-size: 12px;
+
+  &.device-split__empty--incomplete {
+    color: #697886;
+  }
 }
 
 .device-split__sr-only {
@@ -896,14 +1013,28 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
 
   .split-row__holder {
     flex-basis: 100%;
+    gap: 2px;
+  }
+
+  .split-row__holder-main {
     flex-wrap: wrap;
     gap: 4px 12px;
     overflow: visible;
     white-space: normal;
   }
 
-  .split-row__holder > :first-child {
+  .split-row__name {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
     overflow-wrap: anywhere;
+  }
+}
+
+@container device-split (max-width: 340px) {
+  .device-split__model.has-health {
+    flex-wrap: wrap;
+    row-gap: 4px;
   }
 }
 

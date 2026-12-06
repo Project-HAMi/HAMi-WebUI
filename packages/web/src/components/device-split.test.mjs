@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildDeviceSplit, collectHolders, parseDeviceSplitPage } from './device-split.mjs';
+import {
+  buildDeviceSplit,
+  collectHolders,
+  hasIncompleteOccupancy,
+  holderSecondaryIdentity,
+  parseDeviceSplitPage,
+} from './device-split.mjs';
 
 // An A100 as HAMi's plugin registers it: 8 slices, 1g only in 0-6, 7g spans all 8.
 const a100 = {
@@ -290,4 +296,73 @@ test('collectHolders preserves owning workload metadata when provided', () => {
     { ...container('p1', 'gw', [{ id: 'GPU-C', allocationShape: 'soft', allocatedMem: 4096 }]), owner },
   ]);
   assert.deepEqual(holder.workload.owner, owner);
+});
+
+test('unconfigured devices never advertise free memory, shared limits, or open MIG slots', () => {
+  const ascend = buildDeviceSplit({
+    device: { uuid: 'ascend-legacy', mode: 'template', memoryTotal: 32768, unconfigured: true },
+    containers: [],
+  });
+  assert.equal(ascend.kind, 'memory');
+  assert.equal(ascend.unconfigured, true);
+  assert.deepEqual([ascend.total, ascend.free, ascend.freeKnown], [0, 0, false]);
+
+  const shared = buildDeviceSplit({
+    device: { uuid: 'gpu-unconf', mode: 'hami-core', memoryTotal: 24576, coreTotal: 100, vgpuTotal: 8, unconfigured: true },
+    containers: [],
+  });
+  assert.equal(shared.kind, 'shared');
+  assert.equal(shared.unconfigured, true);
+  assert.deepEqual([shared.memory.total, shared.compute.total, shared.limit], [0, 0, 0]);
+
+  const migSplit = buildDeviceSplit({
+    device: { ...a100, unconfigured: true },
+    containers: [],
+  });
+  assert.equal(migSplit.kind, 'mig');
+  assert.equal(migSplit.unconfigured, true);
+  assert.equal(migSplit.fits, undefined);
+  assert.ok(migSplit.cells.every((cell) => cell.state === 'unknown'));
+});
+
+test('unknown-mode cards with reported core or memory usage and empty holders remain incomplete', () => {
+  assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', coreUsed: 25 }, []), true);
+  assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', memoryUsed: 8192 }, []), true);
+  assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', vgpuUsed: 1 }, []), true);
+  assert.equal(hasIncompleteOccupancy({ uuid: 'k100', mode: '', vgpuUsed: 0, memoryUsed: 0, coreUsed: 0 }, []), false);
+});
+
+test('holderSecondaryIdentity distinguishes pods and containers sharing one owner without repeating the owner name', () => {
+  assert.equal(
+    holderSecondaryIdentity({
+      owner: { kind: 'Deployment', name: 'llm-serve', uid: 'dep-1' },
+      appName: 'llm-serve-7f8c-abc12',
+      container: 'vllm',
+    }),
+    'llm-serve-7f8c-abc12 / vllm',
+  );
+  assert.equal(
+    holderSecondaryIdentity({
+      owner: { kind: 'Pod', name: 'eight-device-job', uid: 'pod-1' },
+      appName: 'eight-device-job',
+      container: 'worker-0',
+    }),
+    'worker-0',
+  );
+  assert.equal(
+    holderSecondaryIdentity({
+      owner: { kind: 'Pod', name: 'solo', uid: 'pod-2' },
+      appName: 'solo',
+      container: 'solo',
+    }),
+    '',
+  );
+  assert.equal(
+    holderSecondaryIdentity({
+      owner: null,
+      appName: 'standalone-pod',
+      container: 'worker',
+    }),
+    '',
+  );
 });

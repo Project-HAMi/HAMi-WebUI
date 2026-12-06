@@ -29,10 +29,16 @@ const props = defineProps({
   series: { type: Array, default: () => [] },
   allocationLabel: { type: String, default: '' },
   vendor: { type: String, default: '' },
+  neutral: { type: Boolean, default: false },
 });
 const { t } = useI18n();
 const isMemory = computed(() => props.kind === 'memory');
-const title = computed(() => deviceWording(t(isMemory.value ? 'dashboard.overviewMemoryTrend' : 'dashboard.overviewComputeTrend'), props.vendor));
+const title = computed(() => {
+  if (props.neutral) {
+    return t(isMemory.value ? 'dashboard.acceleratorMemoryTrend' : 'dashboard.acceleratorComputeTrend');
+  }
+  return deviceWording(t(isMemory.value ? 'dashboard.overviewMemoryTrend' : 'dashboard.overviewComputeTrend'), props.vendor);
+});
 
 function chartLine(state, name, color) {
   const status = state?.status ?? REQUEST_STATUS.LOADING;

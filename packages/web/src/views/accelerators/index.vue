@@ -284,15 +284,17 @@ const baseColumns = computed(() => [
   {
     title: t('task.status'),
     dataIndex: 'health',
-    width: 150,
+    width: 160,
     render: (row) => {
       const { icon, text } = cardHealthDisplay(row, t);
       return (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-          <svg-icon icon={icon} style={{ fontSize: '16px' }} />
-          <span>{text}</span>
+        <div class="card-status-cell">
+          <span class="card-status-cell__primary">
+            <svg-icon icon={icon} style={{ fontSize: '16px', flexShrink: 0 }} />
+            <span>{text}</span>
+          </span>
           {row.unconfigured ? <UnconfiguredTag /> : null}
-        </span>
+        </div>
       );
     },
   },
@@ -649,6 +651,21 @@ onMounted(() => {
 :deep(.card-id-cell-name) {
   display: flex;
   line-height: 20px;
+}
+
+:deep(.card-status-cell) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+:deep(.card-status-cell__primary) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 :deep(.card-split-mode) {

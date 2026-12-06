@@ -23,6 +23,7 @@
           :key="entry.device.uuid"
           class="node-device"
           :data-device-id="entry.device.uuid"
+          :data-device-health="cardHealth(entry.device)"
           tabindex="-1"
         >
           <DeviceSplit
@@ -124,6 +125,7 @@ import { useI18n } from 'vue-i18n';
 import { ChevronDownIcon, ChevronRightIcon, CloseIcon } from 'tdesign-icons-vue-next';
 import RefreshButton from '@/components/RefreshButton.vue';
 import DeviceSplit from '@/components/DeviceSplit.vue';
+import { cardHealth } from '@/views/accelerators/card-health.mjs';
 import useNodeDeviceAllocation from './useNodeDeviceAllocation';
 import { readAllocationNumber } from './node-device-allocation.mjs';
 
