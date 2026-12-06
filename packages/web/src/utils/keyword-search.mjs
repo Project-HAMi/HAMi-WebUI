@@ -14,14 +14,11 @@ export const matchesKeywords = (keywords, fields) => {
   return keywords.every((keyword) => texts.some((text) => text.includes(keyword)));
 };
 
-export const createOptionFilter = (fieldsOf = () => []) => (input, option) =>
-  matchesKeywords(parseKeywords(input), [option.label, ...fieldsOf(option.value)]);
-
 // Long lists render only the first matches; the rest stay reachable by typing.
-export const limitOptions = (options, input, fieldsOf = () => [], limit = 100) => {
+export const limitOptions = (options, input, limit = 100) => {
   const keywords = parseKeywords(input);
   const matched = keywords.length
-    ? options.filter((option) => matchesKeywords(keywords, [option.label, ...fieldsOf(option.value)]))
+    ? options.filter((option) => matchesKeywords(keywords, [option.label, ...(option.hints || [])]))
     : options;
   return { options: matched.slice(0, limit), hidden: Math.max(matched.length - limit, 0) };
 };

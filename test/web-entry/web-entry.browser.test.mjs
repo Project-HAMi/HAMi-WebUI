@@ -70,14 +70,31 @@ async function readJSONBody(req) {
 }
 
 const workloadListPattern = /\/api\/v1\/containers(?:$|\?)/
+const workloadGroupListPattern = /\/api\/v1\/workloads(?:$|\?)/
+const isWorkloadSummaryQuery = (url) => Boolean(url.searchParams.get('sort'))
+const workloadGroupFixture = ({ uid = 'dep-1', kind = 'Deployment', name = 'job-1', apiVersion = 'apps/v1', namespace = 'default', status = 'success', memoryMib = '16384', computeCores = 40, nodes = [{ uid: 'node-1', name: 'node-1' }] } = {}) => ({
+  owner: { uid, kind, name, apiVersion },
+  namespace,
+  status,
+  pods: 1,
+  readyPods: status === 'success' ? 1 : 0,
+  pendingPods: status === 'pending' ? 1 : 0,
+  abnormalPods: ['error', 'failed', 'not_ready', 'unknown'].includes(status) ? 1 : 0,
+  allocated: { hasAllocation: Number(memoryMib) > 0, cardCount: Number(memoryMib) > 0 ? 1 : 0, vgpuCount: Number(memoryMib) > 0 ? 1 : 0, computeCores, coresKnown: true, memoryMib },
+  nodes,
+  createTime: '2026-09-12T00:00:00Z',
+})
 
 function readWorkloadQuery(route) {
-  const params = new URL(route.request().url()).searchParams
+  const url = new URL(route.request().url())
+  const params = url.searchParams
   return {
     isInventoryRead: params.get('page_size') === '100',
+    isSummaryRead: url.pathname.endsWith('/api/v1/workloads') && isWorkloadSummaryQuery(url),
     filters: {
       ...(params.get('keyword') ? { keyword: params.get('keyword') } : {}),
       ...(params.get('status') ? { status: params.get('status') } : {}),
+      ...(params.get('namespace') ? { namespace: params.get('namespace') } : {}),
       ...(params.get('node_name') ? { nodeName: params.get('node_name') } : {}),
       ...(params.get('device_id') ? { deviceId: params.get('device_id') } : {}),
     },
@@ -1067,6 +1084,50 @@ before(async() => {
       }
     } else if (pathname === '/v1/containers' || pathname === '/v1/workloads' || pathname === '/api/v1/containers') {
       payload = { code: 0, items: [{ name: 'worker', podName: 'job-1', appName: 'job-1', podUid: 'pod-1', namespace: 'default', nodeName: 'node-1', status: 'success' }], total: 1, statusCounts: { all: 1, success: 1 } }
+    } else if (pathname === '/api/v1/workloads') {
+      const status = requestURL.searchParams.get('status') || ''
+      const group = workloadGroupFixture()
+      const items = status && status !== 'success' ? [] : [group]
+      payload = {
+        items,
+        total: items.length,
+        statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
+        namespaceCounts: { default: 1 },
+        nodeCounts: { 'node-1': 1 },
+        deviceCounts: { 'gpu-1': 1 },
+        namespaceAllocations: [{ namespace: 'default', workloads: 1, memoryMib: '16384', computeCores: 40, coresKnown: true }],
+      }
+    } else if (pathname.startsWith('/api/v1/workloads/')) {
+      const group = workloadGroupFixture()
+      payload = {
+        summary: group,
+        pods: [{
+          podUid: 'pod-1',
+          name: 'job-1',
+          namespace: 'default',
+          nodeName: 'node-1',
+          nodeUid: 'node-1',
+          ready: true,
+          pending: false,
+          status: 'success',
+          representativeContainer: 'worker',
+          createTime: '2026-09-12T00:00:00Z',
+          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 40, coresKnown: true, memoryMib: '16384' },
+          containers: [{
+            name: 'worker',
+            kind: 'regular',
+            status: 'success',
+            allocationState: 'allocated',
+            detailSupported: true,
+            allocatedMem: 16384,
+            allocatedCores: 40,
+            allocatedCoresKnown: true,
+            devices: [{ id: 'gpu-1', allocatedMem: 16384, allocatedCores: 40 }],
+          }],
+        }],
+        cards: [{ deviceId: 'gpu-1', nodeUid: 'node-1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'NVIDIA', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '16384', podUids: ['pod-1'] }],
+        groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-1'] }],
+      }
     } else if (pathname === '/api/v1/containers/rankings') {
       payload = {
         byNode: [{ name: 'node-1', nodeUid: 'node-1', count: 1 }],
@@ -1416,17 +1477,18 @@ test('browser language selects English without leaking active Chinese UI text', 
     await englishButton.waitFor()
     assert.equal(await englishButton.getAttribute('aria-pressed'), 'true')
     await page.locator('.workload-table .vgpu-table-name-text-wrap .ellipsis-text')
-      .filter({ hasText: 'worker' })
+      .filter({ hasText: 'job-1' })
       .waitFor()
 
-    const requestsCard = page.locator('.task-top-box .home-block').nth(1)
+    const requestsCard = page.locator('.workload-top .home-block')
+      .filter({ has: page.locator('.title', { hasText: 'Top 5 Workloads by GPU Allocation' }) })
     await requestsCard.locator('.title')
-      .filter({ hasText: 'Workload Allocation Top5' })
+      .filter({ hasText: 'Top 5 Workloads by GPU Allocation' })
       .waitFor()
-    await requestsCard.getByRole('button', { name: 'vGPU', exact: true }).click()
+    await requestsCard.getByRole('button', { name: 'Compute', exact: true }).click()
     const value = requestsCard.locator('.tab-top-value').first()
     await value.waitFor()
-    assert.equal((await value.textContent()).trim(), '0.4 slots')
+    assert.equal((await value.textContent()).trim(), '0.4 card eq.')
 
     await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click()
     await page.getByRole('button', { name: 'Switch to 中文', exact: true }).click()
@@ -1528,7 +1590,7 @@ test('workload and detail views keep dense identity content readable', async() =
 
   try {
     await page.goto(
-      `${target}${basePath}workloads`,
+      `${target}${basePath}workloads?view=containers`,
       { waitUntil: 'domcontentloaded' }
     )
     const identities = page.locator('.workload-table .workload-identity')
@@ -2281,17 +2343,19 @@ test('compact Top5 switches retain sorted data, keyboard operation and readable 
   await routePhysicalFixture(page, physicalCards)
   const module = { ...physicalCards[0], uuid: 'module-only', vendor: 'Ascend', type: 'Ascend910C', coreUsed: 100, memoryUsed: 100 }
   await page.route('**/api/v1/devices', route => route.fulfill({ json: { list: [...physicalCards, module] } }))
-  const workloadRankings = {
-    byNode: rowValues[0].map((count, i) => ({ name: `node-${i}`, nodeUid: `node-${i}`, count })),
-    byDevice: rowValues[1].map((count, i) => ({ name: `device_uuid-${i}`, nodeUid: 'uid', count })),
-    byCompute: rowValues[0].map((value, i) => ({ podUid: `ranking-fixture-${i}`, name: 'worker', appName: '', namespace: 'default', value })),
-    byMemory: rowValues[1].map((value, i) => ({ podUid: `ranking-fixture-${i}`, name: 'worker', appName: '', namespace: 'default', value })),
-    byVgpu: rowValues[2].map((value, i) => ({ podUid: `ranking-fixture-${i}`, name: 'worker', appName: '', namespace: 'default', value })),
-  }
-  await page.route('**/api/v1/containers/rankings', route => route.fulfill({ json: workloadRankings }))
+  const workloadRankRequests = []
+  await page.route(workloadGroupListPattern, (route) => {
+    const url = new URL(route.request().url())
+    const sort = url.searchParams.get('sort')
+    const pageSize = url.searchParams.get('page_size')
+    if (sort) workloadRankRequests.push({ sort, pageSize })
+    const list = sort === 'compute'
+      ? rowValues[0].map((value, i) => workloadGroupFixture({ uid: `wl-${i}`, name: `workload-${i}`, computeCores: value * 100, memoryMib: '1024' }))
+      : rowValues[1].map((value, i) => workloadGroupFixture({ uid: `wl-${i}`, name: `workload-${i}`, computeCores: 100, memoryMib: String(value * 1024) }))
+    return route.fulfill({ json: { items: list, total: list.length, namespaceAllocations: [{ namespace: 'default', workloads: list.length, memoryMib: '81920', computeCores: 150, coresKnown: true }] } })
+  })
   const workloadTabs = [
-    [buildSeries('node', rowValues[0]), buildSeries('device_uuid', rowValues[1])],
-    [buildSeries('ranking-fixture', rowValues[0]), buildSeries('ranking-fixture', rowValues[1]), buildSeries('ranking-fixture', rowValues[2])],
+    [buildSeries('workload', rowValues[1]), buildSeries('workload', rowValues[0])],
   ]
   const requests = trackMonitorRequests(page)
   try {
@@ -2302,7 +2366,7 @@ test('compact Top5 switches retain sorted data, keyboard operation and readable 
     ]) {
       await page.goto(`${target}${basePath}${path}`, { waitUntil: 'networkidle' })
       const cards = page.locator('.home-block').filter({ has: page.locator('.tab-top-switch') })
-      assert.equal(await cards.count(), 2)
+      assert.equal(await cards.count(), tabGroups.length)
       if (path === 'accelerators') {
         // One abnormal card in the table, but all three physical cards still compete in each ranking.
         await page.getByRole('button', { name: /^(Abnormal|异常) 1$/ }).click()
@@ -2321,12 +2385,16 @@ test('compact Top5 switches retain sorted data, keyboard operation and readable 
           await waitUntil(async() => await rows.count() === expected.length, 'Top5 switch did not show its data')
           assert.deepEqual(await rows.locator('.tab-top-value').evaluateAll((elements) => elements.map((element) => Number(element.textContent.match(/[\d.]+/)[0]))), expected.map((item) => item.value))
           for (const [position, item] of expected.entries()) {
-            const name = await rows.nth(position).evaluate((element) => element.querySelector('.ranking-workload-link')?.getAttribute('aria-label') || element.querySelector('.tab-top-name')?.getAttribute('title'))
+            const name = await rows.nth(position).evaluate((element) => element.querySelector('.workload-top__name')?.getAttribute('title') || element.querySelector('.tab-top-name')?.getAttribute('title'))
             assert.ok(name.includes(item.label), `${path}: switching metrics changed value-to-name ordering: ${JSON.stringify({ cardIndex, index, position, name, expected: item.label })}`)
           }
         }
       }
       assert.equal(requests.length, beforeSwitch, 'Switching between loaded Top5 views must not issue monitoring requests')
+      if (path === 'workloads') {
+        assert.ok(workloadRankRequests.some((r) => r.sort === 'memory' && r.pageSize === '5'), `Expected memory Top5 request with page_size=5, got ${JSON.stringify(workloadRankRequests)}`)
+        assert.ok(workloadRankRequests.some((r) => r.sort === 'compute' && r.pageSize === '5'), `Expected compute Top5 request with page_size=5, got ${JSON.stringify(workloadRankRequests)}`)
+      }
       const originalLanguage = await page.locator('html').getAttribute('lang')
       for (const language of [originalLanguage, originalLanguage === 'en' ? 'zh-CN' : 'en']) {
         if (await page.locator('html').getAttribute('lang') !== language) {
@@ -2367,102 +2435,97 @@ test('compact Top5 switches retain sorted data, keyboard operation and readable 
   }
 })
 
-test('workload rankings show Pod and container names independently of list filters', async() => {
+test('workload rankings stay anchored independently of list filters and container expansion', async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
-  const podName = 'distributed-training-worker-with-a-long-identifiable-pod-name'
-  const workloads = [
-    { name: 'main', appName: podName, podUid: 'pod-research', namespace: 'research' },
-    { name: 'main', appName: podName, podUid: 'pod-production', namespace: 'production' },
-    { name: 'worker', appName: 'worker', podUid: 'pod-worker', namespace: 'default' }
+  const groups = [
+    workloadGroupFixture({ uid: 'wl-research', name: 'llm-training-long-name', namespace: 'research', memoryMib: '65536', computeCores: 100 }),
+    workloadGroupFixture({ uid: 'wl-production', name: 'vllm-gateway', namespace: 'production', memoryMib: '32768', computeCores: 60 }),
+    workloadGroupFixture({ uid: 'wl-worker', name: 'embed-worker', namespace: 'default', memoryMib: '16384', computeCores: 40 }),
+  ]
+  const containers = [
+    { name: 'main', appName: 'llm-training-0', podUid: 'pod-research', namespace: 'research' },
+    { name: 'main', appName: 'vllm-gateway-0', podUid: 'pod-production', namespace: 'production' },
+    { name: 'worker', appName: 'embed-worker-0', podUid: 'pod-worker', namespace: 'default' },
   ].map((item) => ({ ...item, nodeName: 'node-1', status: 'success', deviceIds: ['gpu-1'], createTime: '2026-09-12T00:00:00Z' }))
   let filteredRequests = 0
+  let computeTopRequests = 0
+  const sortedSummaryRequests = []
+  await page.route(workloadGroupListPattern, (route) => {
+    const url = new URL(route.request().url())
+    const sort = url.searchParams.get('sort')
+    if (sort) {
+      sortedSummaryRequests.push({ sort, keyword: url.searchParams.get('keyword') || '' })
+      if (sort === 'compute') computeTopRequests += 1
+      return route.fulfill({
+        json: {
+          items: groups,
+          total: groups.length,
+          namespaceAllocations: [
+            { namespace: 'research', workloads: 1, memoryMib: '65536', computeCores: 100, coresKnown: true },
+            { namespace: 'production', workloads: 1, memoryMib: '32768', computeCores: 60, coresKnown: true },
+            { namespace: 'default', workloads: 1, memoryMib: '16384', computeCores: 40, coresKnown: true },
+          ],
+          clusterCapacity: { memoryMib: '163840', computeCores: 200 },
+        },
+      })
+    }
+    const keyword = (url.searchParams.get('keyword') || '').toLowerCase()
+    if (keyword) filteredRequests += 1
+    const items = keyword ? groups.filter((item) => item.owner.name.toLowerCase().includes(keyword)) : groups
+    return route.fulfill({ json: { items, total: items.length } })
+  })
   await page.route(workloadListPattern, (route) => {
     const query = readWorkloadQuery(route)
-    const name = query.filters.keyword
-    if (name) filteredRequests += 1
-    const items = name ? workloads.filter((item) => item.name === name) : workloads
+    const keyword = (query.filters.keyword || '').toLowerCase()
+    const items = keyword ? containers.filter((item) => item.name.toLowerCase().includes(keyword) || item.appName.toLowerCase().includes(keyword)) : containers
     return fulfillWorkloadFixture(route, { code: 0, items, total: items.length })
   })
-  await page.route('**/api/v1/containers/rankings', (route) => route.fulfill({
-    json: {
-      byNode: [{ name: 'node-1', nodeUid: 'node-1', count: workloads.length }],
-      byDevice: [{ name: 'gpu-1', nodeUid: 'node-1', count: workloads.length }],
-      byCompute: [
-        ...workloads.map((item, index) => ({
-          podUid: item.podUid,
-          name: item.name,
-          appName: item.appName,
-          namespace: item.namespace,
-          value: 1 - index * 0.2
-        })),
-        { podUid: 'pod-no-longer-in-inventory', name: 'main', appName: '', namespace: '', value: 0.1 }
-      ],
-      byMemory: [],
-      byVgpu: []
-    }
-  }))
 
   try {
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
-    const rankings = page.locator('.ranking-workload')
-    await rankings.first().getByRole('link', { name: `${podName} / main`, exact: true }).waitFor()
-    assert.equal(await rankings.count(), 4)
-    for (const [index, workload] of workloads.entries()) {
-      const row = rankings.nth(index)
-      const label = workload.appName === workload.name ? workload.name : `${workload.appName} / ${workload.name}`
-      const link = row.getByRole('link', { name: label, exact: true })
-      const href = new URL(await link.getAttribute('href'), target)
-      assert.equal(href.pathname, `${basePath}workloads/${workload.podUid}/containers/${workload.name}`)
-      assert.match(await row.locator('.ranking-namespace').textContent(), new RegExp(workload.namespace))
-    }
-    assert.equal(await rankings.nth(2).locator('.ranking-pod-name').count(), 0)
-    const fallback = rankings.nth(3)
-    await fallback.getByRole('link', { name: 'main / Pod UID pod-no-longer-in-inventory', exact: true }).waitFor()
-    assert.match(await fallback.textContent(), /Pod UID/)
-    const firstRankingLink = rankings.first().getByRole('link')
-    await firstRankingLink.hover()
-    const identityLayout = await rankings.first().evaluate((element) => {
-      const label = element.querySelector('.ranking-workload-label').getBoundingClientRect()
-      const namespace = element.querySelector('.ranking-namespace').getBoundingClientRect()
-      const decoration = getComputedStyle(element.querySelector('.ranking-workload-label'), '::after')
-      return {
-        topDelta: Math.abs(label.top - namespace.top),
-        decorationBottom: decoration.bottom,
-        decorationHeight: decoration.height,
-        decorationOpacity: decoration.opacity,
-        decorationColor: decoration.backgroundColor,
-        linkColor: getComputedStyle(element.querySelector('a')).color
-      }
-    })
-    assert.ok(identityLayout.topDelta <= 0.5, JSON.stringify(identityLayout))
-    assert.equal(identityLayout.decorationBottom, '0px')
-    assert.equal(identityLayout.decorationHeight, '1px')
-    assert.equal(identityLayout.decorationOpacity, '1')
-    assert.equal(identityLayout.decorationColor, identityLayout.linkColor)
-    await rankings.first().locator('.ranking-pod-name').hover()
-    const tooltip = page.locator('[role="tooltip"]').filter({ hasText: podName }).last()
-    await tooltip.waitFor({ state: 'visible' })
-    assert.equal((await tooltip.textContent()).trim(), podName)
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    assert.equal(computeTopRequests, 0, 'Compute Top5 must lazy-load only when switched')
+    const topItems = page.locator('.workload-top .tab-top-item')
+    await topItems.first().waitFor()
+    assert.equal(await topItems.count(), 3)
 
     const search = page.getByRole('textbox', { name: 'Name or namespace', exact: true })
-    await search.fill('worker')
+    await search.fill('embed')
     await search.press('Enter')
     await waitUntil(() => filteredRequests > 0, 'Workload name filter did not issue a request')
-    await page.locator('.workload-table').getByRole('link', { name: 'worker', exact: true }).waitFor()
-    await waitUntil(
-      async() => await page.locator('.workload-identity').getByRole('link').count() === 1,
-      'Filtered workload rows did not replace the previous list'
-    )
-    assert.equal(await page.locator('.workload-identity').getByRole('link').count(), 1)
-    assert.equal(await rankings.count(), 4)
-    await rankings.first().getByRole('link', { name: `${podName} / main`, exact: true }).waitFor()
+    await waitUntil(async() => await page.locator('.workload-table tbody tr').count() === 1, 'Filtered workload rows did not replace the previous list')
+    assert.equal(await topItems.count(), 3, 'Top5 cards stay independent of table search')
+
+    // Triggering lazy Compute Top5 while table search "embed" is active must still omit keyword.
+    await page.locator('.workload-top__item .tab-top-switch').getByRole('button', { name: 'Compute', exact: true }).click()
+    await waitUntil(() => computeTopRequests > 0, 'Compute Top5 did not lazy-load on switch')
+    assert.ok(sortedSummaryRequests.every((req) => req.keyword === ''), `Sorted summary requests must omit table keyword: ${JSON.stringify(sortedSummaryRequests)}`)
+
+    // Namespace buttons preserve native button role + aria-pressed inside listitem wrappers, and Top5 names are keyboard-reachable RouterLinks.
+    const nsButtons = page.locator('.ns-dist__list [role="listitem"] > button.ns-dist__row')
+    assert.equal(await nsButtons.count(), 3)
+    assert.equal(await nsButtons.first().getAttribute('role'), null)
+    assert.equal(await nsButtons.first().getAttribute('aria-pressed'), 'false')
+    const secondRankLink = topItems.nth(1).locator('a.workload-top__link')
+    await secondRankLink.waitFor()
+    assert.match((await secondRankLink.getAttribute('href')) || '', /\/workloads\/wl-production$/)
+
+    // Toggling Container view flattens only the table while keeping the AI Workloads top cards anchored.
+    const toggle = page.getByRole('switch', { name: 'Container view', exact: true })
+    await toggle.click()
+    await waitUntil(() => new URL(page.url()).searchParams.get('view') === 'containers', 'Container view must switch URL to view=containers')
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+    assert.equal(await topItems.count(), 3, 'Top5 cards stay anchored in expanded container view')
+    await page.locator('.workload-table').getByRole('link', { name: 'embed-worker-0 / worker', exact: true }).waitFor()
+    assert.ok(sortedSummaryRequests.every((req) => req.keyword === ''), `Sorted summary requests after view switch must omit keyword: ${JSON.stringify(sortedSummaryRequests)}`)
+
     const dimensions = await page.evaluate(() => ({
       document: document.documentElement.scrollWidth, viewport: window.innerWidth
     }))
     assert.ok(dimensions.document <= dimensions.viewport, JSON.stringify(dimensions))
-    await rankings.nth(1).getByRole('link').click()
-    await page.waitForURL((url) => url.pathname.endsWith('/workloads/pod-production/containers/main'))
+    await secondRankLink.focus()
+    await page.keyboard.press('Enter')
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/wl-production'))
   } finally {
     await page.close()
   }
@@ -2517,7 +2580,7 @@ test('workload list exposes deterministic loading, empty, error and refresh stat
 
   try {
     await page.goto(
-      `${target}${basePath}workloads`,
+      `${target}${basePath}workloads?view=containers`,
       { waitUntil: 'domcontentloaded' }
     )
     await page.locator('[data-testid="stateful-table-skeleton"]').waitFor()
@@ -3490,32 +3553,44 @@ test('custom trend drafts survive resizing and narrow calendars keep confirmatio
 test('workload status segments keep same-selection no-op behavior when shared controls emit activation', { timeout: 60_000 }, async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US' })
-  const requests = []
+  const groupRequests = []
+  const containerRequests = []
   page.on('request', (request) => {
     const parsed = new URL(request.url())
-    if (parsed.pathname.endsWith('/api/v1/containers') && parsed.searchParams.get('page_size') !== '100') {
-      requests.push(readWorkloadQuery({ request: () => request }))
+    if (parsed.pathname.endsWith('/api/v1/workloads') && !isWorkloadSummaryQuery(parsed)) {
+      groupRequests.push(readWorkloadQuery({ request: () => request }))
+    } else if (parsed.pathname.endsWith('/api/v1/containers') && parsed.searchParams.get('page_size') !== '100') {
+      containerRequests.push(readWorkloadQuery({ request: () => request }))
     }
   })
   try {
     await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
     const segments = page.locator('.workload-status-filter')
     const selected = segments.locator('[aria-pressed="true"]')
-    const initialCount = requests.length
+    const initialCount = groupRequests.length
     assert.ok(initialCount > 0)
     await selected.click()
     await selected.press('Enter')
     await selected.press('Space')
     await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, initialCount, 'Activating the current workload status must remain a no-op')
+    assert.equal(groupRequests.length, initialCount, 'Activating the current workload status must remain a no-op')
     const next = segments.locator('[aria-pressed="false"]').first()
     await next.click()
     await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, initialCount + 1, 'Changing the workload status must request once')
-    assert.ok(requests.at(-1).filters.status)
+    assert.equal(groupRequests.length, initialCount + 1, 'Changing the workload status must request once')
+    assert.ok(groupRequests.at(-1).filters.status)
     await segments.locator('[aria-pressed="true"]').click()
     await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, initialCount + 1)
+    assert.equal(groupRequests.length, initialCount + 1)
+
+    // Switching to Container view keeps the same no-op contract on /api/v1/containers.
+    await page.getByRole('switch', { name: 'Container view', exact: true }).click()
+    await page.waitForLoadState('networkidle')
+    const initialContainers = containerRequests.length
+    assert.ok(initialContainers > 0)
+    await segments.locator('[aria-pressed="true"]').click()
+    await page.waitForLoadState('networkidle')
+    assert.equal(containerRequests.length, initialContainers)
   } finally {
     await page.close()
   }
@@ -4150,7 +4225,7 @@ test('workload status labels stay concise while accessible help explains contain
   })
 
   try {
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    await page.goto(`${target}${basePath}workloads?view=containers`, { waitUntil: 'domcontentloaded' })
     await page.locator('.workload-table [data-workload-status="not_ready"]').waitFor()
     assert.deepEqual(
       (await page.locator('.workload-table .workload-status__label').allTextContents()).map((value) => value.trim()),
@@ -4733,9 +4808,12 @@ test('overview workload count matches the workload list total', async() => {
     const items = Array.from({ length: 62 }, (_, index) => ({ name: `worker-${index}`, podUid: `pod-${index}`, namespace: 'default' }))
     return route.fulfill({ json: { code: 0, items, total: items.length } })
   })
-  const row = { name: 'worker', podUid: 'pod-1', namespace: 'default' }
-  await page.route('**/api/v1/containers**', (route) => {
-    containerQueries.push(Object.fromEntries(new URL(route.request().url()).searchParams))
+  const row = workloadGroupFixture({ uid: 'dep-1', name: 'worker' })
+  await page.route(workloadGroupListPattern, (route) => {
+    const url = new URL(route.request().url())
+    if (!url.searchParams.get('sort')) {
+      containerQueries.push(Object.fromEntries(url.searchParams))
+    }
     return respond(route)
   })
   const workloadTab = page.locator('[role="tab"][id$="-workloads"]')
@@ -4764,6 +4842,7 @@ test('overview workload count matches the workload list total', async() => {
     await page.waitForURL((url) => url.pathname.endsWith('/workloads'))
     const listTotal = page.locator('.table-plus-pagination-total')
     await listTotal.waitFor()
+    await waitUntil(async() => /\b68\b/.test(await listTotal.textContent()), 'The workload list behind the card counts the same total')
     assert.match(await listTotal.textContent(), /\b68\b/, 'The list behind the card counts the same total')
 
     reply = 'failed'
@@ -4803,6 +4882,12 @@ test('resource names navigate while decorative table icons do not', async() => {
     {
       path: 'workloads',
       icon: '.workload-table .task-name-icon-card',
+      name: 'job-1',
+      detail: 'workloads/dep-1',
+    },
+    {
+      path: 'workloads?view=containers',
+      icon: '.workload-table .task-name-icon-card',
       name: 'job-1 / worker',
       detail: 'workloads/pod-icon/containers/worker',
     },
@@ -4823,7 +4908,7 @@ test('resource names navigate while decorative table icons do not', async() => {
       const name = cell.getByRole('link', { name: entry.name, exact: true })
       assert.equal(await name.getAttribute('href'), basePath + entry.detail)
       assert.ok(await name.evaluate((element) => parseFloat(getComputedStyle(element, '::after').width) > 0))
-      if (entry.path === 'workloads') {
+      if (entry.path === 'workloads?view=containers') {
         const plainName = page.locator('.workload-identity-primary').filter({ hasText: 'unidentified' })
         assert.equal(await plainName.evaluate((element) => element.tagName), 'SPAN')
         assert.equal(await plainName.evaluate((element) => getComputedStyle(element, '::after').content), 'none')
@@ -4924,7 +5009,7 @@ test('one workload table combines pending requests and allocations with shared f
     })
   })
   try {
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    await page.goto(`${target}${basePath}workloads?view=containers`, { waitUntil: 'domcontentloaded' })
     const table = page.locator('.workload-table')
     await table.getByRole('link', { name: 'already-bound / main', exact: true }).waitFor()
     const pendingEntry = table.getByRole('button', { name: 'pending-00 / main', exact: true })
@@ -5038,7 +5123,7 @@ test('a GPU container assigned without HAMi allocation opens diagnosis with its 
     return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ pod, events: [], eventStatus: 'empty' }) })
   })
   try {
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    await page.goto(`${target}${basePath}workloads?view=containers`, { waitUntil: 'domcontentloaded' })
     const table = page.locator('.workload-table')
     const entry = table.getByRole('button', { name: 'native-assigned / main', exact: true })
     await entry.waitFor()
@@ -5576,7 +5661,7 @@ test('closing a scheduling diagnosis prevents its delayed response from replacin
     }) })
   })
   try {
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    await page.goto(`${target}${basePath}workloads?view=containers`, { waitUntil: 'domcontentloaded' })
     const first = page.getByRole('button', { name: 'first / main', exact: true })
     await first.waitFor()
     const workloadTable = page.locator('.workload-table')
@@ -6190,7 +6275,7 @@ test('list loading tables reuse visible column geometry and retain rows during r
     { name: 'card', route: 'accelerators', api: /\/api\/v1\/devices$/, table: '.accelerator-table',
       layout: 'fixed', widths: ['250px', '150px', '170px', '200px', '220px', '180px', '220px', '180px'],
       minWidths: ['', '', '', '', '', '', '', ''] },
-    { name: 'workload', route: 'workloads', api: workloadListPattern, table: '.workload-table',
+    { name: 'workload', route: 'workloads?view=containers', api: workloadListPattern, table: '.workload-table',
       layout: 'auto', widths: ['', '', '', '180px', ''], minWidths: ['', '', '', '', ''] },
   ]
   const viewports = [1440, 600]
@@ -6349,7 +6434,7 @@ test('overview loading regions keep page containers while data arrives', { timeo
       const page = await browser.newPage({ locale, viewport: { width: 1280, height: 1000 } })
       let release
       const gate = new Promise((resolve) => { release = resolve })
-      await page.route(/\/api\/v1\/(?:overview\/inventory|containers)(?:\?|$)/, async(route) => {
+      await page.route(/\/api\/v1\/(?:overview\/inventory|workloads)(?:\?|$)/, async(route) => {
         const response = await route.fetch()
         await gate
         await route.fulfill({ response })
@@ -6418,7 +6503,7 @@ test('scheduling loading preserves its snapshot and refresh record position', { 
         await route.fulfill({ json: { pod, events: [], eventStatus: 'empty' } })
       })
       try {
-        await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+        await page.goto(`${target}${basePath}workloads?view=containers`, { waitUntil: 'domcontentloaded' })
         await page.getByRole('button', { name: 'loading-snapshot / main', exact: true }).click()
         const dialog = page.getByRole('dialog')
         const records = dialog.locator('.scheduling-records')
@@ -6650,7 +6735,7 @@ test('chart loading reserves the painted plot and legend rows on narrow hourly a
 const listSearchCases = [
   { route: 'nodes', endpoint: 'nodes', local: true, row: { name: 'node-1', uid: 'node-1', ip: '192.0.2.10', type: ['NVIDIA'], isSchedulable: true }, selector: '.node-table' },
   { route: 'accelerators', endpoint: 'devices', local: true, row: { uuid: 'gpu-1', nodeName: 'node-1', type: 'NVIDIA', health: true }, selector: '.accelerator-table' },
-  { route: 'workloads', endpoint: 'containers', field: 'keyword', placeholder: 'Name or namespace', value: 'worker', partial: 'work', row: { name: 'worker', appName: 'training-job', podUid: 'pod-1', namespace: 'default', nodeName: 'node-1', status: 'success' }, selector: '.workload-table' },
+  { route: 'workloads', endpoint: 'workloads', field: 'keyword', placeholder: 'Name or namespace', value: 'worker', partial: 'work', row: workloadGroupFixture({ uid: 'dep-worker', name: 'training-worker', namespace: 'default' }), selector: '.workload-table' },
 ]
 // Node and accelerator lists load once and filter locally; only workloads search on the server.
 const serverSearchCases = listSearchCases.filter((config) => !config.local)
@@ -6661,12 +6746,13 @@ test('list searches distinguish empty, unmatched and failed results and recover 
     const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
     const queries = []
     let inventoryEmpty = true
-    await page.route(workloadListPattern, async(route) => {
+    await page.route(workloadGroupListPattern, async(route) => {
       const query = readWorkloadQuery(route)
+      if (query.isSummaryRead) return route.fulfill({ json: { items: [], total: 0 } })
       if (!query.isInventoryRead) queries.push(query)
       const value = query?.filters?.[config.field]
       if (value === 'fail') return route.fulfill({ status: 503, json: { code: 503, message: 'unavailable' } })
-      const matches = !value || config.row.name.includes(value) || config.row.appName.includes(value)
+      const matches = !value || config.row.owner.name.includes(value) || config.row.namespace.includes(value)
       const rows = !inventoryEmpty && matches ? [config.row] : []
       return route.fulfill({ json: { items: rows, total: rows.length } })
     })
@@ -6732,7 +6818,7 @@ test('list no-match recovery fits common screen widths in both languages', { tim
     for (const config of listSearchCases) {
       const page = await browser.newPage({ locale, viewport: { width: 1366, height: 900 } })
       if (config.endpoint === 'devices') await routePhysicalFixture(page, [])
-      await page.route(config.endpoint === 'containers' ? workloadListPattern : `**/api/v1/${config.endpoint}`, (route) => route.fulfill({ json: config.local ? listFixture(config.endpoint === 'devices' ? 'gpus' : config.endpoint, []) : { items: [], total: 0 } }))
+      await page.route(config.endpoint === 'workloads' ? workloadGroupListPattern : `**/api/v1/${config.endpoint}`, (route) => route.fulfill({ json: config.local ? listFixture(config.endpoint === 'devices' ? 'gpus' : config.endpoint, []) : { items: [], total: 0 } }))
       try {
         await page.goto(`${target}${basePath}${config.route}`, { waitUntil: 'domcontentloaded' })
         await page.getByTestId('stateful-table-empty').waitFor()
@@ -6769,9 +6855,9 @@ test('clearing list filters removes route filters while the input clear preserve
   ]) {
     const page = await browser.newPage({ locale: 'en-US' })
     const queries = []
-    await page.route(workloadListPattern, (route) => {
+    await page.route(workloadGroupListPattern, (route) => {
       const query = readWorkloadQuery(route)
-      if (!query.isInventoryRead) queries.push(query)
+      if (!query.isSummaryRead && !query.isInventoryRead) queries.push(query)
       return route.fulfill({ json: config.local ? listFixture(config.endpoint, []) : { items: [], total: 0 } })
     })
     try {
@@ -6800,16 +6886,6 @@ test('clearing list filters removes route filters while the input clear preserve
       await page.close()
     }
   }
-})
-
-// The keyboard highlight must be scrolled into the visible part of the popup, not only selected.
-const highlightIsVisible = (page) => page.evaluate(() => {
-  const popup = [...document.querySelectorAll('.t-select__dropdown .t-popup__content')].find((element) => element.getBoundingClientRect().height > 0)
-  const highlighted = popup?.querySelector('.t-select-option__hover')
-  if (!highlighted) return false
-  const outer = popup.getBoundingClientRect()
-  const inner = highlighted.getBoundingClientRect()
-  return inner.top >= outer.top && inner.bottom <= outer.bottom
 })
 
 const localSearchRows = {
@@ -7077,7 +7153,7 @@ test('accelerators restore page and node filters from the URL when the data arri
   }
 })
 
-test('long node dropdowns show the first matches and keep keyboard picks correct after the scope changes', { timeout: 60_000 }, async() => {
+test('long node filter options show the first matches and keep scoping accurate after changes', { timeout: 60_000 }, async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
   const errors = []
@@ -7088,44 +7164,42 @@ test('long node dropdowns show the first matches and keep keyboard picks correct
   })))
   await page.route('**/api/v1/nodes', (route) => route.fulfill({ json: { list: nodes } }))
   await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { list: nodes.map((node) => ({ uuid: `GPU-${node.name}`, nodeName: node.name, type: node.type[0], health: true })) } }))
-  const options = page.locator('.t-select__dropdown:visible .t-select-option')
-  const hint = page.locator('.t-select__dropdown:visible .select-more-hint')
+  const filterButton = page.locator('.table-toolbar .filter-popover-trigger')
+  const popover = page.locator('.filter-popover')
+  const searchInput = popover.locator('.filter-popover__search-input')
+  const options = popover.locator('.filter-option')
+  const hint = popover.locator('.filter-popover__more')
   try {
     await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
     await waitUntil(async() => await page.locator('.accelerator-table tbody tr').count() > 0, 'Accelerators must load')
-    const typeSelect = page.locator('.table-toolbar .t-select').nth(0)
-    const nodeSelect = page.locator('.table-toolbar .t-select').nth(1)
-    await nodeSelect.click()
-    await waitUntil(async() => await options.count() === 100, 'Only the first 100 node options must render')
-    assert.equal((await hint.textContent()).trim(), '51 more not shown. Keep typing to narrow the list.')
-    await page.keyboard.type('10.0.14')
+    await filterButton.click()
+    await popover.waitFor()
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
+    await waitUntil(async() => await options.count() === 101, 'All plus the first 100 node options must render')
+    assert.equal((await hint.textContent()).trim(), '50 more not shown. Keep typing to narrow the list.')
+    await searchInput.fill('10.0.14')
     await waitUntil(async() => await options.count() === 11 && await hint.count() === 0, 'Typing must search every node, not only the rendered ones')
-    await page.keyboard.press('Escape')
 
-    // Narrow the node scope by model, restore it, then pick far down the list by keyboard.
-    await typeSelect.click()
-    await page.keyboard.type('h100')
+    // Narrow the node scope by model, restore it, then pick a node.
+    await popover.locator('.filter-rail-item', { hasText: 'GPU Model' }).click()
+    await searchInput.fill('h100')
     await waitUntil(async() => await options.count() === 1, 'One H100 model must remain')
-    await page.keyboard.press('ArrowDown')
-    await page.keyboard.press('Enter')
+    await options.first().click()
     await waitUntil(() => new URL(page.url()).searchParams.get('type') === 'NVIDIA-H100-SXM5-80GB', 'The model must apply')
-    await waitUntil(async() => await page.locator('.t-select__dropdown:visible').count() === 0, 'The model popup must close')
-    await typeSelect.click()
-    // Typing starts once the options show, as a user would; TDesign clears the picked label then.
-    await waitUntil(async() => await options.count() === 3, 'All model options must show')
-    await page.keyboard.type('all')
-    await waitUntil(async() => await options.count() === 1, 'Only the All option must remain')
-    await page.keyboard.press('ArrowDown')
-    await page.keyboard.press('Enter')
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
+    await waitUntil(async() => await options.count() === 51, 'H100 scope must leave its 50 nodes and All')
+    await popover.locator('.filter-rail-item', { hasText: 'GPU Model' }).click()
+    await searchInput.fill('')
+    await options.filter({ hasText: 'All GPU Models' }).click()
     await waitUntil(() => !new URL(page.url()).searchParams.has('type'), 'All models must clear the model')
-    await waitUntil(async() => await page.locator('.t-select__dropdown:visible').count() === 0, 'The model popup must close')
-    await nodeSelect.click()
-    await waitUntil(async() => await options.count() === 100, 'The restored scope must show the first 100 nodes again')
-    for (let index = 0; index < 51; index += 1) await page.keyboard.press('ArrowDown')
-    await waitUntil(() => highlightIsVisible(page), 'The 51st node must be scrolled into view')
-    await page.keyboard.press('Enter')
-    await waitUntil(() => new URL(page.url()).searchParams.get('nodeName') === 'node-049', 'The 51st keyboard step must pick node-049')
-    await waitUntil(async() => await page.locator('.t-select__dropdown:visible').count() === 0, 'Picking must close the popup')
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
+    await waitUntil(async() => await options.count() === 101, 'The restored scope must show All plus the first 100 nodes again')
+    await searchInput.fill('node-049')
+    await waitUntil(async() => await options.count() === 1)
+    await options.first().click()
+    await waitUntil(() => new URL(page.url()).searchParams.get('nodeName') === 'node-049', 'Picking node-049 must apply')
+    await page.keyboard.press('Escape')
+    await popover.waitFor({ state: 'hidden' })
     assert.deepEqual(errors, [])
   } finally {
     await page.close()
@@ -7137,15 +7211,16 @@ test('workload keywords search after a pause, at once on Enter or clear, and not
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
   const queries = []
   const rows = [
-    { name: 'worker-0', appName: 'Training-Job', podUid: 'pod-a', namespace: 'team-a', nodeName: 'node-1', status: 'success' },
-    { name: 'main', appName: 'inference', podUid: 'pod-b', namespace: 'team-b', nodeName: 'node-1', status: 'success' },
+    workloadGroupFixture({ uid: 'dep-a', name: 'Training-Job-worker', namespace: 'team-a' }),
+    workloadGroupFixture({ uid: 'dep-b', name: 'inference', namespace: 'team-b' }),
   ]
-  await page.route(workloadListPattern, (route) => {
+  await page.route(workloadGroupListPattern, (route) => {
     const query = readWorkloadQuery(route)
+    if (query.isSummaryRead) return route.fulfill({ json: { items: [], total: 0 } })
     if (!query.isInventoryRead) queries.push(query)
     const keyword = (query?.filters?.keyword ?? '').toLowerCase()
-    const items = rows.filter((row) => !keyword || [row.name, row.appName, row.namespace].some((field) => field.toLowerCase().includes(keyword)))
-    return fulfillWorkloadFixture(route, { items, total: items.length })
+    const items = rows.filter((row) => !keyword || [row.owner.name, row.namespace].some((field) => field.toLowerCase().includes(keyword)))
+    return route.fulfill({ json: { items, total: items.length } })
   })
   const keywords = () => queries.map((query) => query?.filters?.keyword ?? '')
   try {
@@ -7202,7 +7277,7 @@ test('workload keywords search after a pause, at once on Enter or clear, and not
   }
 })
 
-test('long workload device dropdowns keep keyboard picks correct after the node scope changes', { timeout: 60_000 }, async() => {
+test('long workload device filters keep node scoping and search accurate inside FilterPopover', { timeout: 60_000 }, async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
   const errors = []
@@ -7211,82 +7286,38 @@ test('long workload device dropdowns keep keyboard picks correct after the node 
   const gpus = Array.from({ length: 150 }, (_, index) => ({ uuid: `GPU-${String(index).padStart(3, '0')}`, nodeName: nodes[Math.floor(index / 50)].name, type: 'NVIDIA-A100-SXM4-80GB', health: true }))
   await page.route('**/api/v1/nodes', (route) => route.fulfill({ json: { list: nodes } }))
   await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { list: gpus } }))
-  await page.route(workloadListPattern, (route) => fulfillWorkloadFixture(route, { items: [], total: 0 }))
-  const options = page.locator('.t-select__dropdown:visible .t-select-option')
-  const popupClosed = () => waitUntil(async() => await page.locator('.t-select__dropdown:visible').count() === 0, 'The popup must close')
+  await page.route(workloadGroupListPattern, (route) => route.fulfill({ json: { items: [], total: 0 } }))
+  const filterButton = page.locator('.workload-filters .filter-popover-trigger')
+  const popover = page.locator('.filter-popover')
+  const searchInput = popover.locator('.filter-popover__search-input')
+  const options = popover.locator('.filter-option')
   try {
     await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
-    const nodeSelect = page.locator('.workload-filters .t-select').nth(0)
-    const deviceSelect = page.locator('.workload-filters .t-select').nth(1)
-    await nodeSelect.click()
+    await filterButton.click()
+    await popover.waitFor()
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
     await waitUntil(async() => await options.count() === 4, 'All node options must load')
-    await page.keyboard.type('10.0.1')
+    await searchInput.fill('10.0.1')
     await waitUntil(async() => await options.count() === 1, 'One node must match the IP fragment')
-    await page.keyboard.press('ArrowDown')
-    await page.keyboard.press('Enter')
+    await options.first().click()
     await waitUntil(() => new URL(page.url()).searchParams.get('nodeName') === 'node-b', 'The node must apply')
-    await popupClosed()
-    await deviceSelect.click()
+    await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
     await waitUntil(async() => await options.count() === 51, 'The node scope must leave its 50 devices and All')
-    await page.keyboard.press('Escape')
-    await popupClosed()
-    await nodeSelect.click()
-    await waitUntil(async() => await options.count() === 4, 'All node options must show')
-    await page.keyboard.type('all')
-    await waitUntil(async() => await options.count() === 1, 'Only All Nodes must remain')
-    await page.keyboard.press('ArrowDown')
-    await page.keyboard.press('Enter')
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
+    await options.filter({ hasText: 'All Nodes' }).click()
     await waitUntil(() => !new URL(page.url()).searchParams.has('nodeName'), 'All Nodes must clear the node')
-    await popupClosed()
-    await deviceSelect.click()
-    await waitUntil(async() => await options.count() === 100, 'The restored scope must show the first 100 devices')
-    await page.keyboard.type(' ')
-    for (let index = 0; index < 51; index += 1) await page.keyboard.press('ArrowDown')
-    await waitUntil(() => highlightIsVisible(page), 'The 51st device must be scrolled into view')
-    await page.keyboard.press('Enter')
-    await waitUntil(() => new URL(page.url()).searchParams.get('deviceId') === 'GPU-049', 'The 51st keyboard step must pick GPU-049')
-    await popupClosed()
-
-    // Moving up and wrapping around either end keep the highlight in view.
-    const highlighted = () => page.evaluate(() => {
-      const option = [...document.querySelectorAll('.t-select__dropdown .t-select-option__hover')].find((element) => element.getBoundingClientRect().height > 0)
-      return option?.querySelector('.select-option-label__main')?.textContent ?? option?.textContent.trim()
-    })
-    await deviceSelect.click()
-    await waitUntil(async() => await options.count() === 100, 'All device options must show again')
-    await page.keyboard.type(' ')
-    await page.keyboard.press('ArrowUp')
-    await page.keyboard.press('ArrowUp')
-    await waitUntil(async() => await highlighted() === 'GPU-098' && await highlightIsVisible(page), 'Up from the first option must wrap to the last one in view')
-    await page.keyboard.press('ArrowDown')
-    await waitUntil(async() => await highlighted() === 'All GPUs' && await highlightIsVisible(page), 'Down from the last option must wrap to the first one in view')
-    for (let index = 0; index < 8; index += 1) await page.keyboard.press('ArrowUp')
-    await waitUntil(async() => await highlighted() === 'GPU-091' && await highlightIsVisible(page), 'Moving up must keep the highlight in view')
-    await page.keyboard.press('Enter')
-    await waitUntil(() => new URL(page.url()).searchParams.get('deviceId') === 'GPU-091', 'Enter must pick the highlighted device')
-    await popupClosed()
-
-    // A highlight moved before the matches shrink must not point past the new list.
-    await deviceSelect.click()
-    await waitUntil(async() => await options.count() === 100, 'All device options must show again')
-    for (let index = 0; index < 3; index += 1) await page.keyboard.press('ArrowDown')
-    await page.keyboard.type('GPU-120')
+    await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
+    await waitUntil(async() => await options.count() === 101, 'The restored scope must show All plus the first 100 devices')
+    await searchInput.fill('GPU-120')
     await waitUntil(async() => await options.count() === 1, 'One device must match')
-    await page.keyboard.press('Enter')
-    await page.waitForTimeout(200)
-    assert.equal(new URL(page.url()).searchParams.get('deviceId'), 'GPU-091', 'Enter without a highlight must not pick anything')
-    await page.keyboard.press('ArrowDown')
-    await page.keyboard.press('Enter')
-    await waitUntil(() => new URL(page.url()).searchParams.get('deviceId') === 'GPU-120', 'The highlighted match must be picked')
-    await popupClosed()
-    await deviceSelect.click()
-    await waitUntil(async() => await options.count() > 1, 'Device options must show')
-    await page.keyboard.type('no-such-device')
+    await options.first().click()
+    await waitUntil(() => new URL(page.url()).searchParams.get('deviceId') === 'GPU-120', 'The matched device must be picked')
+    await searchInput.fill('no-such-device')
     await waitUntil(async() => await options.count() === 0, 'Nothing must match')
-    await page.keyboard.press('ArrowDown')
-    await page.keyboard.press('Enter')
-    await page.waitForTimeout(200)
-    assert.equal(new URL(page.url()).searchParams.get('deviceId'), 'GPU-120', 'Enter with no matches must keep the device')
+    await popover.locator('.filter-popover__empty').waitFor()
+    await page.keyboard.press('Escape')
+    await popover.waitFor({ state: 'hidden' })
+    assert.equal(new URL(page.url()).searchParams.get('deviceId'), 'GPU-120', 'Closing with no matches must keep the device')
     assert.deepEqual(errors, [])
   } finally {
     await page.close()
@@ -7297,63 +7328,64 @@ test('dropdown searches start from every option after the popup closes', { timeo
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
   await mockLocalSearchLists(page)
-  await page.route(workloadListPattern, (route) => fulfillWorkloadFixture(route, { items: [], total: 0 }))
-  const options = page.locator('.t-select__dropdown:visible .t-select-option')
+  await page.route(workloadGroupListPattern, (route) => route.fulfill({ json: { items: [], total: 0 } }))
   try {
-    for (const [path, scope, index] of [['workloads', '.workload-filters', 0], ['accelerators', '.table-toolbar', 1]]) {
+    for (const path of ['workloads', 'accelerators']) {
       await page.goto(`${target}${basePath}${path}`, { waitUntil: 'domcontentloaded' })
-      const select = page.locator(`${scope} .t-select`).nth(index)
-      for (const pause of [450, 0]) {
-        await select.click()
-        await waitUntil(async() => await options.count() === 4, `${path}: all node options must show`)
-        await page.keyboard.type('56.7')
-        await page.keyboard.press('Escape')
-        // TDesign reports searches after a 300 ms debounce; a late report must not narrow the reopened list.
-        if (pause) await page.waitForTimeout(pause)
-        await select.click()
-        await page.waitForTimeout(450)
-        assert.equal(await select.locator('input').inputValue(), '', `${path}: the reopened input must be empty`)
-        assert.equal(await options.count(), 4, `${path}: the reopened list must show every node`)
-        await page.keyboard.press('Escape')
-      }
-      await select.click()
-      await page.keyboard.type('12.3')
+      const filterButton = page.locator('.table-toolbar .filter-popover-trigger')
+      const popover = page.locator('.filter-popover')
+      const searchInput = popover.locator('.filter-popover__search-input')
+      const options = popover.locator('.filter-option')
+      await filterButton.click()
+      await popover.waitFor()
+      await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
+      await waitUntil(async() => await options.count() === 4, `${path}: all node options must show`)
+      await searchInput.fill('56.7')
+      await waitUntil(async() => await options.count() === 1)
       await page.keyboard.press('Escape')
-      await select.click()
-      await page.waitForTimeout(150)
-      await page.keyboard.type('12.9')
-      await page.waitForTimeout(450)
-      assert.deepEqual(await options.locator('.select-option-label__main').allTextContents(), ['npu-node-c'], `${path}: the new text must not be replaced by the old one`)
+      await popover.waitFor({ state: 'hidden' })
+      await filterButton.click()
+      await popover.waitFor()
+      assert.equal(await searchInput.inputValue(), '', `${path}: the reopened input must be empty`)
+      await waitUntil(async() => await options.count() === 4, `${path}: the reopened list must show every node`)
+      await searchInput.fill('12.9')
+      await waitUntil(async() => await options.count() === 1)
+      assert.deepEqual(await options.locator('.select-option-label__main').allTextContents(), ['npu-node-c'])
       await page.keyboard.press('Escape')
+      await popover.waitFor({ state: 'hidden' })
     }
   } finally {
     await page.close()
   }
 })
 
-test('workload dropdowns show how many workloads each node and device would list', { timeout: 60_000 }, async() => {
+test('workload filter popover shows how many workloads each node and device would list', { timeout: 60_000 }, async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
   await mockLocalSearchLists(page)
   let counts = { nodeCounts: { 'gpu-node-a': 3, 'gpu-node-b': 1 }, deviceCounts: { 'GPU-f95362fb-79f5-57bb-9972-86156cd5f525': 2 } }
-  await page.route(workloadListPattern, (route) => fulfillWorkloadFixture(route, { items: [], total: 0, ...counts }))
-  const options = page.locator('.t-select__dropdown:visible .t-select-option')
+  await page.route(workloadGroupListPattern, (route) => {
+    const query = readWorkloadQuery(route)
+    if (query.isSummaryRead) return route.fulfill({ json: { items: [], total: 0 } })
+    return route.fulfill({ json: { items: [], total: 0, ...counts } })
+  })
+  const filterButton = page.locator('.workload-filters .filter-popover-trigger')
+  const popover = page.locator('.filter-popover')
+  const options = popover.locator('.filter-option')
   const countOf = async(name) => {
-    // Match the main label only; another popup may still be fading out with the name as a hint.
     const option = options.filter({ has: page.locator('.select-option-label__main', { hasText: name }) })
     return { text: (await option.locator('.select-option-label__count').textContent())?.trim(), title: await option.locator('.select-option-label__count').getAttribute('title') }
   }
   try {
     await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
-    const nodeSelect = page.locator('.workload-filters .t-select').nth(0)
-    const deviceSelect = page.locator('.workload-filters .t-select').nth(1)
-    await nodeSelect.click()
+    await filterButton.click()
+    await popover.waitFor()
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
     await waitUntil(async() => await options.count() === 4, 'All node options must load')
     assert.deepEqual(await countOf('gpu-node-a'), { text: '3', title: '3 workloads' })
     assert.deepEqual(await countOf('gpu-node-b'), { text: '1', title: '1 workload' })
     assert.deepEqual(await countOf('npu-node-c'), { text: '0', title: '0 workloads' }, 'A node missing from the counts has no workloads')
-    await page.keyboard.press('Escape')
-    await deviceSelect.click()
+    await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
     await waitUntil(async() => await options.count() === 4, 'All device options must load')
     assert.deepEqual(await countOf('GPU-f95362fb'), { text: '2', title: '2 workloads' })
     assert.deepEqual(await countOf('GPU-0b1c2d3e'), { text: '0', title: '0 workloads' })
@@ -7363,7 +7395,8 @@ test('workload dropdowns show how many workloads each node and device would list
     counts = { nodeCounts: { 'gpu-node-a': 1 }, deviceCounts: {} }
     await page.getByRole('group', { name: 'Status', exact: true }).getByRole('button', { name: /Abnormal/ }).click()
     await waitUntil(async() => {
-      await nodeSelect.click()
+      await filterButton.click()
+      await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
       const text = (await countOf('gpu-node-a')).text
       await page.keyboard.press('Escape')
       return text === '1'
@@ -7372,7 +7405,8 @@ test('workload dropdowns show how many workloads each node and device would list
     // Older backends send no counts, and then the options show none.
     counts = {}
     await page.reload({ waitUntil: 'domcontentloaded' })
-    await nodeSelect.click()
+    await filterButton.click()
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
     await waitUntil(async() => await options.count() === 4, 'All node options must load')
     assert.equal(await options.locator('.select-option-label__count').count(), 0)
   } finally {
@@ -7380,46 +7414,46 @@ test('workload dropdowns show how many workloads each node and device would list
   }
 })
 
-test('node and accelerator dropdowns show how many rows each option would list', { timeout: 60_000 }, async() => {
+test('node and accelerator filter popovers show how many rows each option would list', { timeout: 60_000 }, async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
   await mockLocalSearchLists(page)
-  const options = page.locator('.t-select__dropdown:visible .t-select-option')
-  const shown = () => page.evaluate(() => {
-    const popup = [...document.querySelectorAll('.t-select__dropdown')].find((element) => element.getBoundingClientRect().height > 0)
-    return [...popup.querySelectorAll('.select-option-label')].map((label) => {
-      const main = label.querySelector('.select-option-label__main')
-      const text = document.createRange()
-      text.selectNodeContents(main)
-      return { label: main.textContent, count: Number(label.querySelector('.select-option-label__count').textContent), cut: text.getBoundingClientRect().width > main.getBoundingClientRect().width }
-    })
-  })
+  const filterButton = page.locator('.table-toolbar .filter-popover-trigger')
+  const popover = page.locator('.filter-popover')
+  const options = popover.locator('.filter-option')
+  const shown = () => popover.locator('.select-option-label').evaluateAll((labels) => labels.map((label) => {
+    const main = label.querySelector('.select-option-label__main')
+    const text = document.createRange()
+    text.selectNodeContents(main)
+    return { label: main.textContent, count: Number(label.querySelector('.select-option-label__count').textContent), cut: text.getBoundingClientRect().width > main.getBoundingClientRect().width }
+  }))
   const countsOf = async() => Object.fromEntries((await shown()).map(({ label, count }) => [label, count]))
-  const popupClosed = () => waitUntil(async() => await page.locator('.t-select__dropdown:visible').count() === 0, 'The popup must close')
   try {
     await page.goto(`${target}${basePath}nodes?q=gpu`, { waitUntil: 'domcontentloaded' })
     await waitUntil(async() => await page.locator('.node-table tbody tr').count() === 2, 'The keyword must leave two nodes')
-    const nodeSelects = page.locator('.table-toolbar .t-select')
     const nodeStatus = page.getByRole('group', { name: 'Node Status' })
     await nodeStatus.getByRole('button', { name: 'Schedulable 2', exact: true }).waitFor()
     await nodeStatus.getByRole('button', { name: 'Temporarily Unschedulable 0', exact: true }).waitFor()
-    await nodeSelects.first().click()
+    await filterButton.click()
+    await popover.waitFor()
     await waitUntil(async() => await options.count() === 4, 'Model options must show')
     assert.deepEqual(await countsOf(), { 'NVIDIA-A100-SXM4-80GB': 1, 'NVIDIA-H100-SXM5-80GB': 1, Ascend910B4: 0 })
     await page.keyboard.press('Escape')
-    await popupClosed()
+    await popover.waitFor({ state: 'hidden' })
 
     // Picking a model drops a node that does not carry it, so that model counts every node.
     await page.goto(`${target}${basePath}accelerators?nodeName=gpu-node-b`, { waitUntil: 'domcontentloaded' })
     await waitUntil(async() => await page.locator('.accelerator-table tbody tr').count() === 1, 'The node must leave one card')
-    const cardSelects = page.locator('.table-toolbar .t-select')
-    await cardSelects.nth(0).click()
+    await filterButton.click()
+    await popover.waitFor()
     await waitUntil(async() => await options.count() === 4, 'Model options must show')
     assert.deepEqual(await countsOf(), { 'NVIDIA-A100-SXM4-80GB': 1, 'NVIDIA-H100-SXM5-80GB': 1, Ascend910B4: 1 })
     await page.keyboard.press('Escape')
-    await popupClosed()
+    await popover.waitFor({ state: 'hidden' })
     await page.locator('.list-keyword-search input').fill('gpu')
-    await cardSelects.nth(1).click()
+    await filterButton.click()
+    await popover.waitFor()
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
     await waitUntil(async() => await options.count() === 4, 'Node options must show')
     assert.deepEqual(await countsOf(), { 'gpu-node-a': 1, 'gpu-node-b': 1, 'npu-node-c': 0 })
   } finally {
@@ -7427,12 +7461,12 @@ test('node and accelerator dropdowns show how many rows each option would list',
   }
 })
 
-test('node and accelerator dropdown counts wait for a loaded list and fit their labels', { timeout: 90_000 }, async() => {
+test('node and accelerator filter counts wait for a loaded list and fit their labels', { timeout: 90_000 }, async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const zeros = (counts) => Object.fromEntries(Object.keys(counts).map((key) => [key, 0]))
   for (const config of [
-    { route: 'nodes', endpoint: 'nodes', select: 0, widest: 0, loaded: { All: 3, Schedulable: 2, 'Temporarily Unschedulable': 1 } },
-    { route: 'accelerators', endpoint: 'gpus', select: 1, widest: 0, loaded: { All: 3, Normal: 3, Abnormal: 0 } },
+    { route: 'nodes', endpoint: 'nodes', loaded: { All: 3, Schedulable: 2, 'Temporarily Unschedulable': 1 } },
+    { route: 'accelerators', endpoint: 'gpus', loaded: { All: 3, Normal: 3, Abnormal: 0 } },
   ]) {
     const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
     await mockLocalSearchLists(page)
@@ -7445,23 +7479,16 @@ test('node and accelerator dropdown counts wait for a loaded list and fit their 
       else if (answer === 'fail') route.fulfill({ status: 500, json: { message: 'unavailable' } })
       else route.fulfill({ json: fixture(answer === 'empty' ? [] : localSearchRows[config.endpoint]) })
     })
-    const selects = page.locator('.table-toolbar .t-select')
-    const options = page.locator('.t-select__dropdown:visible .t-select-option')
-    const shownLabels = () => page.locator('.t-select__dropdown:visible .select-option-label').evaluateAll((labels) => labels.map((label) => {
+    const filterButton = page.locator('.table-toolbar .filter-popover-trigger')
+    const popover = page.locator('.filter-popover')
+    const options = popover.locator('.filter-option')
+    const shownLabels = () => popover.locator('.select-option-label').evaluateAll((labels) => labels.map((label) => {
       const main = label.querySelector('.select-option-label__main')
       const text = document.createRange()
       text.selectNodeContents(main)
       const count = label.querySelector('.select-option-label__count')
       return { label: main.textContent, count: count ? Number(count.textContent) : null, cut: text.getBoundingClientRect().width > main.getBoundingClientRect().width + 0.01 }
     }))
-    const open = async(index) => {
-      await selects.nth(index).click()
-      await waitUntil(async() => await options.count() > 1, `${config.route}: options must show`)
-    }
-    const close = async() => {
-      await page.keyboard.press('Escape')
-      await waitUntil(async() => await page.locator('.t-select__dropdown:visible').count() === 0, 'The popup must close')
-    }
     const countsShown = () => page.locator('.inventory-list-filters .segmented-control__option').evaluateAll(options =>
       Object.fromEntries(options.filter(el => el.querySelector('.segmented-control__count'))
         .map(el => [el.querySelector('.segmented-control__label').textContent, Number(el.querySelector('.segmented-control__count').textContent)])))
@@ -7487,60 +7514,67 @@ test('node and accelerator dropdown counts wait for a loaded list and fit their 
       assert.deepEqual(await countsShown(), config.loaded, `${config.route}: a failed refresh keeps the counts of the rows still shown`)
 
       if (config.route === 'nodes') continue
-      await open(config.widest)
-      assert.deepEqual((await shownLabels()).filter(({ cut }) => cut), [], 'Dropdown counts must fit beside the model')
-      await close()
+      await filterButton.click()
+      await popover.waitFor()
+      await waitUntil(async() => await options.count() > 1, `${config.route}: options must show`)
+      assert.deepEqual((await shownLabels()).filter(({ cut }) => cut), [], 'Filter counts must fit beside the model')
+      await page.keyboard.press('Escape')
+      await popover.waitFor({ state: 'hidden' })
     } finally {
       await page.close()
     }
   }
 })
 
-test('model and node dropdowns filter their options while typing', { timeout: 60_000 }, async() => {
+test('model and node filters narrow their options while typing', { timeout: 60_000 }, async() => {
   const target = await startWebEntry({ frameAncestors: undefined })
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
   await mockLocalSearchLists(page)
-  const options = page.locator('.t-select__dropdown:visible .t-select-option')
+  const filterButton = page.locator('.table-toolbar .filter-popover-trigger')
+  const popover = page.locator('.filter-popover')
+  const searchInput = popover.locator('.filter-popover__search-input')
+  const filterOptions = popover.locator('.filter-option')
   try {
     await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
     const rows = page.locator('.accelerator-table tbody tr')
     await waitUntil(async() => await rows.count() === 3, 'Accelerators must load')
-    const nodeSelect = page.locator('.table-toolbar .t-select').nth(1)
-    // With nothing picked, "All" is only a placeholder, so early keystrokes cannot append to its label.
-    assert.equal(await nodeSelect.locator('input').inputValue(), '')
-    assert.equal(await nodeSelect.locator('input').getAttribute('placeholder'), 'All Nodes')
-    await nodeSelect.click()
-    // Users see the loaded options before typing; the option request is separate from the table.
-    await waitUntil(async() => await options.count() === 4, 'All node options must load')
-    await page.keyboard.type('56.7')
-    await waitUntil(async() => await options.count() === 1, 'Typing an IP fragment must leave one node')
-    assert.match(await options.first().textContent(), /gpu-node-b.*10\.0\.56\.78/)
-    await options.first().click()
+    await filterButton.click()
+    await popover.waitFor()
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
+    await waitUntil(async() => await filterOptions.count() === 4, 'All node options must load')
+    await searchInput.fill('56.7')
+    await waitUntil(async() => await filterOptions.count() === 1, 'Typing an IP fragment must leave one node')
+    assert.match(await filterOptions.first().textContent(), /gpu-node-b.*10\.0\.56\.78/)
+    await filterOptions.first().click()
     await waitUntil(async() => await rows.count() === 1 && new URL(page.url()).searchParams.get('nodeName') === 'gpu-node-b', 'Picking the node must filter and update the URL')
+    await page.keyboard.press('Escape')
 
     await page.goto(`${target}${basePath}nodes`, { waitUntil: 'domcontentloaded' })
     const nodeRows = page.locator('.node-table tbody tr')
     await waitUntil(async() => await nodeRows.count() === 3, 'Nodes must load')
-    await page.locator('.table-toolbar .t-select').first().click()
-    await waitUntil(async() => await options.count() === 4, 'All model options must load')
-    await page.keyboard.type('H100')
-    await waitUntil(async() => await options.count() === 1, 'Typing a model fragment must leave one model')
-    await options.first().click()
+    await filterButton.click()
+    await popover.waitFor()
+    await waitUntil(async() => await filterOptions.count() === 4, 'All model options must load')
+    await searchInput.fill('H100')
+    await waitUntil(async() => await filterOptions.count() === 1, 'Typing a model fragment must leave one model')
+    await filterOptions.first().click()
     await waitUntil(async() => await nodeRows.count() === 1 && new URL(page.url()).searchParams.get('type') === 'NVIDIA-H100-SXM5-80GB', 'Picking the model must filter and update the URL')
+    await page.keyboard.press('Escape')
 
     await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
-    const deviceSelect = page.locator('.workload-filters .t-select').nth(1)
-    await deviceSelect.click()
-    await waitUntil(async() => await options.count() === 4, 'All device options must load')
-    await page.keyboard.type('h100')
-    await waitUntil(async() => await options.count() === 1, 'Typing a model fragment must leave one device')
-    assert.match(await options.first().textContent(), /GPU-0b1c2d3e.*NVIDIA-H100-SXM5-80GB.*gpu-node-b/)
+    await filterButton.click()
+    await popover.waitFor()
+    await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
+    await waitUntil(async() => await filterOptions.count() === 4, 'All device options must load')
+    await searchInput.fill('h100')
+    await waitUntil(async() => await filterOptions.count() === 1, 'Typing a model fragment must leave one device')
+    assert.match(await filterOptions.first().textContent(), /GPU-0b1c2d3e.*NVIDIA-H100-SXM5-80GB.*gpu-node-b/)
     // Closing the page while the picked list is still loading would abort that request at the backend.
     const listed = page.waitForResponse((response) => {
       const parsed = new URL(response.url())
-      return workloadListPattern.test(parsed.pathname) && parsed.searchParams.get('device_id') === 'GPU-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0'
+      return workloadGroupListPattern.test(parsed.pathname) && parsed.searchParams.get('device_id') === 'GPU-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0'
     })
-    await options.first().click()
+    await filterOptions.first().click()
     await waitUntil(() => new URL(page.url()).searchParams.get('deviceId') === 'GPU-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0', 'Picking the device must update the URL')
     await listed
   } finally {
@@ -7560,10 +7594,10 @@ test('overview gauges share the initial trend time and advance together on a vis
       inventoryReads.push(path.replace(basePath, '/'))
     }
   })
-  const snapshotInventoryReads = ['/api/v1/overview/inventory', '/api/v1/containers'].sort()
+  const snapshotInventoryReads = ['/api/v1/overview/inventory', '/api/v1/workloads'].sort()
   const assertInventoryRounds = count => assert.deepEqual(
     inventoryReads.slice().sort(), Array.from({ length: count }, () => snapshotInventoryReads).flat().sort(),
-    'Each live snapshot must read compact inventory once and the container total once',
+    'Each live snapshot must read compact inventory once and the workload group total once',
   )
 
   try {
@@ -7855,6 +7889,2974 @@ test('router recovers once from transient chunk 404 during rolling upgrade and a
     await waitUntil(() => documentNavigations === 1, 'Expected a single recovery reload attempt on persistent chunk 404')
     await delay(500)
     assert.equal(documentNavigations, 1, 'Persistent chunk 404 must not enter an infinite reload loop')
+  } finally {
+    await page.close()
+  }
+})
+
+test('overview workload count aligns to aggregated /api/v1/workloads summary', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+  let sawWorkloadGroupsCall = false
+  let sawContainersCall = false
+
+  await page.route(workloadGroupListPattern, (route) => {
+    sawWorkloadGroupsCall = true
+    return route.fulfill({
+      json: {
+        items: [workloadGroupFixture({ uid: 'dep-vllm', name: 'vllm-prod' })],
+        total: 3,
+        statusCounts: { all: 3, success: 1, abnormal: 1, pending: 1, waiting: 0, closed: 0 },
+        namespaceCounts: { prod: 3 },
+        nodeCounts: { 'node-1': 3 },
+        deviceCounts: { 'gpu-1': 3 },
+      },
+    })
+  })
+  await page.route(workloadListPattern, (route) => {
+    sawContainersCall = true
+    return route.continue()
+  })
+
+  try {
+    await page.goto(`${target}${basePath}overview`, { waitUntil: 'networkidle' })
+    await waitUntil(() => sawWorkloadGroupsCall, 'Overview did not fetch /api/v1/workloads')
+    assert.equal(sawContainersCall, false, 'Overview should not query legacy container list for workload count')
+    await page.locator('.home-inventory').waitFor()
+    const workloadsTab = page.locator('.home-inventory [role="tab"]', { hasText: /Workloads/i })
+    await workloadsTab.waitFor()
+    await waitUntil(async() => (await workloadsTab.locator('.resource-tab__count').textContent())?.trim() === '3', 'Overview Workloads tab did not render total 3')
+  } finally {
+    await page.close()
+  }
+})
+
+test('workload group detail renders topology, spec-complete pod inspector without 404s or fake trends, members view, and redirects', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+  let trendCalls = 0
+  await page.route('**/api/v1/telemetry/trends*', (route) => {
+    trendCalls += 1
+    return route.continue()
+  })
+
+  const detailPayload = {
+    summary: {
+      owner: { apiVersion: 'kubeflow.org/v1', kind: 'PyTorchJob', name: 'qwen-train', uid: 'ptj-1' },
+      namespace: 'ml-prod',
+      status: 'degraded',
+      pods: 2,
+      readyPods: 1,
+      pendingPods: 0,
+      abnormalPods: 1,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+      nodes: [{ uid: 'n1', name: 'gpu-node-1' }],
+      representativePodUid: 'pod-abn',
+      representativeContainer: 'log-sidecar',
+      createTime: '',
+    },
+    redirectUid: 'ptj-1',
+    groups: [
+      { key: 'role:worker', kind: 'role', name: 'worker', newest: false, podUids: ['pod-ok', 'pod-abn'], pendingPods: 0, abnormalPods: 1 },
+    ],
+    pods: [
+      {
+        podUid: 'pod-ok',
+        name: 'qwen-train-worker-0',
+        namespace: 'ml-prod',
+        nodeName: 'gpu-node-1',
+        nodeUid: 'n1',
+        ready: true,
+        pending: false,
+        status: 'success',
+        representativeContainer: 'trainer',
+        createTime: '2026-04-01T08:00:00Z',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+        containers: [
+          {
+            name: 'init-weights', kind: 'init', status: 'closed', allocationState: 'released', detailSupported: false,
+            allocatedMem: 0, devices: [],
+          },
+          {
+            name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true,
+            allocatedMem: 8192, allocatedCores: 50, allocatedCoresKnown: true,
+            devices: [{ id: 'GPU-12345678-1234-1234-1234-1234567890ab', allocatedMem: 8192, allocatedCores: 50 }],
+          },
+          {
+            name: 'metrics-agent', kind: 'sidecar', status: 'success', allocationState: 'unrequested', detailSupported: false,
+            allocatedMem: 0, devices: [],
+          },
+        ],
+      },
+      {
+        podUid: 'pod-abn',
+        name: 'qwen-train-worker-1',
+        namespace: 'ml-prod',
+        nodeName: 'gpu-node-1',
+        nodeUid: 'n1',
+        ready: false,
+        pending: false,
+        status: 'error',
+        statusDetail: { reason: 'CrashLoopBackOff' },
+        representativeContainer: 'log-sidecar',
+        createTime: '',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [
+          {
+            name: 'log-sidecar', kind: 'sidecar', status: 'error', statusDetail: { reason: 'CrashLoopBackOff' },
+            allocationState: 'unrequested', detailSupported: false, devices: [],
+          },
+        ],
+      },
+    ],
+    cards: [
+      {
+        deviceId: 'GPU-12345678-1234-1234-1234-1234567890ab', nodeUid: 'n1', nodeName: 'gpu-node-1', vendor: 'NVIDIA', model: 'A100-80GB',
+        mode: 'hami-core', memoryMib: '8192', memoryTotalMib: '81920', cardMemoryMib: '16384',
+        podUids: ['pod-ok'],
+      },
+    ],
+  }
+
+  await page.route('**/api/v1/workloads/old-rs-uid*', (route) => route.fulfill({ json: detailPayload }))
+  await page.route('**/api/v1/workloads/ptj-1*', (route) => route.fulfill({ json: { ...detailPayload, redirectUid: '' } }))
+
+  try {
+    await page.goto(`${target}${basePath}workloads/old-rs-uid`, { waitUntil: 'networkidle' })
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
+    await page.locator('.topology-canvas').waitFor()
+    // Inspector stays hidden until a node is selected.
+    assert.equal(await page.locator('.workload-inspector').count(), 0)
+
+    // Select running Pod: GPU container + released init visible; healthy CPU sidecar collapsed until toggled; only detailSupported links.
+    await page.locator('.topology-pod', { hasText: 'qwen-train-worker-0' }).click()
+    const inspector = page.locator('.workload-inspector')
+    await inspector.waitFor()
+    assert.equal(await inspector.locator('a.inspector-row', { hasText: 'trainer' }).count(), 1)
+    assert.equal(await inspector.locator('a.inspector-row', { hasText: 'init-weights' }).count(), 0)
+    assert.equal(await inspector.locator('.inspector-row', { hasText: 'init-weights' }).count(), 1)
+    assert.equal(await inspector.locator('.inspector-row', { hasText: 'metrics-agent' }).count(), 0)
+    await inspector.getByRole('button', { name: /Show 1 CPU container/ }).click()
+    await inspector.locator('.inspector-row', { hasText: 'metrics-agent' }).waitFor()
+    assert.equal(await inspector.locator('a.inspector-row', { hasText: 'metrics-agent' }).count(), 0)
+
+    // Select workload root and click "Locate issue": switches to abnormal Pod with explicit diagnosis strip and no 404 link for CPU sidecar.
+    await page.locator('.topology-root').click()
+    await inspector.locator('.inspector-issue').getByRole('button', { name: 'Locate issue', exact: true }).click()
+    await inspector.locator('.inspector-abnormal-strip').waitFor()
+    assert.match(await inspector.locator('.inspector-abnormal-strip').textContent(), /log-sidecar/)
+    assert.match(await inspector.locator('.inspector-abnormal-strip').textContent(), /CrashLoopBackOff/)
+    assert.equal(await inspector.locator('.inspector-abnormal-strip a').count(), 0)
+    await inspector.locator('.inspector-row', { hasText: 'log-sidecar' }).waitFor()
+    assert.equal(await inspector.locator('a.inspector-row', { hasText: 'log-sidecar' }).count(), 0)
+    // CPU-only scheduled Pod inspector retains its node link in header actions.
+    assert.equal(await inspector.locator('.inspector-head__actions a').count(), 1)
+    assert.match(await inspector.locator('.inspector-head__actions').textContent(), /gpu-node-1/)
+
+    // Select GPU card inside dashed Node box: full 40-char UUID renders without ellipsis or tooltip when untruncated,
+    // uses single-line tooltip when overflowing in a narrow card, Card Inspector omits redundant node link (retained on node box), and zero trend fan-out fires.
+    assert.equal(await page.locator('.topology-node-box').count(), 1)
+    assert.match(await page.locator('.topology-node-box a.topology-node-box__link').textContent(), /gpu-node-1/)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await delay(50)
+    const gpuCard = page.locator('.gpu-card', { hasText: 'A100-80GB' })
+    const gpuCardId = gpuCard.locator('.gpu-card__id .ellipsis-text')
+    const fullGpuUuid = 'GPU-12345678-1234-1234-1234-1234567890ab'
+    assert.equal((await gpuCardId.textContent()).trim(), fullGpuUuid)
+    assert.equal((await gpuCardId.textContent()).includes('…'), false)
+    assert.equal(await gpuCardId.evaluate((el) => el.scrollWidth <= el.clientWidth), true, '40-char GPU UUID must fit without overflow at 1440x900')
+    await gpuCardId.hover()
+    await delay(380)
+    assert.equal(await page.locator('[role="tooltip"].vgpu-long-text-tooltip').count(), 0)
+    await page.mouse.move(0, 0)
+
+    await gpuCard.evaluate((el) => { el.style.width = '180px' })
+    await delay(50)
+    await gpuCardId.hover()
+    const cardTooltip = page.locator('[role="tooltip"].vgpu-long-text-tooltip.vgpu-single-line-tooltip').filter({ hasText: fullGpuUuid }).last()
+    await cardTooltip.waitFor({ state: 'visible' })
+    assert.equal(await cardTooltip.evaluate((el) => getComputedStyle(el).whiteSpace), 'nowrap')
+    await page.mouse.move(0, 0)
+    await gpuCard.evaluate((el) => { el.style.width = '' })
+    await page.setViewportSize({ width: 1440, height: 1000 })
+
+    await gpuCard.click()
+    await inspector.locator('.inspector-section--split').waitFor()
+    assert.equal(await inspector.locator('.inspector-head__actions a').count(), 1)
+    assert.doesNotMatch(await inspector.locator('.inspector-head__actions').textContent(), /gpu-node-1/)
+    assert.match(await inspector.locator('.inspector-head__actions a').textContent(), /GPU details/)
+    assert.equal((await inspector.locator('.inspector-head__uuid').textContent()).trim(), fullGpuUuid)
+    assert.equal(trendCalls, 0, 'Workload detail inspector must not fire telemetry trend requests')
+
+    // Navigating to a workload with ?deviceId=&nodeUid= (e.g. from DeviceSplit peer link) auto-selects that GPU card and can still close cleanly.
+    await page.goto(`${target}${basePath}workloads/ptj-1?deviceId=${fullGpuUuid}&nodeUid=n1`, { waitUntil: 'networkidle' })
+    await inspector.locator('.inspector-section--split').waitFor()
+    assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
+    await inspector.getByRole('button', { name: 'Close details', exact: true }).click()
+    assert.equal(await page.locator('.workload-inspector').count(), 0)
+
+    // Switch to Members tab: unsupported pod shows plain text (zero 404) and empty createTime shows "--".
+    await page.getByRole('button', { name: 'Members', exact: true }).click()
+    await page.locator('.workload-members-table').waitFor()
+    assert.equal(await page.locator('.workload-members-table a[href$="/workloads/pod-ok/containers/trainer"]').count(), 1)
+    assert.equal(await page.locator('.workload-members-table a[href*="/pod-abn/"]').count(), 0)
+    assert.equal(await page.locator('.workload-members-table').getByText('NaN').count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
+test('pending scheduling drawer stays open on 200, partial compute hides free bar, and view toggle failure clears stale rows', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+  let detailFetches = 0
+  let failContainers = false
+
+  await page.route(workloadGroupListPattern, (route) => route.fulfill({
+    json: {
+      items: [workloadGroupFixture({ uid: 'dep-pend', name: 'pending-train', namespace: 'training', status: 'pending', memoryMib: '0', computeCores: 0 })],
+      total: 1,
+      statusCounts: { all: 1, pending: 1, waiting: 0, success: 0, abnormal: 0, closed: 0 },
+      namespaceCounts: { training: 1 },
+      nodeCounts: {},
+      deviceCounts: {},
+      namespaceAllocations: [
+        { namespace: 'training', workloads: 1, memoryMib: '65536', computeCores: 260, coresKnown: true },
+        { namespace: 'llm', workloads: 1, memoryMib: '32768', computeCores: 0, coresKnown: false },
+      ],
+      clusterCapacity: { memoryMib: '327680', computeCores: 400 },
+    },
+  }))
+  await page.route(workloadListPattern, (route) => {
+    if (failContainers) return route.fulfill({ status: 503, json: { code: 503, message: 'unavailable' } })
+    return route.continue()
+  })
+  await page.route('**/api/v1/workloads/dep-pend*', (route) => {
+    detailFetches += 1
+    return route.fulfill({
+      json: {
+        summary: {
+          owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'pending-train', uid: 'dep-pend' },
+          namespace: 'training', status: 'pending', pods: 1, readyPods: 0, pendingPods: 1, abnormalPods: 0,
+          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+          nodes: [], createTime: '',
+        },
+        groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-pend'], pendingPods: 1, abnormalPods: 0 }],
+        pods: [{
+          podUid: 'pod-pend', name: 'pending-train-0', namespace: 'training',
+          ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
+          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+          scheduling: { uid: 'pod-pend', name: 'pending-train-0', namespace: 'training', stage: 'unschedulable', schedulerName: 'hami-scheduler' },
+          containers: [{ name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false }],
+        }],
+        cards: [],
+      },
+    })
+  })
+  await page.route('**/api/v1/scheduling/pods/training/pending-train-0*', (route) => route.fulfill({
+    json: {
+      pod: {
+        uid: 'pod-pend', name: 'pending-train-0', namespace: 'training', stage: 'unschedulable', schedulerName: 'hami-scheduler',
+        condition: { status: 'False', reason: 'Unschedulable', message: 'Insufficient nvidia.com/gpu' },
+      },
+      eventStatus: 'empty',
+      events: [],
+      eventsIncomplete: false,
+    },
+  }))
+
+  try {
+    // 1. WorkloadTop partial compute renders unknown hatched segment, never free unallocated segment.
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    const nsCard = page.locator('.workload-ns-card')
+    await nsCard.locator('.ns-dist__free').waitFor()
+    await nsCard.getByRole('button', { name: 'Compute', exact: true }).click()
+    await nsCard.locator('.ns-dist__unknown').waitFor()
+    assert.equal(await nsCard.locator('.ns-dist__free').count(), 0, 'Partial compute must not draw an unallocated free bar')
+
+    // 2. Toggling to Container view when /api/v1/containers fails must clear stale group rows instead of rendering "--" rows.
+    failContainers = true
+    await page.getByRole('switch', { name: 'Container view', exact: true }).click()
+    await page.locator('.stateful-table__feedback').waitFor()
+    assert.equal(await page.locator('.workload-table tbody tr').count(), 0, 'Failed view toggle must not keep previous view rows')
+
+    // 3. Opening SchedulingDrawer from WorkloadDetail must stay open after HTTP 200 and not refetch detail.
+    await page.goto(`${target}${basePath}workloads/dep-pend`, { waitUntil: 'networkidle' })
+    assert.equal(detailFetches, 1)
+    await page.locator('.topology-pod', { hasText: 'pending-train-0' }).click()
+    await page.locator('.workload-inspector').getByRole('button', { name: 'Check scheduling', exact: true }).click()
+    const drawer = page.getByRole('dialog')
+    await drawer.waitFor()
+    await drawer.getByText('No events found. They may not have been recorded yet or may have expired.').waitFor()
+    assert.equal(await drawer.isVisible(), true, 'SchedulingDrawer must remain open after a 200 pending response')
+    assert.equal(detailFetches, 1, 'Still-pending scheduling fetch must not trigger redundant workload detail refetch')
+  } finally {
+    await page.close()
+  }
+})
+
+test('selecting a namespace in WorkloadTop from Container view preserves active filters, stays in Container view, and surfaces refresh error on failure', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+  let failContainers = false
+  const containerQueries = []
+
+  await page.route(workloadGroupListPattern, (route) => route.fulfill({
+    json: {
+      items: [workloadGroupFixture({ uid: 'dep-ok', name: 'train-job', namespace: 'training', status: 'success', memoryMib: '16384', computeCores: 40 })],
+      total: 1,
+      statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
+      namespaceCounts: { training: 1 },
+      nodeCounts: { 'node-1': 1 },
+      deviceCounts: { 'gpu-1': 1 },
+      namespaceAllocations: [
+        { namespace: 'training', workloads: 1, memoryMib: '16384', computeCores: 40, coresKnown: true },
+      ],
+      clusterCapacity: { memoryMib: '81920', computeCores: 100 },
+    },
+  }))
+  await page.route(workloadListPattern, (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('page_size') !== '100') {
+      containerQueries.push(Object.fromEntries(url.searchParams))
+      if (failContainers) {
+        return route.fulfill({ status: 503, json: { code: 503, message: 'unavailable' } })
+      }
+    }
+    return fulfillWorkloadFixture(route, {
+      items: [{
+        name: 'trainer',
+        appName: 'train-job-0',
+        podUid: 'pod-train-0',
+        namespace: 'training',
+        nodeName: 'node-1',
+        nodeUid: 'node-1',
+        status: 'pending',
+        allocatedDevices: 1,
+        allocatedCores: 40,
+        allocatedCoresKnown: true,
+        allocatedMem: 16384,
+        type: 'A100-80GB',
+        vendor: 'NVIDIA',
+        deviceIds: ['gpu-1'],
+        devices: [{ id: 'gpu-1', allocatedMem: 16384, allocatedCores: 40 }],
+      }],
+      statusCounts: { all: 1, pending: 1, waiting: 0, success: 0, abnormal: 0 },
+      nodeCounts: { 'node-1': 1 },
+      deviceCounts: { 'gpu-1': 1 },
+    })
+  })
+
+  try {
+    await page.goto(`${target}${basePath}workloads?view=containers&status=pending&nodeName=node-1&deviceId=gpu-1&q=train`, { waitUntil: 'networkidle' })
+    const toggle = page.getByRole('switch', { name: 'Container view', exact: true })
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+    await page.locator('.workload-table').getByRole('link', { name: 'train-job-0 / trainer', exact: true }).waitFor()
+    assert.equal(await page.locator('.workload-table tbody tr').count(), 1)
+    // UX-P1-14: active device filter tag uses vendor-neutral "Accelerator" label instead of hardcoded "GPU".
+    const deviceChip = page.locator('.active-filter-chip', { hasText: 'gpu-1' })
+    await deviceChip.waitFor()
+    assert.equal((await deviceChip.locator('.active-filter-chip__label').textContent()).trim(), 'Accelerator')
+
+    // UX-P1-13: clicking a namespace row preserves active status/nodeName/deviceId/keyword filters and stays in Container view.
+    await page.locator('.workload-ns-card .ns-dist__row', { hasText: 'training' }).click()
+    const nsChip = page.locator('.active-filter-chip', { hasText: 'training' })
+    await nsChip.waitFor()
+    assert.equal((await nsChip.locator('.active-filter-chip__label').textContent()).trim(), 'Namespace')
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+    await waitUntil(() => containerQueries.some((query) => query.namespace === 'training'), 'Expected a container list request with namespace=training')
+    const afterClickQuery = containerQueries.findLast((query) => query.namespace === 'training')
+    assert.ok(afterClickQuery, 'Expected a recorded container list request with namespace=training')
+    assert.equal(afterClickQuery.namespace, 'training')
+    assert.equal(afterClickQuery.status, 'pending')
+    assert.equal(afterClickQuery.node_name, 'node-1')
+    assert.equal(afterClickQuery.device_id, 'gpu-1')
+    assert.equal(afterClickQuery.keyword, 'train')
+
+    // Failing /api/v1/containers on namespace filter stays in Container view and surfaces refresh-error alert.
+    failContainers = true
+    await page.locator('.workload-ns-card .ns-dist__row', { hasText: 'training' }).click()
+    await page.locator('[data-testid="stateful-table-refresh-error"]').waitFor()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+  } finally {
+    await page.close()
+  }
+})
+
+test('WorkloadTop handles unconfirmed memory, missing capacity with partial metrics, and refresh failure alerts while preserving data', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+  let failSummary = false
+  let clusterCapacity = { memoryMib: '327680', computeCores: 400 }
+
+  await page.route(workloadGroupListPattern, (route) => {
+    const url = new URL(route.request().url())
+    if (failSummary && isWorkloadSummaryQuery(url)) {
+      return route.fulfill({ status: 503, json: { code: 503, message: 'unavailable' } })
+    }
+    return route.fulfill({
+      json: {
+        items: [workloadGroupFixture({ uid: 'dep-ok', name: 'train-job', namespace: 'training', status: 'success', memoryMib: '65536', computeCores: 200 })],
+        total: 1,
+        statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
+        namespaceCounts: { training: 1, llm: 1 },
+        nodeCounts: { 'node-1': 1 },
+        deviceCounts: { 'gpu-1': 1 },
+        namespaceAllocations: [
+          { namespace: 'training', workloads: 1, memoryMib: '65536', computeCores: 200, coresKnown: true, memoryKnown: true },
+          { namespace: 'llm', workloads: 1, memoryMib: '32768', computeCores: 0, coresKnown: false, memoryKnown: false },
+        ],
+        clusterCapacity,
+      },
+    })
+  })
+
+  try {
+    // 1. Unconfirmed memory (memoryKnown: false) hides Unallocated bar, shows unknown remainder & >= prefix.
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    const nsCard = page.locator('.workload-ns-card')
+    await nsCard.locator('.ns-dist__unknown').waitFor()
+    assert.equal(await nsCard.locator('.ns-dist__free').count(), 0)
+    assert.match(await nsCard.locator('.ns-dist__unknown').textContent(), /Allocated memory is unknown/)
+    assert.match(await nsCard.locator('.ns-dist__row', { hasText: 'llm' }).textContent(), /≥32 GiB/)
+    assert.match(await nsCard.locator('.ns-dist__center').textContent(), /≥/)
+
+    // 2. Refresh failure after initial load preserves existing Donut & Top5 rows and shows [role="alert"] in both.
+    failSummary = true
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await nsCard.locator('[role="alert"]').waitFor()
+    const top5Card = page.locator('.tab-top-list')
+    await top5Card.locator('[role="alert"]').waitFor()
+    assert.match(await nsCard.locator('[role="alert"]').textContent(), /Query failed/)
+    assert.match(await top5Card.locator('[role="alert"]').textContent(), /Query failed/)
+    assert.equal(await nsCard.locator('.ns-dist__row').count(), 2)
+    assert.equal(await top5Card.locator('.tab-top-item').count(), 1)
+
+    // 3. !hasClusterCapacity && hasPartial shows '--' share instead of '≥...%'.
+    failSummary = false
+    clusterCapacity = null
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    const shares = await nsCard.locator('.ns-dist__row .ns-dist__share').allTextContents()
+    assert.deepEqual(shares.map((s) => s.trim()), ['--', '--'])
+
+    // 4. Partial overcommitted WorkloadTop renders 'Overcommitted by ≥...'.
+    clusterCapacity = { memoryMib: '65536', computeCores: 100 }
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    const overRow = nsCard.locator('.ns-dist__foot-row.is-over')
+    await overRow.waitFor()
+    assert.match(await overRow.textContent(), /Overcommitted by ≥32 GiB/)
+  } finally {
+    await page.close()
+  }
+})
+
+test('workload detail enforces pending phase peak, excludes non-running restarts, and distinguishes cardMemoryComplete from co-tenancy', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+
+  const pendingInitPeakPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'pending-init-peak', uid: 'pending-init-peak' },
+      namespace: 'training', status: 'pending', pods: 2, readyPods: 0, pendingPods: 2, abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [], createTime: '',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-sc-first', 'pod-init-first'], pendingPods: 2, abnormalPods: 0 }],
+    pods: [
+      {
+        podUid: 'pod-sc-first', name: 'pending-sc-first', namespace: 'training',
+        ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [
+          {
+            name: 'gpu-sidecar', kind: 'sidecar', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '2048', unit: 'MiB' }] },
+          },
+          {
+            name: 'init-prep', kind: 'init', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '8192', unit: 'MiB' }] },
+          },
+          {
+            name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'unrequested', detailSupported: false,
+          },
+        ],
+      },
+      {
+        podUid: 'pod-init-first', name: 'pending-init-first', namespace: 'training',
+        ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [
+          {
+            name: 'init-prep', kind: 'init', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '8192', unit: 'MiB' }] },
+          },
+          {
+            name: 'gpu-sidecar', kind: 'sidecar', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '2048', unit: 'MiB' }] },
+          },
+          {
+            name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'unrequested', detailSupported: false,
+          },
+        ],
+      },
+    ],
+    cards: [],
+  }
+
+  const pendingRawPeakPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'pending-raw-peak', uid: 'pending-raw-peak' },
+      namespace: 'training', status: 'pending', pods: 3, readyPods: 0, pendingPods: 3, abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [], createTime: '',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-raw-peak', 'pod-raw-qty', 'pod-raw-sum'], pendingPods: 3, abnormalPods: 0 }],
+    pods: [
+      {
+        podUid: 'pod-raw-peak', name: 'pending-raw-peak-0', namespace: 'training',
+        ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [
+          {
+            name: 'init-prep', kind: 'init', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'raw', name: 'amd.com/gpu', value: '8' }] },
+          },
+          {
+            name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'raw', name: 'amd.com/gpu', value: '1' }] },
+          },
+        ],
+      },
+      {
+        podUid: 'pod-raw-qty', name: 'pending-raw-qty', namespace: 'training',
+        ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [
+          {
+            name: 'init-prep', kind: 'init', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'raw', name: 'example.com/gpu-memory', value: '1Gi' }] },
+          },
+          {
+            name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'raw', name: 'example.com/gpu-memory', value: '8Gi' }] },
+          },
+        ],
+      },
+      {
+        podUid: 'pod-raw-sum', name: 'pending-raw-sum', namespace: 'training',
+        ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [
+          {
+            name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'raw', name: 'example.com/gpu-memory', value: '2Gi' }] },
+          },
+          {
+            name: 'helper', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+            request: { resources: [{ kind: 'raw', name: 'example.com/gpu-memory', value: '8Gi' }] },
+          },
+        ],
+      },
+    ],
+    cards: [],
+  }
+
+  const closedJobPayload = {
+    summary: {
+      owner: { apiVersion: 'batch/v1', kind: 'Job', name: 'closed-job-restarted', uid: 'closed-job-restarted' },
+      namespace: 'batch', status: 'closed', pods: 1, readyPods: 0, pendingPods: 0, abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [{ uid: 'n1', name: 'gpu-node-1' }], createTime: '2026-12-03T10:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-closed-0'], pendingPods: 0, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-closed-0', name: 'closed-job-restarted-0', namespace: 'batch', nodeName: 'gpu-node-1', nodeUid: 'n1',
+      ready: false, pending: false, status: 'closed', representativeContainer: 'runner', createTime: '2026-12-03T10:00:00Z',
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      containers: [{
+        name: 'runner', kind: 'regular', status: 'closed', allocationState: 'released', detailSupported: false, devices: [],
+        statusDetail: { containerState: 'Terminated', reason: 'Completed', restartCount: 2, lastTerminationReason: 'Error', lastExitCode: 1 },
+      }],
+    }],
+    cards: [],
+  }
+
+  const nonRunningRestartPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'non-running-restarts', uid: 'non-running-restarts' },
+      namespace: 'lab', status: 'waiting', pods: 3, readyPods: 0, pendingPods: 0, abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [{ uid: 'n1', name: 'gpu-node-1' }], createTime: '2026-12-03T10:30:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-wait-0', 'pod-term-0', 'pod-ctr-wait'], pendingPods: 0, abnormalPods: 0 }],
+    pods: [
+      {
+        podUid: 'pod-wait-0', name: 'non-running-wait-0', namespace: 'lab', nodeName: 'gpu-node-1', nodeUid: 'n1',
+        ready: false, pending: false, status: 'waiting', representativeContainer: 'worker', createTime: '2026-12-03T10:30:00Z',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [{
+          name: 'worker', kind: 'regular', status: 'waiting', allocationState: 'unrequested', detailSupported: false, devices: [],
+          statusDetail: { containerState: 'Waiting', reason: 'PodInitializing', restartCount: 2 },
+        }],
+      },
+      {
+        podUid: 'pod-term-0', name: 'non-running-term-0', namespace: 'lab', nodeName: 'gpu-node-1', nodeUid: 'n1',
+        ready: false, pending: false, status: 'terminating', representativeContainer: 'worker', createTime: '2026-12-03T10:31:00Z',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [{
+          name: 'worker', kind: 'regular', status: 'terminating', allocationState: 'unrequested', detailSupported: false, devices: [],
+          statusDetail: { containerState: 'Running', restartCount: 3 },
+        }],
+      },
+      {
+        podUid: 'pod-ctr-wait', name: 'non-running-ctr-wait', namespace: 'lab', nodeName: 'gpu-node-1', nodeUid: 'n1',
+        ready: false, pending: false, status: 'success', representativeContainer: 'worker', createTime: '2026-12-03T10:32:00Z',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [{
+          name: 'worker', kind: 'regular', status: 'waiting', allocationState: 'unrequested', detailSupported: false, devices: [],
+          statusDetail: { containerState: 'Waiting', reason: 'CreateContainerConfigError', restartCount: 1 },
+        }],
+      },
+    ],
+    cards: [],
+  }
+
+  const incompleteFreePayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'incomplete-free', uid: 'incomplete-free' },
+      namespace: 'lab', status: 'success', pods: 1, readyPods: 1, pendingPods: 0, abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 20, coresKnown: true, memoryMib: '16384' },
+      nodes: [{ uid: 'n1', name: 'gpu-node-1' }], createTime: '2026-12-03T11:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-inc-0'], pendingPods: 0, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-inc-0', name: 'incomplete-free-0', namespace: 'lab', nodeName: 'gpu-node-1', nodeUid: 'n1',
+      ready: true, pending: false, status: 'success', representativeContainer: 'worker', createTime: '2026-12-03T11:00:00Z',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 20, coresKnown: true, memoryMib: '16384' },
+      containers: [{
+        name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: false,
+        allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true,
+        devices: [{ id: 'GPU-inc-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
+      }],
+    }],
+    cards: [{
+      deviceId: 'GPU-inc-0', nodeUid: 'n1', nodeName: 'gpu-node-1', vendor: 'NVIDIA', model: 'A100-80GB',
+      mode: 'hami-core', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '32768',
+      cardMemoryComplete: false, otherWorkloadCount: 0, otherWorkloadCountComplete: false, podUids: ['pod-inc-0'],
+    }],
+  }
+
+  const rbacCoTenancyPayload = {
+    ...incompleteFreePayload,
+    summary: {
+      ...incompleteFreePayload.summary,
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'rbac-cotenancy', uid: 'rbac-cotenancy' },
+    },
+    cards: [{
+      deviceId: 'GPU-inc-0', nodeUid: 'n1', nodeName: 'gpu-node-1', vendor: 'NVIDIA', model: 'A100-80GB',
+      mode: 'hami-core', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '32768',
+      cardMemoryComplete: true, otherWorkloadCount: 0, otherWorkloadCountComplete: false, podUids: ['pod-inc-0'],
+    }],
+  }
+
+  await page.route('**/api/v1/workloads/pending-init-peak*', (route) => route.fulfill({ json: pendingInitPeakPayload }))
+  await page.route('**/api/v1/workloads/pending-raw-peak*', (route) => route.fulfill({ json: pendingRawPeakPayload }))
+  await page.route('**/api/v1/workloads/closed-job-restarted*', (route) => route.fulfill({ json: closedJobPayload }))
+  await page.route('**/api/v1/workloads/non-running-restarts*', (route) => route.fulfill({ json: nonRunningRestartPayload }))
+  await page.route('**/api/v1/workloads/incomplete-free*', (route) => route.fulfill({ json: incompleteFreePayload }))
+  await page.route('**/api/v1/workloads/rbac-cotenancy*', (route) => route.fulfill({ json: rbacCoTenancyPayload }))
+
+  try {
+    // 1. Declaration-order phase peak: [sidecar, init, regular] => 2 cards, 10 GiB vs [init, sidecar, regular] => 1 card, 8 GiB, and raw per-resource peak.
+    await page.goto(`${target}${basePath}workloads/pending-init-peak`, { waitUntil: 'networkidle' })
+    const scFirstText = await page.locator('.topology-pod', { hasText: 'pending-sc-first' }).locator('.topology-pod__resource').textContent()
+    assert.match(scFirstText, /2 cards/)
+    assert.match(scFirstText, /10 GiB/)
+    const initFirstText = await page.locator('.topology-pod', { hasText: 'pending-init-first' }).locator('.topology-pod__resource').textContent()
+    assert.match(initFirstText, /1 card/)
+    assert.match(initFirstText, /8 GiB/)
+    assert.doesNotMatch(initFirstText, /2 cards|10 GiB/)
+    await page.locator('.topology-root').click()
+    const inspector = page.locator('.workload-inspector')
+    const alertChipsText = await inspector.locator('.inspector-alert__chips').textContent()
+    assert.match(alertChipsText, /3 cards/)
+    assert.match(alertChipsText, /18 GiB/)
+
+    await page.goto(`${target}${basePath}workloads/pending-raw-peak`, { waitUntil: 'networkidle' })
+    const rawPodText = await page.locator('.topology-pod', { hasText: 'pending-raw-peak-0' }).locator('.topology-pod__resource').textContent()
+    assert.match(rawPodText, /amd\.com\/gpu: 8/)
+    assert.doesNotMatch(rawPodText, /amd\.com\/gpu: [19]\b/)
+    const rawQtyText = await page.locator('.topology-pod', { hasText: 'pending-raw-qty' }).locator('.topology-pod__resource').textContent()
+    assert.match(rawQtyText, /example\.com\/gpu-memory: 8Gi/)
+    assert.doesNotMatch(rawQtyText, /1Gi|9Gi/)
+    const rawSumText = await page.locator('.topology-pod', { hasText: 'pending-raw-sum' }).locator('.topology-pod__resource').textContent()
+    assert.match(rawSumText, /example\.com\/gpu-memory: 10Gi/)
+    await page.locator('.topology-root').click()
+    await inspector.locator('.inspector-issue').waitFor()
+    assert.match(await inspector.locator('.inspector-issue').textContent(), /3 members pending/)
+
+    // 2. Closed Job/Pod and Waiting/Terminating/non-running restarted Pods suppress running-restarted recovery strips.
+    await page.goto(`${target}${basePath}workloads/closed-job-restarted`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    await inspector.waitFor()
+    assert.equal(await inspector.locator('.inspector-recovery-strip').count(), 0)
+    assert.doesNotMatch(await inspector.textContent(), /running members? restarted/i)
+    await page.locator('.topology-pod', { hasText: 'closed-job-restarted-0' }).click()
+    await inspector.locator('.inspector-row', { hasText: 'runner' }).waitFor()
+    assert.equal(await inspector.locator('.inspector-recovery-strip').count(), 0)
+    assert.doesNotMatch(await inspector.textContent(), /Running container restarted/)
+
+    await page.goto(`${target}${basePath}workloads/non-running-restarts`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    await inspector.waitFor()
+    assert.equal(await inspector.locator('.inspector-recovery-strip').count(), 0)
+    for (const podName of ['non-running-wait-0', 'non-running-term-0', 'non-running-ctr-wait']) {
+      await page.locator('.topology-pod', { hasText: podName }).click()
+      await inspector.locator('.inspector-row', { hasText: 'worker' }).waitFor()
+      assert.equal(await inspector.locator('.inspector-recovery-strip').count(), 0)
+    }
+
+    // 3. cardMemoryComplete === false && otherWorkloadCountComplete === false shows 'Other / unattributed', '≥32 GiB / 80 GiB', 'Free ≤ 48 GiB', and GpuCard '≥';
+    //    cardMemoryComplete === true && otherWorkloadCountComplete === false shows 'Other / unattributed', '32 GiB / 80 GiB', exact 'Free 48 GiB', and GpuCard without '≥'.
+    await page.goto(`${target}${basePath}workloads/incomplete-free`, { waitUntil: 'networkidle' })
+    const incGpuCard = page.locator('.gpu-card', { hasText: 'GPU-inc-0' })
+    await incGpuCard.waitFor()
+    assert.equal((await incGpuCard.locator('.gpu-card__whole').textContent()).trim(), '≥32 GiB / 80 GiB')
+    assert.match(await incGpuCard.locator('.gpu-card__usage').getAttribute('title'), /≥32 GiB \/ 80 GiB/)
+    assert.match(await incGpuCard.getAttribute('aria-label'), /≥32 GiB \/ 80 GiB/)
+    await page.locator('.topology-root').click()
+    const incOther = inspector.locator('.inspector-legend__item', { hasText: 'Other / unattributed' })
+    await incOther.waitFor()
+    assert.match(await incOther.textContent(), /16 GiB/)
+    assert.match(await inspector.locator('.inspector-meter__total').first().textContent(), /≥32 GiB \/ 80 GiB/)
+    const freeItem = inspector.locator('.inspector-legend__item', { hasText: 'Free' })
+    assert.match(await freeItem.textContent(), /≤ 48 GiB/)
+
+    await page.goto(`${target}${basePath}workloads/rbac-cotenancy`, { waitUntil: 'networkidle' })
+    const exactGpuCard = page.locator('.gpu-card', { hasText: 'GPU-inc-0' })
+    await exactGpuCard.waitFor()
+    assert.equal((await exactGpuCard.locator('.gpu-card__whole').textContent()).trim(), '32 GiB / 80 GiB')
+    const exactCardTitle = await exactGpuCard.locator('.gpu-card__usage').getAttribute('title')
+    assert.match(exactCardTitle, /32 GiB \/ 80 GiB/)
+    assert.doesNotMatch(exactCardTitle, /≥/)
+    const exactCardAria = await exactGpuCard.getAttribute('aria-label')
+    assert.match(exactCardAria, /32 GiB \/ 80 GiB/)
+    assert.doesNotMatch(exactCardAria, /≥/)
+    await page.locator('.topology-root').click()
+    const otherUnattributed = inspector.locator('.inspector-legend__item', { hasText: 'Other / unattributed' })
+    await otherUnattributed.waitFor()
+    assert.match(await otherUnattributed.textContent(), /16 GiB/)
+    assert.equal((await inspector.locator('.inspector-meter__total').first().textContent()).trim(), '32 GiB / 80 GiB')
+    const exactFree = inspector.locator('.inspector-legend__item', { hasText: 'Free' })
+    assert.match(await exactFree.textContent(), /48 GiB/)
+    assert.doesNotMatch(await exactFree.textContent(), /≤/)
+  } finally {
+    await page.close()
+  }
+})
+
+test('workload detail surfaces allocation shape, co-tenancy promotion, missing capacity, silent sidecar OOM restarts, and requested_unobserved requests', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+
+  const migProfiles = [
+    { name: '1g.10gb', memoryMb: 10240, sliceCount: 1, core: 14, placements: [0, 1, 2, 3, 4, 5, 6].map((start) => ({ start, size: 1 })) },
+    { name: '3g.40gb', memoryMb: 40960, sliceCount: 4, core: 42, placements: [{ start: 0, size: 4 }, { start: 4, size: 4 }] },
+  ]
+  const eightMixedIds = Array.from({ length: 8 }, (_, idx) => `GPU-mix-${idx}`)
+  const mixedPayload = {
+    summary: {
+      owner: { apiVersion: 'v1', kind: 'Pod', name: 'eight-mixed', uid: 'eight-mixed' },
+      namespace: 'training',
+      status: 'success',
+      pods: 1,
+      readyPods: 1,
+      pendingPods: 0,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 8, vgpuCount: 8, computeCores: 714, coresKnown: true, memoryMib: '583680' },
+      nodes: [{ uid: 'n-mix', name: 'node-mix' }],
+      createTime: '2026-12-03T12:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['eight-mixed'] }],
+    pods: [{
+      podUid: 'eight-mixed', name: 'eight-mixed', namespace: 'training', nodeName: 'node-mix', nodeUid: 'n-mix',
+      ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
+      createTime: '2026-12-03T12:00:00Z',
+      allocated: { hasAllocation: true, cardCount: 8, vgpuCount: 8, computeCores: 714, coresKnown: true, memoryMib: '583680' },
+      containers: [{
+        name: 'trainer', kind: 'regular', status: 'success', image: 'nvcr.io/nvidia/pytorch:24.09',
+        allocationState: 'allocated', detailSupported: true, allocatedMem: 583680, allocatedCores: 714, allocatedCoresKnown: true,
+        devices: eightMixedIds.map((id, idx) => (idx === 7
+          ? { id, type: 'A100-80GB', allocationShape: 'mig', template: '1g.10gb', migStart: 0, migSize: 1, allocatedMem: 10240, allocatedCores: 14, allocatedCoresKnown: true }
+          : { id, type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 81920, allocatedCores: 100, allocatedCoresKnown: true }
+        )),
+      }],
+    }],
+    cards: eightMixedIds.map((deviceId, idx) => ({
+      deviceId, nodeUid: 'n-mix', nodeName: 'node-mix', vendor: 'NVIDIA', model: 'A100-80GB',
+      mode: idx === 7 ? 'mig' : 'hami-core',
+      memoryMib: idx === 7 ? '10240' : '81920', memoryTotalMib: '81920', cardMemoryMib: idx === 7 ? '10240' : '81920',
+      otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['eight-mixed'],
+    })),
+  }
+
+  const guardsPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'StatefulSet', name: 'guards-sts', uid: 'guards-sts' },
+      namespace: 'lab',
+      status: 'success',
+      pods: 5,
+      readyPods: 5,
+      pendingPods: 0,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 2, vgpuCount: 2, computeCores: 150, coresKnown: true, memoryMib: '81920' },
+      nodes: [
+        { uid: 'n-ascend', name: 'ascend-node-1' },
+        { uid: 'n-hygon', name: 'hygon-node-1' },
+        { uid: 'n-cpu', name: 'cpu-node-1' },
+      ],
+      createTime: '2026-12-03T15:00:00Z',
+    },
+    groups: [{
+      key: 'all', kind: 'all', name: '',
+      // Place restarted pod at index 4 (> GROUP_POD_LIMIT=4) to verify collapsed-group auto-expand!
+      podUids: ['g-0', 'g-1', 'g-2', 'g-3', 'g-restarted'],
+    }],
+    pods: [
+      {
+        podUid: 'g-0', name: 'guards-sts-0', namespace: 'lab', nodeName: 'ascend-node-1', nodeUid: 'n-ascend',
+        ready: true, pending: false, status: 'success', representativeContainer: 'train',
+        createTime: '2026-12-03T15:00:00Z',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 100, coresKnown: true, memoryMib: '65536' },
+        containers: [{
+          name: 'train', kind: 'regular', status: 'success', image: 'mindspore:2.3',
+          allocationState: 'allocated', detailSupported: true, allocatedMem: 65536, allocatedCores: 100, allocatedCoresKnown: true,
+          devices: [{ id: 'NPU-1', type: 'Ascend 910B2', allocationShape: 'whole', allocatedMem: 65536, allocatedCores: 100, allocatedCoresKnown: true }],
+        }],
+      },
+      {
+        podUid: 'g-1', name: 'guards-sts-1', namespace: 'lab', nodeName: 'hygon-node-1', nodeUid: 'n-hygon',
+        ready: true, pending: false, status: 'success', representativeContainer: 'worker',
+        createTime: '2026-12-03T15:01:00Z',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+        containers: [{
+          name: 'worker', kind: 'regular', status: 'success', image: 'dcu:1.0',
+          allocationState: 'allocated', detailSupported: true, allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true,
+          devices: [{ id: 'DCU-0', type: 'DCU', allocationShape: '', allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true }],
+        }],
+      },
+      ...['g-2', 'g-3'].map((uid, i) => ({
+        podUid: uid, name: `guards-sts-${i + 2}`, namespace: 'lab', nodeName: 'cpu-node-1', nodeUid: 'n-cpu',
+        ready: true, pending: false, status: 'success', representativeContainer: 'leader',
+        createTime: '2026-12-03T15:02:00Z',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [{ name: 'leader', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [] }],
+      })),
+      {
+        podUid: 'g-restarted', name: 'guards-sts-4', namespace: 'lab', nodeName: 'cpu-node-1', nodeUid: 'n-cpu',
+        ready: true, pending: false, status: 'success', statusDetail: null,
+        representativeContainer: 'leader', createTime: '2026-12-03T15:03:00Z',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [
+          { name: 'leader', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [] },
+          {
+            name: 'envoy', kind: 'sidecar', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [],
+            statusDetail: { containerState: 'Running', ready: true, restartCount: 3, lastTerminationReason: 'OOMKilled', lastExitCode: 137 },
+          },
+        ],
+      },
+    ],
+    cards: [
+      {
+        deviceId: 'NPU-1', nodeUid: 'n-ascend', nodeName: 'ascend-node-1', vendor: 'Ascend', model: 'Ascend 910B2',
+        mode: 'template', memoryMib: '65536', memoryTotalMib: '65536', cardMemoryMib: '65536',
+        otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['g-0'],
+      },
+      {
+        deviceId: 'DCU-0', nodeUid: 'n-hygon', nodeName: 'hygon-node-1', vendor: 'Hygon', model: 'DCU',
+        mode: '', memoryMib: '16384', memoryTotalMib: '0', cardMemoryMib: '16384',
+        otherWorkloadCount: 0, otherWorkloadCountComplete: false, podUids: ['g-1'],
+      },
+    ],
+  }
+
+  const mtPayload = {
+    summary: {
+      owner: { apiVersion: 'v1', kind: 'Pod', name: 'mt-slice-gap', uid: 'mt-slice-gap' },
+      namespace: 'mthreads-lab', status: 'success', pods: 1, readyPods: 1, pendingPods: 0, abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [{ uid: 'n-mt', name: 'mthreads-node-1' }], createTime: '2026-12-03T14:20:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['mt-slice-gap'] }],
+    pods: [{
+      podUid: 'mt-slice-gap', name: 'mt-slice-gap', namespace: 'mthreads-lab', nodeName: 'mthreads-node-1', nodeUid: 'n-mt',
+      ready: true, pending: false, status: 'success', representativeContainer: 'musa-worker',
+      createTime: '2026-12-03T14:20:00Z',
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      containers: [{
+        name: 'musa-worker', kind: 'regular', status: 'success', image: 'torch-musa:2.2',
+        allocationState: 'requested_unobserved', detailSupported: false, devices: [],
+        request: {
+          resources: [
+            { kind: 'count', value: '1' },
+            { kind: 'memory_percentage', value: '50', unit: '%' },
+            { kind: 'raw', name: 'mthreads.com/vgpu', value: '1' },
+          ],
+        },
+      }],
+    }],
+    cards: [],
+  }
+
+  // 4. Edge-case payload: over-allocation card, verify co-tenancy clickable, >4 own pods on one card,
+  //    truncated split resetting on card switch, CrashLoopBackOff OOMKilled cgroup note, and split GPU/CPU English spacing.
+  const edgePods = Array.from({ length: 5 }, (_, i) => ({
+    podUid: `e-${i}`, name: `edge-dep-${i}`, namespace: 'lab', nodeName: 'gpu-node-a', nodeUid: 'n-edge-a',
+    ready: i !== 0, pending: false, status: i === 0 ? 'error' : 'success',
+    representativeContainer: 'app', createTime: '2026-12-03T16:00:00Z',
+    ...(i === 0 ? {
+      statusDetail: {
+        containerState: 'Waiting', reason: 'CrashLoopBackOff', restartCount: 4,
+        lastTerminationReason: 'OOMKilled', lastExitCode: 137,
+      },
+    } : {}),
+    allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 20, coresKnown: true, memoryMib: '16384' },
+    containers: [{
+      name: 'app', kind: 'regular', status: i === 0 ? 'error' : 'success', image: 'vllm:1.0',
+      ...(i === 0 ? {
+        statusDetail: {
+          containerState: 'Waiting', reason: 'CrashLoopBackOff', restartCount: 4,
+          lastTerminationReason: 'OOMKilled', lastExitCode: 137,
+        },
+      } : {}),
+      allocationState: 'allocated', detailSupported: false, allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true,
+      devices: [{ id: 'GPU-over-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
+    }],
+  }))
+  const edgePayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'edge-dep', uid: 'edge-dep' },
+      namespace: 'lab', status: 'degraded', pods: 7, readyPods: 6, pendingPods: 0, abnormalPods: 1,
+      allocated: { hasAllocation: true, cardCount: 2, vgpuCount: 6, computeCores: 120, coresKnown: true, memoryMib: '98304' },
+      nodes: [
+        { uid: 'n-edge-a', name: 'gpu-node-a' },
+        { uid: 'n-edge-cpu', name: 'cpu-node-b' },
+        { uid: 'n-edge-cpu-2', name: 'cpu-node-c' },
+      ],
+      createTime: '2026-12-03T16:00:00Z',
+    },
+    groups: [{
+      key: 'all', kind: 'all', name: '',
+      podUids: [...edgePods.map((p) => p.podUid), 'e-cpu', 'e-cpu-2'],
+      pendingPods: 0, abnormalPods: 1,
+    }],
+    pods: [
+      ...edgePods,
+      {
+        podUid: 'e-cpu', name: 'edge-dep-cpu', namespace: 'lab', nodeName: 'cpu-node-b', nodeUid: 'n-edge-cpu',
+        ready: true, pending: false, status: 'success', representativeContainer: 'router',
+        createTime: '2026-12-03T16:00:00Z',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [{ name: 'router', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [] }],
+      },
+      {
+        podUid: 'e-cpu-2', name: 'edge-dep-cpu-2', namespace: 'lab', nodeName: 'cpu-node-c', nodeUid: 'n-edge-cpu-2',
+        ready: true, pending: false, status: 'success', representativeContainer: 'router',
+        createTime: '2026-12-03T16:00:00Z',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [{ name: 'router', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [] }],
+      },
+    ],
+    cards: [
+      {
+        deviceId: 'GPU-over-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', model: 'A100-80GB',
+        mode: 'hami-core', memoryMib: '81920', memoryTotalMib: '81920', cardMemoryMib: '98304',
+        otherWorkloadCount: 1, otherWorkloadCountComplete: true, podUids: edgePods.map((p) => p.podUid),
+      },
+      {
+        deviceId: 'GPU-verify-1', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', model: 'A100-80GB',
+        mode: 'hami-core', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '32768',
+        otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['e-0'],
+      },
+    ],
+  }
+
+  const bareNoDetailPayload = {
+    summary: {
+      owner: { apiVersion: 'v1', kind: 'Pod', name: 'bare-no-detail', uid: 'bare-no-detail' },
+      namespace: 'lab', status: 'success', pods: 1, readyPods: 1, pendingPods: 0, abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+      nodes: [{ uid: 'n-edge-a', name: 'gpu-node-a' }], createTime: '2026-12-03T16:10:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['bare-no-detail'] }],
+    pods: [{
+      podUid: 'bare-no-detail', name: 'bare-no-detail', namespace: 'lab', nodeName: 'gpu-node-a', nodeUid: 'n-edge-a',
+      ready: true, pending: false, status: 'success', representativeContainer: 'worker',
+      createTime: '2026-12-03T16:10:00Z',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+      containers: [{
+        name: 'worker', kind: 'regular', status: 'success', image: 'cuda:12',
+        allocationState: 'allocated', detailSupported: false, allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true,
+        devices: [{ id: 'GPU-over-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true }],
+      }],
+    }],
+    cards: [{
+      deviceId: 'GPU-over-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', model: 'A100-80GB',
+      mode: 'hami-core', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '16384',
+      otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['bare-no-detail'],
+    }],
+  }
+
+  const singleSharedPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'shared-single-gpu', uid: 'shared-single-gpu' },
+      namespace: 'lab', status: 'success', pods: 2, readyPods: 2, pendingPods: 0, abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 2, computeCores: 60, coresKnown: true, memoryMib: '32768' },
+      nodes: [{ uid: 'n-edge-a', name: 'gpu-node-a' }], createTime: '2026-12-03T16:20:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['ss-0', 'ss-1'] }],
+    pods: [0, 1].map((i) => ({
+      podUid: `ss-${i}`, name: `shared-single-gpu-${i}`, namespace: 'lab', nodeName: 'gpu-node-a', nodeUid: 'n-edge-a',
+      ready: true, pending: false, status: 'success', representativeContainer: 'worker',
+      createTime: '2026-12-03T16:20:00Z',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 30, coresKnown: true, memoryMib: '16384' },
+      containers: [{
+        name: 'worker', kind: 'regular', status: 'success',
+        allocationState: 'allocated', detailSupported: false, allocatedMem: 16384, allocatedCores: 30, allocatedCoresKnown: true,
+        devices: [{ id: 'GPU-shared-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 30, allocatedCoresKnown: true }],
+      }],
+    })),
+    cards: [{
+      deviceId: 'GPU-shared-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', model: 'A100-80GB',
+      mode: 'hami-core', memoryMib: '32768', memoryTotalMib: '81920', cardMemoryMib: '32768',
+      otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['ss-0', 'ss-1'],
+    }],
+  }
+
+  await page.route('**/api/v1/workloads/eight-mixed*', (route) => route.fulfill({ json: mixedPayload }))
+  await page.route('**/api/v1/workloads/guards-sts*', (route) => route.fulfill({ json: guardsPayload }))
+  await page.route('**/api/v1/workloads/mt-slice-gap*', (route) => route.fulfill({ json: mtPayload }))
+  await page.route('**/api/v1/workloads/edge-dep*', (route) => route.fulfill({ json: edgePayload }))
+  await page.route('**/api/v1/workloads/bare-no-detail*', (route) => route.fulfill({ json: bareNoDetailPayload }))
+  await page.route('**/api/v1/workloads/shared-single-gpu*', (route) => route.fulfill({ json: singleSharedPayload }))
+  await page.route('**/api/v1/device?*', (route) => {
+    const id = new URL(route.request().url()).searchParams.get('id')
+    if (id === 'GPU-mix-7') {
+      return route.fulfill({
+        json: {
+          uuid: 'GPU-mix-7', nodeUid: 'n-mix', nodeName: 'node-mix', vendor: 'NVIDIA', type: 'A100-80GB',
+          mode: 'mig', health: true, vgpuUsed: 1, vgpuTotal: 7, coreUsed: 14, coreTotal: 100,
+          memoryUsed: 10240, memoryTotal: 81920, migProfiles, temperatureCelsius: 62, powerWatts: 170,
+        },
+      })
+    }
+    if (id === 'NPU-1') {
+      return route.fulfill({
+        json: {
+          uuid: 'NPU-1', nodeUid: 'n-ascend', nodeName: 'ascend-node-1', vendor: 'Ascend', type: 'Ascend 910B2',
+          mode: 'template', health: true, vgpuUsed: 1, vgpuTotal: 4, coreUsed: 100, coreTotal: 100,
+          memoryUsed: 65536, memoryTotal: 65536, temperatureCelsius: 58, powerWatts: 210,
+        },
+      })
+    }
+    if (id === 'GPU-over-0' || id === 'GPU-verify-1') {
+      return route.fulfill({
+        json: {
+          uuid: id, nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', type: 'A100-80GB',
+          mode: 'hami-core', health: true, vgpuUsed: 5, vgpuTotal: 10, coreUsed: 100, coreTotal: 100,
+          memoryUsed: id === 'GPU-over-0' ? 98304 : 32768, memoryTotal: 81920,
+        },
+      })
+    }
+    return route.continue()
+  })
+  await page.route(workloadListPattern, (route) => {
+    const devId = new URL(route.request().url()).searchParams.get('device_id')
+    if (devId === 'GPU-mix-7') {
+      return fulfillWorkloadFixture(route, {
+        items: [{
+          name: 'trainer', appName: 'eight-mixed', podUid: 'eight-mixed', namespace: 'training',
+          nodeName: 'node-mix', nodeUid: 'n-mix', status: 'success', vendor: 'NVIDIA', type: 'A100-80GB',
+          deviceIds: ['GPU-mix-7'], allocatedDevices: 1, allocatedCores: 14, allocatedCoresKnown: true, allocatedMem: 10240,
+          owner: mixedPayload.summary.owner,
+          devices: [{ id: 'GPU-mix-7', allocationShape: 'mig', template: '1g.10gb', migStart: 0, migSize: 1, allocatedMem: 10240, allocatedCores: 14, allocatedCoresKnown: true }],
+        }],
+      })
+    }
+    if (devId === 'NPU-1') {
+      return fulfillWorkloadFixture(route, {
+        items: [{
+          name: 'train', appName: 'guards-sts-0', podUid: 'g-0', namespace: 'lab',
+          nodeName: 'ascend-node-1', nodeUid: 'n-ascend', status: 'success', vendor: 'Ascend', type: 'Ascend 910B2',
+          deviceIds: ['NPU-1'], allocatedDevices: 1, allocatedCores: 100, allocatedCoresKnown: true, allocatedMem: 65536,
+          owner: guardsPayload.summary.owner,
+          devices: [{ id: 'NPU-1', allocationShape: 'whole', allocatedMem: 65536, allocatedCores: 100, allocatedCoresKnown: true }],
+        }],
+      })
+    }
+    if (devId === 'GPU-over-0') {
+      return route.fulfill({
+        json: {
+          items: [{
+            name: 'app', appName: 'edge-dep-0', podUid: 'e-0', namespace: 'lab',
+            nodeName: 'gpu-node-a', nodeUid: 'n-edge-a', status: 'error', vendor: 'NVIDIA', type: 'A100-80GB',
+            deviceIds: ['GPU-over-0'], allocatedDevices: 1, allocatedCores: 20, allocatedCoresKnown: true, allocatedMem: 16384,
+            owner: edgePayload.summary.owner,
+            devices: [{ id: 'GPU-over-0', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
+          }],
+          total: 120,
+        },
+      })
+    }
+    if (devId === 'GPU-verify-1') {
+      return fulfillWorkloadFixture(route, {
+        items: [{
+          name: 'app', appName: 'edge-dep-0', podUid: 'e-0', namespace: 'lab',
+          nodeName: 'gpu-node-a', nodeUid: 'n-edge-a', status: 'error', vendor: 'NVIDIA', type: 'A100-80GB',
+          deviceIds: ['GPU-verify-1'], allocatedDevices: 1, allocatedCores: 20, allocatedCoresKnown: true, allocatedMem: 16384,
+          owner: edgePayload.summary.owner,
+          devices: [{ id: 'GPU-verify-1', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
+        }],
+      })
+    }
+    return route.continue()
+  })
+
+  try {
+    // 1. Topology cards stay free of mode/co-tenancy text clutter; Card Inspector uses clean UUID header + aligned facts strip + DeviceSplit.
+    await page.goto(`${target}${basePath}workloads/eight-mixed`, { waitUntil: 'networkidle' })
+    await page.locator('.gpu-card', { hasText: 'GPU-mix-7' }).waitFor()
+    assert.equal(await page.locator('.topology-node-box__summary').count(), 0, 'Node boxes must not render verbose mode/co-tenancy headers')
+    assert.equal(await page.locator('.gpu-card__allocation').count(), 0, 'GPU cards must not render redundant mode/co-tenancy text')
+    await page.locator('.topology-root').click()
+    const inspector = page.locator('.workload-inspector')
+    await inspector.locator('.inspector-panel--allocation').waitFor()
+    const mixedShapesText = await inspector.locator('.inspector-panel__shapes').textContent()
+    assert.match(mixedShapesText, /7 × HAMi-core/)
+    assert.match(mixedShapesText, /1 × MIG 1g\.10gb/)
+
+    await page.locator('.gpu-card', { hasText: 'GPU-mix-7' }).click()
+    await inspector.locator('.device-split__summary').waitFor()
+    assert.equal(await inspector.locator('.inspector-head__top .t-tag').count(), 0, 'Card Inspector must not duplicate mode in a tag')
+    assert.equal((await inspector.locator('.inspector-head__uuid').textContent()).trim(), 'GPU-mix-7')
+    const migFactsText = await inspector.locator('.inspector-facts').textContent()
+    assert.match(migFactsText, /MIG 1g\.10gb/)
+    assert.match(migFactsText, /62 ℃/)
+    assert.match(migFactsText, /170 W/)
+    assert.match(await inspector.locator('.device-split__summary').textContent(), /estimated per profile independently/)
+    assert.equal((await inspector.textContent()).includes('·'), false, 'Inspector must not render visible middle dots')
+
+    // 2. Ascend ModeTemplate + ShapeWhole, Hygon unknown capacity guard, and silent Running sidecar OOM
+    //    with collapsed-group auto-expand + Members table Restarts jump.
+    await page.goto(`${target}${basePath}workloads/guards-sts`, { waitUntil: 'networkidle' })
+    const npuCard = page.locator('.gpu-card', { hasText: 'NPU-1' })
+    const dcuCard = page.locator('.gpu-card', { hasText: 'DCU-0' })
+    await npuCard.waitFor()
+    assert.equal(await dcuCard.locator('.gpu-card__bar').count(), 0, 'Capacity-unknown card must suppress the progress bar')
+    assert.match(await dcuCard.textContent(), /Capacity unknown/)
+
+    // Ascend Card Inspector shows Whole card alongside distinct Template split subtext and NPU wording without comma soup.
+    await npuCard.click()
+    await inspector.locator('.inspector-facts').waitFor()
+    await inspector.locator('.inspector-fact--sensor').first().waitFor()
+    const npuFactsText = await inspector.locator('.inspector-facts').textContent()
+    assert.match(npuFactsText, /Whole card/)
+    assert.match(npuFactsText, /Template split/)
+    assert.match(npuFactsText, /Temperature.*58 ℃/)
+    assert.match(npuFactsText, /Power.*210 W/)
+    assert.equal((await inspector.locator('.inspector-head__actions a').textContent()).trim(), 'NPU details')
+    assert.equal((await inspector.locator('.inspector-section--split .inspector-section__title').textContent()).trim(), 'Split and sharing on this NPU')
+
+    // Root Inspector surfaces silent Running restarts, graphical co-tenancy/node panels, and auto-expands collapsed Pod on click.
+    await page.locator('.topology-root').click()
+    const recoveryStrip = inspector.locator('.inspector-recovery-strip')
+    await recoveryStrip.waitFor()
+    const recoveryStyle = await recoveryStrip.evaluate((el) => {
+      const style = window.getComputedStyle(el)
+      return { bg: style.backgroundColor, border: style.borderTopColor }
+    })
+    assert.deepEqual(recoveryStyle, { bg: 'rgb(247, 249, 252)', border: 'rgb(230, 236, 242)' }, 'Recovery alert must share neutral alert surface without pastel override')
+    const rootText = await inspector.textContent()
+    assert.match(rootText, /1 running member restarted/)
+    assert.match(rootText, /3 total/)
+    assert.match(rootText, /1 OOMKilled/)
+    assert.match(rootText, /Some card capacities unknown/)
+    assert.equal(rootText.includes('API Version'), false)
+    assert.equal(rootText.includes('·'), false)
+    await recoveryStrip.getByRole('button', { name: 'Locate member' }).click()
+    // Group auto-expanded so guards-sts-4 is visible and selected!
+    await page.locator('.topology-pod.is-selected', { hasText: 'guards-sts-4' }).waitFor()
+    await inspector.locator('.inspector-recovery-strip').waitFor()
+    const podInspectorText = await inspector.textContent()
+    assert.match(podInspectorText, /Running container restarted/)
+    assert.match(podInspectorText, /envoy/)
+    assert.match(podInspectorText, /OOMKilled/)
+    assert.match(podInspectorText, /3 restarts/)
+    assert.match(podInspectorText, /exit 137/)
+    assert.match(podInspectorText, /host memory or \/dev\/shm cgroup kill, not CUDA VRAM exhaustion/)
+    const envoyRowText = await inspector.locator('.inspector-row', { hasText: 'envoy' }).textContent()
+    assert.match(envoyRowText, /3 restarts/)
+    assert.match(envoyRowText, /OOMKilled/)
+    assert.match(envoyRowText, /exit 137/)
+
+    // Members table shows conditional Restarts column and clicking it jumps to Topology + selects that Pod.
+    await page.getByRole('button', { name: 'Members', exact: true }).click()
+    await page.locator('.workload-members-table').getByRole('button', { name: '3 restarts' }).click()
+    await page.locator('.topology-pod.is-selected', { hasText: 'guards-sts-4' }).waitFor()
+
+    // 3. Bare Running Pod requested_unobserved surfaces its declared resource request pill (including memory_percentage + raw).
+    await page.goto(`${target}${basePath}workloads/mt-slice-gap`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    const mtRow = inspector.locator('.inspector-row', { hasText: 'musa-worker' })
+    await mtRow.waitFor()
+    const mtPill = mtRow.locator('.task-gpu-cell.task-gpu-cell--requested')
+    await mtPill.waitFor()
+    assert.deepEqual(
+      await mtPill.locator('.task-gpu-cell-info > span').allInnerTexts(),
+      ['1', '--', '50%', 'mthreads.com/vgpu: 1']
+    )
+    assert.equal(
+      await mtPill.getAttribute('title'),
+      'Requested: 1 card, compute unknown, 50% memory, mthreads.com/vgpu: 1'
+    )
+
+    // 4. Over-allocation card warning, clickable co-tenancy verify segment, >2 own pods (+3), truncated reset on card switch,
+    //    CrashLoopBackOff OOMKilled cgroup note, and structured node table.
+    await page.goto(`${target}${basePath}workloads/edge-dep`, { waitUntil: 'networkidle' })
+    const overCard = page.locator('.gpu-card', { hasText: 'GPU-over-0' })
+    await overCard.waitFor()
+    assert.match(await overCard.locator('.gpu-card__whole.is-warning').textContent(), /Card reserved 96 GiB \/ 80 GiB/)
+
+    await page.locator('.topology-root').click()
+    await inspector.locator('.inspector-overview').waitFor()
+    const edgeOverviewText = await inspector.locator('.inspector-overview').textContent()
+    assert.match(edgeOverviewText, /Shared1\(1 other\)/)
+    assert.match(edgeOverviewText, /Verify1/)
+    assert.match(edgeOverviewText, /gpu-node-a/)
+    assert.match(edgeOverviewText, /cpu-node-b/)
+    assert.match(edgeOverviewText, /CPU only/)
+
+    // Clicking GPU-over-0 shows >2 own pods (+3), concise HAMi-core without mode echo, and DeviceSplit truncation notice.
+    await overCard.click()
+    await inspector.locator('.device-split__summary .is-warning').waitFor()
+    const overFactsText = await inspector.locator('.inspector-facts').textContent()
+    assert.match(overFactsText, /HAMi-core(?! mode)/)
+    assert.match(await inspector.locator('.inspector-card-members').textContent(), /\+3/)
+    assert.match(await inspector.locator('.device-split__summary').textContent(), /120/)
+
+    // Switching to non-truncated GPU-verify-1 via Root Inspector Verify legend button clears stale truncated notice.
+    await page.locator('.topology-root').click()
+    await inspector.locator('.inspector-legend__btn', { hasText: 'Verify' }).click()
+    await inspector.locator('.device-split__summary').waitFor()
+    assert.doesNotMatch(await inspector.locator('.device-split__summary').textContent(), /120|truncated/i, 'Truncated notice must clear on non-truncated card')
+
+    // CrashLoopBackOff with lastTerminationReason=OOMKilled shows cgroup /dev/shm note.
+    await page.locator('.topology-pod', { hasText: 'edge-dep-0' }).click()
+    await inspector.locator('.inspector-abnormal-strip').waitFor()
+    assert.match(await inspector.locator('.inspector-abnormal-strip').textContent(), /host memory or \/dev\/shm cgroup kill, not CUDA VRAM exhaustion/)
+
+    // 5. Single-container bare Pod with detailSupported=false still shows unified allocated decimal compute/memory pill.
+    await page.goto(`${target}${basePath}workloads/bare-no-detail`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    const bareRow = inspector.locator('.inspector-row', { hasText: 'worker' })
+    await bareRow.waitFor()
+    const barePill = bareRow.locator('.task-gpu-cell:not(.task-gpu-cell--requested)')
+    await barePill.waitFor()
+    assert.deepEqual(
+      await barePill.locator('.task-gpu-cell-info > span').allInnerTexts(),
+      ['1', '0.5', '16 GiB']
+    )
+    assert.equal(
+      await barePill.getAttribute('title'),
+      '1 card, 0.5 card-equiv compute, 16 GiB memory'
+    )
+
+    // 5b. Two members sharing one GPU surface structured sharing status in Node placement table in EN & ZH.
+    await page.goto(`${target}${basePath}workloads/shared-single-gpu`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    await inspector.locator('.inspector-panel--nodes').waitFor()
+    assert.match(await inspector.locator('.inspector-panel--nodes').textContent(), /gpu-node-a.*2 sharing/)
+
+    // 6. Chinese locale preserves concise aligned tiles, graphical bars, and non-duplicated HAMi-core label.
+    await page.getByRole('button', { name: '中文', exact: true }).click()
+    await page.locator('html[lang="zh-CN"]').waitFor()
+    await inspector.locator('.inspector-panel--nodes').waitFor()
+    assert.match(await inspector.locator('.inspector-panel--nodes').textContent(), /gpu-node-a.*2 成员共用/)
+    await page.goto(`${target}${basePath}workloads/guards-sts`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    await inspector.locator('.inspector-overview').waitFor()
+    const zhOverview = await inspector.locator('.inspector-overview').textContent()
+    assert.match(zhOverview, /Ascend 910B2/)
+    assert.match(zhOverview, /DCU/)
+    assert.match(zhOverview, /1 × 整卡/)
+    assert.match(zhOverview, /仅本负载/)
+    assert.match(zhOverview, /状态未知/)
+    await page.locator('.gpu-card', { hasText: 'NPU-1' }).click()
+    await inspector.locator('.inspector-facts').waitFor()
+    const zhNpuFacts = await inspector.locator('.inspector-facts').textContent()
+    assert.match(zhNpuFacts, /整卡/)
+    assert.match(zhNpuFacts, /模板切分/)
+    assert.equal((await inspector.locator('.inspector-head__actions a').textContent()).trim(), '查看 NPU 详情')
+    assert.equal((await inspector.locator('.inspector-section--split .inspector-section__title').textContent()).trim(), '这张卡的切分与共享')
+
+    await page.goto(`${target}${basePath}workloads/edge-dep`, { waitUntil: 'networkidle' })
+    await page.locator('.gpu-card', { hasText: 'GPU-over-0' }).click()
+    await inspector.locator('.inspector-facts').waitFor()
+    const zhHamiFacts = await inspector.locator('.inspector-facts').textContent()
+    assert.match(zhHamiFacts, /HAMi-core(?!\s*模式)/)
+  } finally {
+    await page.close()
+  }
+})
+
+test('workload detail unifies decimal resource pills and unready running Pod cues', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+
+  const unreadyPillPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'unready-pill-dep', uid: 'unready-pill-dep' },
+      namespace: 'serving',
+      status: 'success',
+      statusDetail: { podReady: 'False' },
+      pods: 2,
+      readyPods: 1,
+      pendingPods: 1,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+      nodes: [{ uid: 'n-up', name: 'gpu-node-up' }],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{
+      key: 'rs-a',
+      kind: 'replicaset',
+      name: 'unready-pill-dep-rs',
+      podUids: ['pod-unready-run', 'pod-pending-dec'],
+    }],
+    pods: [
+      {
+        podUid: 'pod-unready-run',
+        name: 'unready-pill-dep-0',
+        namespace: 'serving',
+        nodeName: 'gpu-node-up',
+        nodeUid: 'n-up',
+        ready: false,
+        pending: false,
+        status: 'success',
+        statusDetail: { podReady: 'False' },
+        representativeContainer: 'server',
+        createTime: '2026-12-05T10:00:00Z',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+        containers: [
+          {
+            name: 'server',
+            kind: 'regular',
+            status: 'success',
+            statusDetail: { podReady: 'False' },
+            image: 'registry.example.com/vllm:latest',
+            allocationState: 'allocated',
+            detailSupported: true,
+            allocatedMem: 16384,
+            allocatedCores: 50,
+            allocatedCoresKnown: true,
+            devices: [{ id: 'GPU-up-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true }],
+          },
+          {
+            name: 'sidecar-pending',
+            kind: 'sidecar',
+            status: 'pending',
+            allocationState: 'requested_unobserved',
+            detailSupported: false,
+            request: {
+              resources: [
+                { kind: 'count', value: '1' },
+                { kind: 'core', value: '25', unit: '%' },
+                { kind: 'memory', value: '4096', unit: 'MiB' },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        podUid: 'pod-pending-dec',
+        name: 'unready-pill-dep-1',
+        namespace: 'serving',
+        ready: false,
+        pending: true,
+        status: 'pending',
+        representativeContainer: 'server',
+        createTime: '2026-12-05T10:01:00Z',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [
+          {
+            name: 'server',
+            kind: 'regular',
+            status: 'pending',
+            allocationState: 'requested_unobserved',
+            detailSupported: false,
+            request: {
+              resources: [
+                { kind: 'count', value: '1' },
+                { kind: 'core', value: '40', unit: '%' },
+                { kind: 'memory', value: '8192', unit: 'MiB' },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+    cards: [{
+      deviceId: 'GPU-up-0',
+      nodeUid: 'n-up',
+      nodeName: 'gpu-node-up',
+      vendor: 'NVIDIA',
+      model: 'A100-80GB',
+      mode: 'hami-core',
+      memoryMib: '16384',
+      memoryTotalMib: '81920',
+      cardMemoryMib: '16384',
+      cardMemoryComplete: true,
+      otherWorkloadCount: 0,
+      otherWorkloadCountComplete: true,
+      podUids: ['pod-unready-run'],
+    }],
+  }
+
+  const unknownReadyPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'unknown-ready-dep', uid: 'unknown-ready-dep' },
+      namespace: 'serving',
+      status: 'success',
+      statusDetail: { podReady: 'Unknown' },
+      pods: 1,
+      readyPods: 0,
+      pendingPods: 0,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+      nodes: [{ uid: 'n-up', name: 'gpu-node-up' }],
+      createTime: '2026-12-05T10:02:00Z',
+    },
+    groups: [{
+      key: 'all',
+      kind: 'all',
+      name: '',
+      podUids: ['pod-unknown-ready'],
+    }],
+    pods: [{
+      podUid: 'pod-unknown-ready',
+      name: 'unknown-ready-dep-0',
+      namespace: 'serving',
+      nodeName: 'gpu-node-up',
+      nodeUid: 'n-up',
+      ready: false,
+      pending: false,
+      status: 'success',
+      statusDetail: { podReady: 'Unknown' },
+      representativeContainer: 'server',
+      createTime: '2026-12-05T10:02:00Z',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+      containers: [{
+        name: 'server',
+        kind: 'regular',
+        status: 'success',
+        statusDetail: { podReady: 'Unknown' },
+        allocationState: 'allocated',
+        detailSupported: true,
+        allocatedMem: 16384,
+        allocatedCores: 50,
+        allocatedCoresKnown: true,
+        devices: [{ id: 'GPU-up-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true }],
+      }],
+    }],
+    cards: [{
+      deviceId: 'GPU-up-0',
+      nodeUid: 'n-up',
+      nodeName: 'gpu-node-up',
+      vendor: 'NVIDIA',
+      model: 'A100-80GB',
+      mode: 'hami-core',
+      memoryMib: '16384',
+      memoryTotalMib: '81920',
+      cardMemoryMib: '16384',
+      cardMemoryComplete: true,
+      otherWorkloadCount: 0,
+      otherWorkloadCountComplete: true,
+      podUids: ['pod-unknown-ready'],
+    }],
+  }
+
+  await page.route('**/api/v1/workloads/unready-pill-dep*', (route) => route.fulfill({ json: unreadyPillPayload }))
+  await page.route('**/api/v1/workloads/unknown-ready-dep*', (route) => route.fulfill({ json: unknownReadyPayload }))
+
+  try {
+    await page.goto(`${target}${basePath}workloads/unready-pill-dep`, { waitUntil: 'networkidle' })
+
+    // 1. Header WorkloadGroupStatus keeps Running + non-green icon + 1/2 + group-scoped readiness ? help tooltip.
+    const headerGroupStatus = page.locator('.workload-group-status')
+    await headerGroupStatus.waitFor()
+    const headerIconHref = await headerGroupStatus.locator('svg use').first().evaluate((el) => el.getAttribute('href') || el.getAttribute('xlink:href'))
+    assert.match(headerIconHref || '', /#icon-status-unmanaged$/)
+    assert.equal((await headerGroupStatus.locator('.workload-group-status__ready').textContent()).trim(), '1/2')
+    await headerGroupStatus.getByRole('button', { name: 'View workload status details' }).focus()
+    const enHeaderTip = page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Workload Pods are running, but some Pods are not ready yet.',
+    }).last()
+    await enHeaderTip.waitFor({ state: 'visible' })
+
+    // 2. Topology unready Running Pod renders unmanaged status icon, "Not ready" sublabel, and Pod-scoped readiness tooltip.
+    const unreadyPod = page.locator('.topology-pod', { hasText: 'unready-pill-dep-0' })
+    await unreadyPod.waitFor()
+    const unreadyUseHref = await unreadyPod.locator('svg use').evaluate((el) => el.getAttribute('href') || el.getAttribute('xlink:href'))
+    assert.match(unreadyUseHref || '', /#icon-status-unmanaged$/)
+    assert.equal((await unreadyPod.locator('.topology-pod__sub.is-unready').textContent()).trim(), 'Not ready')
+    assert.match(await unreadyPod.locator('.topology-pod__name').getAttribute('title'), /Pod containers are running, but the Pod is not ready yet\./)
+
+    // 3. Topology pending Pod formats compute as decimal card-equiv instead of %.
+    const pendingPod = page.locator('.topology-pod', { hasText: 'unready-pill-dep-1' })
+    const pendingResText = await pendingPod.locator('.topology-pod__resource').textContent()
+    assert.match(pendingResText, /0\.4 card-equiv compute/)
+    assert.match(pendingResText, /8 GiB/)
+    assert.doesNotMatch(pendingResText, /40%/)
+
+    // 4. WorkloadInspector Group member table uses unified .task-gpu-cell / .task-gpu-cell--requested decimal pills + Pod-scoped unready status.
+    await page.locator('.topology-group__head').click()
+    const inspector = page.locator('.workload-inspector')
+    const groupAllocRow = inspector.locator('tbody tr', { hasText: 'unready-pill-dep-0' })
+    await groupAllocRow.waitFor()
+    const groupMemberIcon = await groupAllocRow.locator('.workload-status svg use').evaluate((el) => el.getAttribute('href') || el.getAttribute('xlink:href'))
+    assert.match(groupMemberIcon || '', /#icon-status-unmanaged$/)
+    await groupAllocRow.getByRole('button', { name: 'View workload status details' }).focus()
+    await page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Pod containers are running, but the Pod is not ready yet.',
+    }).last().waitFor({ state: 'visible' })
+    const groupAllocPill = groupAllocRow.locator('.task-gpu-cell:not(.task-gpu-cell--requested)')
+    assert.deepEqual(await groupAllocPill.locator('.task-gpu-cell-info > span').allInnerTexts(), ['1', '0.5', '16 GiB'])
+    assert.equal(await groupAllocPill.getAttribute('title'), '1 card, 0.5 card-equiv compute, 16 GiB memory')
+
+    const groupReqRow = inspector.locator('tbody tr', { hasText: 'unready-pill-dep-1' })
+    const groupReqPill = groupReqRow.locator('.task-gpu-cell.task-gpu-cell--requested')
+    assert.deepEqual(await groupReqPill.locator('.task-gpu-cell-info > span').allInnerTexts(), ['1', '0.4', '8 GiB'])
+    assert.equal(await groupReqPill.getAttribute('title'), 'Requested: 1 card, 0.4 card-equiv compute, 8 GiB memory')
+
+    // 5. WorkloadInspector Pod header + containers table use Pod-scoped unready status and unified .task-gpu-cell pills.
+    await unreadyPod.click()
+    const podHeadStatus = inspector.locator('.inspector-head__top .workload-status[data-workload-status="success"]')
+    await podHeadStatus.waitFor()
+    const podHeadIcon = await podHeadStatus.locator('svg use').evaluate((el) => el.getAttribute('href') || el.getAttribute('xlink:href'))
+    assert.match(podHeadIcon || '', /#icon-status-unmanaged$/)
+    await podHeadStatus.getByRole('button', { name: 'View workload status details' }).focus()
+    await page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Pod containers are running, but the Pod is not ready yet.',
+    }).last().waitFor({ state: 'visible' })
+    const serverContainerRow = inspector.locator('.inspector-row', { hasText: 'server' })
+    await serverContainerRow.waitFor()
+    assert.deepEqual(
+      await serverContainerRow.locator('.task-gpu-cell:not(.task-gpu-cell--requested) .task-gpu-cell-info > span').allInnerTexts(),
+      ['1', '0.5', '16 GiB']
+    )
+    const sidecarRow = inspector.locator('.inspector-row', { hasText: 'sidecar-pending' })
+    const sidecarPill = sidecarRow.locator('.task-gpu-cell.task-gpu-cell--requested')
+    assert.deepEqual(await sidecarPill.locator('.task-gpu-cell-info > span').allInnerTexts(), ['1', '0.25', '4 GiB'])
+    assert.equal(await sidecarPill.getAttribute('title'), 'Requested: 1 card, 0.25 card-equiv compute, 4 GiB memory')
+
+    // 6. WorkloadMembersTable uses Pod-scoped unready status and unified .task-gpu-cell / .task-gpu-cell--requested decimal pills.
+    await page.getByRole('button', { name: 'Members', exact: true }).click()
+    const membersTable = page.locator('.workload-members-table')
+    await membersTable.waitFor()
+    const memberAllocRow = membersTable.locator('tbody tr', { hasText: /dep-0/ })
+    const memberAllocPill = memberAllocRow.locator('.task-gpu-cell:not(.task-gpu-cell--requested)')
+    await memberAllocPill.waitFor()
+    const memberIcon = await memberAllocRow.locator('.workload-status svg use').evaluate((el) => el.getAttribute('href') || el.getAttribute('xlink:href'))
+    assert.match(memberIcon || '', /#icon-status-unmanaged$/)
+    await memberAllocRow.getByRole('button', { name: 'View workload status details' }).focus()
+    await page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Pod containers are running, but the Pod is not ready yet.',
+    }).last().waitFor({ state: 'visible' })
+    assert.deepEqual(await memberAllocPill.locator('.task-gpu-cell-info > span').allInnerTexts(), ['1', '0.5', '16 GiB'])
+    const memberReqPill = membersTable.locator('tbody tr', { hasText: /dep-1/ }).locator('.task-gpu-cell.task-gpu-cell--requested')
+    await memberReqPill.waitFor()
+    assert.deepEqual(await memberReqPill.locator('.task-gpu-cell-info > span').allInnerTexts(), ['1', '0.4', '8 GiB'])
+
+    // 7. Chinese locale localizes "未就绪", group- vs Pod-scoped readiness tooltips, and decimal card-equiv compute label.
+    await page.getByRole('button', { name: '中文', exact: true }).click()
+    await page.locator('html[lang="zh-CN"]').waitFor()
+    await page.getByRole('button', { name: '拓扑', exact: true }).click()
+    await unreadyPod.waitFor()
+    assert.equal((await unreadyPod.locator('.topology-pod__sub.is-unready').textContent()).trim(), '未就绪')
+    assert.match(await unreadyPod.locator('.topology-pod__name').getAttribute('title'), /Pod 内容器已运行，但 Pod 整体尚未就绪。/)
+    assert.match(await pendingPod.locator('.topology-pod__resource').textContent(), /0\.4 卡等效算力/)
+    await headerGroupStatus.getByRole('button', { name: '查看工作负载状态说明' }).focus()
+    const zhHeaderTip = page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: '工作负载内 Pod 已运行，但部分 Pod 尚未就绪。',
+    }).last()
+    await zhHeaderTip.waitFor({ state: 'visible' })
+
+    // 8. Unknown podReadiness surfaces scoped readinessUnknown on header ? help (group) and Topology pod cue (pod).
+    await page.goto(`${target}${basePath}workloads/unknown-ready-dep`, { waitUntil: 'networkidle' })
+    const unknownPod = page.locator('.topology-pod', { hasText: 'unknown-ready-dep-0' })
+    await unknownPod.waitFor()
+    assert.equal((await unknownPod.locator('.topology-pod__sub.is-unready').textContent()).trim(), '未就绪')
+    assert.match(await unknownPod.locator('.topology-pod__name').getAttribute('title'), /Pod 内容器已运行，但 Pod 整体就绪状态未知。/)
+    assert.equal((await headerGroupStatus.locator('.workload-group-status__ready').textContent()).trim(), '0/1')
+    const unknownGroupIcon = await headerGroupStatus.locator('svg use').first().evaluate((el) => el.getAttribute('href') || el.getAttribute('xlink:href'))
+    assert.match(unknownGroupIcon || '', /#icon-status-unmanaged$/)
+    await headerGroupStatus.getByRole('button', { name: '查看工作负载状态说明' }).focus()
+    await page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: '工作负载内 Pod 已运行，但部分 Pod 的就绪状态未知。',
+    }).last().waitFor({ state: 'visible' })
+  } finally {
+    await page.close()
+  }
+})
+
+test('pending group forwards scheduling feedback and creation wait across list, detail, members, and inspector', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+
+  const createdAt = '2026-12-05T10:00:00Z'
+  await page.clock.setFixedTime(new Date('2026-12-05T10:25:00Z'))
+  const schedulingSummary = {
+    uid: 'pod-pend-sched',
+    name: 'pending-sched-dep-0',
+    namespace: 'training',
+    stage: 'waiting',
+    schedulerName: 'hami-scheduler',
+    reasonCodes: ['CardInsufficientMemory'],
+  }
+  const pendingSummary = {
+    owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'pending-sched-dep', uid: 'pending-sched-dep' },
+    namespace: 'training',
+    status: 'pending',
+    pods: 1,
+    readyPods: 0,
+    pendingPods: 1,
+    abnormalPods: 0,
+    allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+    nodes: [],
+    createTime: createdAt,
+    scheduling: schedulingSummary,
+  }
+  const pendingDetailPayload = {
+    summary: pendingSummary,
+    groups: [{
+      key: 'rs-0',
+      kind: 'replicaset',
+      name: 'pending-sched-dep-rs',
+      podUids: ['pod-pend-sched'],
+    }],
+    pods: [{
+      podUid: 'pod-pend-sched',
+      name: 'pending-sched-dep-0',
+      namespace: 'training',
+      ready: false,
+      pending: true,
+      status: 'pending',
+      representativeContainer: 'trainer',
+      createTime: createdAt,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      scheduling: schedulingSummary,
+      containers: [{
+        name: 'trainer',
+        kind: 'regular',
+        status: 'pending',
+        allocationState: 'requested_unobserved',
+        detailSupported: false,
+        request: {
+          resources: [
+            { kind: 'count', value: '1' },
+            { kind: 'memory', value: '32768', unit: 'MiB' },
+          ],
+        },
+      }],
+    }],
+    cards: [],
+  }
+
+  await page.route(workloadGroupListPattern, (route) => route.fulfill({
+    json: {
+      items: [pendingSummary],
+      total: 1,
+      statusCounts: { all: 1, pending: 1, waiting: 0, success: 0, abnormal: 0, closed: 0 },
+      namespaceCounts: { training: 1 },
+      nodeCounts: {},
+      deviceCounts: {},
+      namespaceAllocations: [],
+      clusterCapacity: { memoryMib: '81920', computeCores: 100 },
+    },
+  }))
+  await page.route('**/api/v1/workloads/pending-sched-dep*', (route) => route.fulfill({ json: pendingDetailPayload }))
+
+  try {
+    // 1. /workloads Group list forwards WorkloadGroupSummary.scheduling & createTime into ? help tooltip.
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    const listRow = page.locator('.workload-table tbody tr', { hasText: 'pending-sched-dep' })
+    await listRow.waitFor()
+    await listRow.getByRole('button', { name: 'View workload status details' }).focus()
+    const listTip = page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Insufficient allocatable GPU memory',
+    }).last()
+    await listTip.waitFor({ state: 'visible' })
+    const listTipText = await listTip.innerText()
+    assert.match(listTipText, /Waiting for 25m/)
+    assert.doesNotMatch(listTipText, /No scheduling feedback is available yet/)
+
+    // 2. WorkloadDetail header forwards summary.scheduling & createTime into ? help tooltip.
+    await page.goto(`${target}${basePath}workloads/pending-sched-dep`, { waitUntil: 'networkidle' })
+    const headerStatus = page.locator('.workload-group-status')
+    await headerStatus.waitFor()
+    await headerStatus.getByRole('button', { name: 'View workload status details' }).focus()
+    const detailTip = page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Insufficient allocatable GPU memory',
+    }).last()
+    await detailTip.waitFor({ state: 'visible' })
+    const detailTipText = await detailTip.innerText()
+    assert.match(detailTipText, /Waiting for 25m/)
+    assert.doesNotMatch(detailTipText, /No scheduling feedback is available yet/)
+
+    // 3. WorkloadInspector Group member sub-table forwards pod.scheduling & createTime.
+    await page.locator('.topology-group__head').click()
+    const inspector = page.locator('.workload-inspector')
+    const groupRow = inspector.locator('tbody tr', { hasText: 'pending-sched-dep-0' })
+    await groupRow.waitFor()
+    await groupRow.getByRole('button', { name: 'View workload status details' }).focus()
+    const groupTip = page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Insufficient allocatable GPU memory',
+    }).last()
+    await groupTip.waitFor({ state: 'visible' })
+    assert.match(await groupTip.innerText(), /Waiting for 25m/)
+
+    // 4. WorkloadInspector Pod header forwards pod.scheduling & createTime.
+    await page.locator('.topology-pod', { hasText: 'pending-sched-dep-0' }).click()
+    const podHeadStatus = inspector.locator('.inspector-head__top .workload-status[data-workload-status="pending"]')
+    await podHeadStatus.waitFor()
+    await podHeadStatus.getByRole('button', { name: 'View workload status details' }).focus()
+    const podTip = page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Insufficient allocatable GPU memory',
+    }).last()
+    await podTip.waitFor({ state: 'visible' })
+    assert.match(await podTip.innerText(), /Waiting for 25m/)
+
+    // 5. WorkloadMembersTable forwards pod.scheduling & createTime.
+    await page.getByRole('button', { name: 'Members', exact: true }).click()
+    const membersTable = page.locator('.workload-members-table')
+    const memberRow = membersTable.locator('tbody tr', { hasText: /dep-0/ })
+    await memberRow.waitFor()
+    await memberRow.getByRole('button', { name: 'View workload status details' }).focus()
+    const memberTip = page.locator('.t-tooltip .t-popup__content').filter({
+      hasText: 'Insufficient allocatable GPU memory',
+    }).last()
+    await memberTip.waitFor({ state: 'visible' })
+    assert.match(await memberTip.innerText(), /Waiting for 25m/)
+  } finally {
+    await page.close()
+  }
+})
+
+test('PR 2 compact topology distinguishes 40/41 unready from 41/41 all ready and preserves narrow pod suffixes', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const makeCompactPods = (readyCount, total = 41) => Array.from({ length: total }, (_, idx) => ({
+    podUid: `compact-pod-${idx}`,
+    name: `compact-worker-${idx}`,
+    namespace: 'prod',
+    nodeName: 'node-1',
+    nodeUid: 'n1',
+    ready: idx < readyCount,
+    pending: false,
+    status: 'success',
+    representativeContainer: 'worker',
+    allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 10, coresKnown: true, memoryMib: '1024' },
+    containers: [{ name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 1024 }] }],
+  }))
+  const compactPayload = (readyCount) => {
+    const pods = makeCompactPods(readyCount, 41)
+    return {
+      summary: {
+        owner: { apiVersion: 'apps/v1', kind: 'StatefulSet', name: 'compact-train', uid: `compact-${readyCount}` },
+        namespace: 'prod',
+        status: readyCount === 41 ? 'success' : 'waiting',
+        pods: 41,
+        readyPods: readyCount,
+        pendingPods: 0,
+        abnormalPods: 0,
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 41, computeCores: 410, coresKnown: true, memoryMib: '41984' },
+        nodes: [{ uid: 'n1', name: 'node-1' }],
+        createTime: '2026-12-05T10:00:00Z',
+      },
+      groups: [{ key: 'all', kind: 'all', name: '', podUids: pods.map((p) => p.podUid), pendingPods: 0, abnormalPods: 0 }],
+      pods,
+      cards: [{
+        deviceId: 'GPU-0', nodeUid: 'n1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'A100-80GB',
+        mode: 'hami-core', memoryMib: '41984', memoryTotalMib: '81920', cardMemoryMib: '41984',
+        podUids: pods.map((p) => p.podUid),
+      }],
+    }
+  }
+  const nodeLostPods = [
+    ...makeCompactPods(39, 39),
+    {
+      podUid: 'compact-pod-39',
+      name: 'compact-worker-39',
+      namespace: 'prod',
+      nodeName: 'node-lost',
+      nodeUid: 'n2',
+      ready: true,
+      pending: false,
+      status: 'unknown',
+      representativeContainer: 'worker',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 10, coresKnown: true, memoryMib: '1024' },
+      containers: [{ name: 'worker', kind: 'regular', status: 'unknown', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-1', allocatedMem: 1024 }] }],
+    },
+    {
+      podUid: 'compact-pod-40',
+      name: 'compact-worker-40',
+      namespace: 'prod',
+      nodeName: 'node-1',
+      nodeUid: 'n1',
+      ready: false,
+      pending: false,
+      status: 'success',
+      representativeContainer: 'worker',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 10, coresKnown: true, memoryMib: '1024' },
+      containers: [{ name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 1024 }] }],
+    },
+  ]
+  const nodeLostCompactPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'StatefulSet', name: 'compact-nodelost', uid: 'compact-nodelost' },
+      namespace: 'prod',
+      status: 'degraded',
+      pods: 41,
+      readyPods: 40,
+      pendingPods: 0,
+      abnormalPods: 1,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 41, computeCores: 410, coresKnown: true, memoryMib: '41984' },
+      nodes: [{ uid: 'n1', name: 'node-1' }, { uid: 'n2', name: 'node-lost' }],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: nodeLostPods.map((p) => p.podUid), pendingPods: 0, abnormalPods: 1 }],
+    pods: nodeLostPods,
+    cards: [{
+      deviceId: 'GPU-0', nodeUid: 'n1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'A100-80GB',
+      mode: 'hami-core', memoryMib: '40960', memoryTotalMib: '81920', cardMemoryMib: '40960',
+      podUids: nodeLostPods.filter((p) => p.nodeUid === 'n1').map((p) => p.podUid),
+    }],
+  }
+  const suffixPodA = 'my-very-long-inference-deployment-7f8d9c4b6-b6jp5'
+  const suffixPodB = 'my-very-long-inference-deployment-7f8d9c4b6-lzqdf'
+  const narrowSuffixPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'kserve-infer', uid: 'kserve-infer' },
+      namespace: 'serving',
+      status: 'success',
+      pods: 2,
+      readyPods: 2,
+      pendingPods: 0,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 2, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+      nodes: [{ uid: 'n1', name: 'node-1' }],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{ key: 'rs', kind: 'replicaset', name: 'kserve-infer-7f8d9c4b6', podUids: ['p-a', 'p-b'], pendingPods: 0, abnormalPods: 0 }],
+    pods: [
+      {
+        podUid: 'p-a', name: suffixPodA, namespace: 'serving', nodeName: 'node-1', nodeUid: 'n1',
+        ready: true, pending: false, status: 'success', representativeContainer: 'vllm',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 25, coresKnown: true, memoryMib: '4096' },
+        containers: [{ name: 'vllm', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 4096 }] }],
+      },
+      {
+        podUid: 'p-b', name: suffixPodB, namespace: 'serving', nodeName: 'node-1', nodeUid: 'n1',
+        ready: true, pending: false, status: 'success', representativeContainer: 'vllm',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 25, coresKnown: true, memoryMib: '4096' },
+        containers: [{ name: 'vllm', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 4096 }] }],
+      },
+    ],
+    cards: [{
+      deviceId: 'GPU-0', nodeUid: 'n1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'A100-80GB',
+      mode: 'hami-core', memoryMib: '8192', memoryTotalMib: '81920', cardMemoryMib: '8192',
+      podUids: ['p-a', 'p-b'],
+    }],
+  }
+
+  for (const locale of ['en-US', 'zh-CN']) {
+    const page = await browser.newPage({ locale, viewport: { width: 1280, height: 800 } })
+    await page.route('**/api/v1/workloads/compact-40*', (route) => route.fulfill({ json: compactPayload(40) }))
+    await page.route('**/api/v1/workloads/compact-41*', (route) => route.fulfill({ json: compactPayload(41) }))
+    await page.route('**/api/v1/workloads/compact-nodelost*', (route) => route.fulfill({ json: nodeLostCompactPayload }))
+    await page.route('**/api/v1/workloads/kserve-infer*', (route) => route.fulfill({ json: narrowSuffixPayload }))
+    try {
+      // F01: 40/41 must show unready count and NOT "All ready" / "全部就绪".
+      await page.goto(`${target}${basePath}workloads/compact-40`, { waitUntil: 'networkidle' })
+      await page.locator('.topology-group__compact').waitFor()
+      assert.equal((await page.locator('.topology-group__count').textContent()).trim(), '40/41')
+      const compact40Text = (await page.locator('.topology-group__compact').textContent()).trim()
+      if (locale === 'zh-CN') {
+        assert.match(compact40Text, /1 个成员未就绪/)
+        assert.doesNotMatch(compact40Text, /全部就绪/)
+      } else {
+        assert.match(compact40Text, /1 member unready/)
+        assert.doesNotMatch(compact40Text, /All ready/)
+      }
+
+      // F01: 41/41 must show "All ready" / "全部就绪" and no unready count.
+      await page.goto(`${target}${basePath}workloads/compact-41`, { waitUntil: 'networkidle' })
+      await page.locator('.topology-group__compact').waitFor()
+      assert.equal((await page.locator('.topology-group__count').textContent()).trim(), '41/41')
+      const compact41Text = (await page.locator('.topology-group__compact').textContent()).trim()
+      assert.equal(await page.locator('.topology-group__compact .is-unready').count(), 0)
+      if (locale === 'zh-CN') {
+        assert.match(compact41Text, /全部就绪/)
+      } else {
+        assert.match(compact41Text, /All ready/)
+      }
+
+      // Round 1.5 Finding 3: NodeLost (ready: true, abnormal) + unready running worker-40 shows BOTH abnormal and 1 unready.
+      await page.goto(`${target}${basePath}workloads/compact-nodelost`, { waitUntil: 'networkidle' })
+      await page.locator('.topology-group__compact').waitFor()
+      const nodeLostText = (await page.locator('.topology-group__compact').textContent()).trim()
+      if (locale === 'zh-CN') {
+        assert.match(nodeLostText, /1 个成员异常/)
+        assert.match(nodeLostText, /1 个成员未就绪/)
+      } else {
+        assert.match(nodeLostText, /1 member abnormal/)
+        assert.match(nodeLostText, /1 member unready/)
+      }
+
+      if (locale === 'en-US') {
+        // P2-14: Narrow desktop viewport preserves prefix + suffix visually, full accessible textContent, getByRole exact name, and single :title tooltip.
+        await page.goto(`${target}${basePath}workloads/kserve-infer`, { waitUntil: 'networkidle' })
+        for (const [podName, expectedTail] of [[suffixPodA, '-b6jp5'], [suffixPodB, '-lzqdf']]) {
+          const podBtn = page.getByRole('button', { name: new RegExp(podName) })
+          await podBtn.waitFor()
+          const nameEl = podBtn.locator('.topology-pod__name')
+          assert.equal((await nameEl.textContent()).trim(), podName)
+          assert.equal(await nameEl.getAttribute('title'), `${podName} (node-1)`)
+          assert.equal(await podBtn.locator('[title]').count(), 1)
+          const tailMetrics = await podBtn.evaluate((btn) => {
+            const nameBox = btn.querySelector('.topology-pod__name').getBoundingClientRect()
+            const tail = btn.querySelector('.topology-pod__name-tail')
+            const tailBox = tail.getBoundingClientRect()
+            return {
+              tailText: tail.textContent,
+              tailVisible: tail.scrollWidth <= tail.clientWidth + 1 && tailBox.right <= nameBox.right + 1,
+            }
+          })
+          assert.equal(tailMetrics.tailText, expectedTail)
+          assert.equal(tailMetrics.tailVisible, true)
+        }
+      }
+    } finally {
+      await page.close()
+    }
+  }
+})
+
+test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourceNames hint, neutral topology copy, and error guard', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+
+  let oldRsCalls = 0
+  let ptjCalls = 0
+  let releaseValidDetail
+  const gateValidDetail = new Promise((resolve) => { releaseValidDetail = resolve })
+
+  const redirectPayload = {
+    summary: {
+      owner: { apiVersion: 'kubeflow.org/v1', kind: 'PyTorchJob', name: 'qwen-redirect', uid: 'ptj-1' },
+      namespace: 'ml-prod',
+      status: 'success',
+      pods: 1,
+      readyPods: 1,
+      pendingPods: 0,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+      nodes: [{ uid: 'uid-n2', name: 'node-2' }],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    redirectUid: 'ptj-1',
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-1'], pendingPods: 0, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-1', name: 'qwen-redirect-0', namespace: 'ml-prod', nodeName: 'node-2', nodeUid: 'uid-n2',
+      ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+      containers: [{ name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] }],
+    }],
+    cards: [{
+      deviceId: 'GPU-dup', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'Ascend', model: 'Ascend-910B2',
+      mode: 'template', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192',
+      podUids: ['pod-1'],
+    }],
+  }
+
+  const npuPendingPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'npu-pending', uid: 'npu-pending' },
+      namespace: 'npu',
+      status: 'pending',
+      pods: 1,
+      readyPods: 0,
+      pendingPods: 1,
+      abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-npu-pend'], pendingPods: 1, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-npu-pend', name: 'npu-pending-0', namespace: 'npu', ready: false, pending: true, status: 'pending',
+      representativeContainer: 'npu-worker', createTime: '2026-12-05T10:00:00Z',
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      scheduling: null,
+      containers: [{
+        name: 'npu-worker', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+        request: {
+          resources: [
+            { kind: 'core', value: '50', unit: '%' },
+            { kind: 'raw', name: 'huawei.com/Ascend910', value: '1', unit: '' },
+          ],
+        },
+      }],
+    }],
+    cards: [],
+  }
+
+  const cpuPendingPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'mpi-launcher', uid: 'cpu-pending' },
+      namespace: 'cpu',
+      status: 'pending',
+      pods: 1,
+      readyPods: 0,
+      pendingPods: 1,
+      abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-cpu-pend'], pendingPods: 1, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-cpu-pend', name: 'mpi-launcher-0', namespace: 'cpu', ready: false, pending: true, status: 'pending',
+      representativeContainer: 'launcher', createTime: '2026-12-05T10:00:00Z',
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      scheduling: null,
+      containers: [{ name: 'launcher', kind: 'regular', status: 'pending', allocationState: 'unrequested', detailSupported: false }],
+    }],
+    cards: [],
+  }
+
+  await page.route('**/api/v1/nodes', (route) => route.fulfill({
+    json: {
+      list: [
+        { name: 'node-1', uid: 'uid-n1', ip: '10.0.0.1', isSchedulable: true, isReady: true },
+        { name: 'node-2', uid: 'uid-n2', ip: '10.0.0.2', isSchedulable: true, isReady: true },
+      ],
+    },
+  }))
+  await page.route('**/api/v1/devices', (route) => route.fulfill({
+    json: {
+      list: [
+        { uuid: 'GPU-dup', nodeName: 'node-1', nodeUid: 'uid-n1', type: 'Ascend-910B2', vendor: 'Ascend', health: true },
+        { uuid: 'GPU-dup', nodeName: 'node-2', nodeUid: 'uid-n2', type: 'Ascend-910B2', vendor: 'Ascend', health: true },
+      ],
+    },
+  }))
+  await page.route(workloadGroupListPattern, (route) => route.fulfill({
+    json: {
+      items: [
+        workloadGroupFixture({
+          uid: 'dep-dup',
+          name: 'qwen-dup',
+          namespace: 'ml-prod',
+          nodes: [{ uid: 'uid-n1', name: 'node-1' }, { uid: 'uid-n2', name: 'node-2' }],
+        }),
+      ],
+      total: 1,
+      statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
+      namespaceCounts: { 'ml-prod': 1 },
+      nodeCounts: { 'node-1': 1, 'node-2': 1 },
+      deviceCounts: { 'GPU-dup': 1 },
+    },
+  }))
+  await page.route('**/api/v1/workloads/old-rs-uid*', (route) => {
+    oldRsCalls += 1
+    return route.fulfill({ json: redirectPayload })
+  })
+  await page.route('**/api/v1/workloads/ptj-1*', (route) => {
+    ptjCalls += 1
+    return route.fulfill({ json: { ...redirectPayload, redirectUid: '' } })
+  })
+  await page.route('**/api/v1/workloads/npu-pending*', (route) => route.fulfill({ json: npuPendingPayload }))
+  await page.route('**/api/v1/workloads/cpu-pending*', (route) => route.fulfill({ json: cpuPendingPayload }))
+  await page.route('**/api/v1/workloads/missing-404*', (route) => route.fulfill({
+    status: 404,
+    json: { code: 404, reason: 'WORKLOAD_GROUP_NOT_FOUND', message: 'not found' },
+  }))
+  await page.route('**/api/v1/workloads/error-500*', (route) => route.fulfill({
+    status: 500,
+    json: { code: 500, reason: 'INTERNAL', message: 'boom' },
+  }))
+  await page.route('**/api/v1/workloads/delayed-valid*', async(route) => {
+    await gateValidDetail
+    return route.fulfill({ json: { ...redirectPayload, redirectUid: '', summary: { ...redirectPayload.summary, owner: { ...redirectPayload.summary.owner, uid: 'delayed-valid' } } } })
+  })
+
+  try {
+    // R2.2 (1): Node+Card filter forwards nodeUid; ambiguous deviceId without nodeName omits nodeUid.
+    await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup&nodeName=node-2`, { waitUntil: 'networkidle' })
+    const scopedHref = await page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' }).getAttribute('href')
+    assert.match(scopedHref, /deviceId=GPU-dup/)
+    assert.match(scopedHref, /nodeUid=uid-n2/)
+
+    await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup`, { waitUntil: 'networkidle' })
+    const ambiguousHref = await page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' }).getAttribute('href')
+    assert.match(ambiguousHref, /deviceId=GPU-dup/)
+    assert.doesNotMatch(ambiguousHref, /nodeUid=/)
+
+    // R2.2 (2): redirectUid issues exactly 1 request (0 second request to ptj-1), and retry fetches canonical ptj-1.
+    await page.goto(`${target}${basePath}workloads/old-rs-uid`, { waitUntil: 'networkidle' })
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
+    await page.locator('.topology-canvas').waitFor()
+    assert.equal(oldRsCalls, 1)
+    assert.equal(ptjCalls, 0)
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await waitUntil(() => ptjCalls === 1, 'Retry/Refresh after redirect must fetch canonical UID ptj-1')
+
+    // F04: Neutral topology labels ("Accelerators", "Accelerators in Use", "1 card") + vendor-aware Card Inspector ("NPU details" / "GPU details").
+    const colTitles = await page.locator('.topology-col__title').allTextContents()
+    assert.equal(colTitles.some((txt) => txt.trim() === 'Accelerators in Use'), true)
+    assert.equal(colTitles.some((txt) => /GPUs in Use/.test(txt)), false)
+    const rootSummaryText = await page.locator('.topology-root__summary').textContent()
+    assert.match(rootSummaryText, /Accelerators/)
+    assert.doesNotMatch(rootSummaryText, /\bGPUs\b/)
+    assert.equal((await page.locator('.topology-node-box__count').textContent()).trim(), '1 card')
+    await page.locator('.gpu-card', { hasText: 'Ascend-910B2' }).click()
+    assert.match(await page.locator('.workload-inspector .inspector-head__actions a').textContent(), /NPU details/)
+
+    // Also verify F04 neutral topology copy in zh-CN + NVIDIA GPU details contrast.
+    const zhPage = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1440, height: 1000 } })
+    await zhPage.route('**/api/v1/workloads/ptj-1*', (route) => route.fulfill({
+      json: {
+        ...redirectPayload,
+        redirectUid: '',
+        cards: [
+          ...redirectPayload.cards,
+          {
+            deviceId: 'GPU-nv-0', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'NVIDIA', model: 'A100',
+            mode: 'hami-core', memoryMib: '0', memoryTotalMib: '81920', cardMemoryMib: '8192', podUids: [],
+          },
+        ],
+      },
+    }))
+    try {
+      await zhPage.goto(`${target}${basePath}workloads/ptj-1`, { waitUntil: 'networkidle' })
+      const zhCols = await zhPage.locator('.topology-col__title').allTextContents()
+      assert.equal(zhCols.some((txt) => txt.trim() === '占用的算力卡'), true)
+      assert.equal(zhCols.some((txt) => /占用的 GPU/.test(txt)), false)
+      const zhRootSummary = await zhPage.locator('.topology-root__summary').textContent()
+      assert.match(zhRootSummary, /算力卡/)
+      assert.doesNotMatch(zhRootSummary, /关联 GPU/)
+      assert.equal((await zhPage.locator('.topology-node-box__count').textContent()).trim(), '2 卡')
+      await zhPage.locator('.gpu-card', { hasText: 'Ascend-910B2' }).click()
+      assert.match(await zhPage.locator('.workload-inspector .inspector-head__actions a').textContent(), /NPU 详情/)
+      await zhPage.locator('.gpu-card', { hasText: 'A100' }).click()
+      assert.match(await zhPage.locator('.workload-inspector .inspector-head__actions a').textContent(), /GPU 详情/)
+
+      // Verify partial status with 0 ready pods renders "部分运行 0/2" instead of contradictory "部分就绪 0/2".
+      await zhPage.route('**/api/v1/workloads/mpi-zero-ready*', (route) => route.fulfill({
+        json: {
+          ...redirectPayload,
+          redirectUid: '',
+          summary: {
+            ...redirectPayload.summary,
+            owner: { apiVersion: 'kubeflow.org/v1', kind: 'MPIJob', name: 'mpi-allreduce', uid: 'mpi-zero-ready' },
+            status: 'partial',
+            pods: 2,
+            readyPods: 0,
+            pendingPods: 1,
+            abnormalPods: 0,
+          },
+        },
+      }))
+      await zhPage.goto(`${target}${basePath}workloads/mpi-zero-ready`, { waitUntil: 'networkidle' })
+      const partialZeroText = (await zhPage.locator('.layout-header-title-run-state').textContent()).trim()
+      assert.match(partialZeroText, /部分运行/)
+      assert.doesNotMatch(partialZeroText, /部分就绪/)
+      assert.match(partialZeroText, /0\/2/)
+    } finally {
+      await zhPage.close()
+    }
+
+    // R2.3: Accelerator-requesting pending Pod without scheduling shows scheduling.resourceNames hint; CPU-only pending Pod does NOT.
+    await page.goto(`${target}${basePath}workloads/npu-pending`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    const npuRootNote = page.locator('.workload-inspector .inspector-alert__note')
+    await npuRootNote.waitFor()
+    assert.match(await npuRootNote.textContent(), /scheduling\.resourceNames/)
+    await page.locator('.topology-pod', { hasText: 'npu-pending-0' }).click()
+    assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
+
+    await page.goto(`${target}${basePath}workloads/cpu-pending`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    await page.locator('.workload-inspector .inspector-issue').waitFor()
+    assert.equal(await page.locator('.workload-inspector .inspector-alert__note').count(), 0)
+    await page.locator('.topology-pod', { hasText: 'mpi-launcher-0' }).click()
+    await page.locator('.workload-inspector .inspector-issue').waitFor()
+    assert.equal(await page.locator('.workload-inspector .inspector-alert__note').count(), 0)
+
+    // P2-13: SegmentedControl hidden on 404/error states, visible during loading and ready.
+    await page.goto(`${target}${basePath}workloads/missing-404`, { waitUntil: 'networkidle' })
+    await page.locator('[data-testid="detail-page-missing"]').waitFor({ state: 'visible' })
+    assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 0)
+
+    await page.goto(`${target}${basePath}workloads/error-500`, { waitUntil: 'networkidle' })
+    await page.locator('[data-testid="detail-page-error"]').waitFor({ state: 'visible' })
+    assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 0)
+
+    const navPromise = page.goto(`${target}${basePath}workloads/delayed-valid`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.workload-detail-page .segmented-control').waitFor({ state: 'visible' })
+    releaseValidDetail()
+    await navPromise
+    await page.locator('.topology-canvas').waitFor()
+    assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 1)
+  } finally {
+    await page.close()
+  }
+})
+
+test('PR 2 covers overview workload help copy, multi-node +1 keyboard access, and container view bookmark cleanup', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+
+  for (const locale of ['en-US', 'zh-CN']) {
+    const page = await browser.newPage({ locale, viewport: { width: 1440, height: 1000 } })
+    await page.route(workloadGroupListPattern, (route) => route.fulfill({
+      json: {
+        items: [
+          workloadGroupFixture({
+            uid: 'dep-multi',
+            name: 'multi-node-job',
+            namespace: 'prod',
+            nodes: [{ uid: 'uid-a', name: 'node-a' }, { uid: 'uid-b', name: 'node-b' }],
+          }),
+        ],
+        total: 1,
+        statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
+        namespaceCounts: { prod: 1 },
+        nodeCounts: { 'node-a': 1, 'node-b': 1 },
+        deviceCounts: {},
+      },
+    }))
+    try {
+      // F02: Overview workload status help describes workload groups (not containers) and "Other" is not linked to status=pending.
+      await page.goto(`${target}${basePath}overview`, { waitUntil: 'networkidle' })
+      const workloadTabName = locale === 'zh-CN' ? /工作负载/ : /Workloads/
+      await page.locator('.resource-tab', { hasText: workloadTabName }).click()
+      const activePanel = page.locator('.resource-panel.is-active')
+      const helpBtn = activePanel.locator('.resource-panel__heading .metric-help')
+      await helpBtn.focus()
+      const tipText = (await page.locator('.t-tooltip .t-popup__content').last().textContent()).trim()
+      if (locale === 'zh-CN') {
+        assert.match(tipText, /按工作负载分组统计/)
+        assert.doesNotMatch(tipText, /按容器统计/)
+      } else {
+        assert.match(tipText, /Counts workload groups/)
+        assert.doesNotMatch(tipText, /Counts containers/)
+      }
+      assert.equal(await activePanel.locator('a[href*="status=pending"]').count(), 0)
+    } finally {
+      await page.close()
+    }
+  }
+
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+  const containerQueries = []
+  const groupQueries = []
+  await page.route(workloadGroupListPattern, (route) => {
+    const url = new URL(route.request().url())
+    if (!url.searchParams.get('sort')) {
+      groupQueries.push(Object.fromEntries(url.searchParams))
+    }
+    return route.fulfill({
+      json: {
+        items: [
+          workloadGroupFixture({
+            uid: 'dep-multi',
+            name: 'multi-node-job',
+            namespace: 'prod',
+            nodes: [{ uid: 'uid-a', name: 'node-a' }, { uid: 'uid-b', name: 'node-b' }],
+          }),
+        ],
+        total: 1,
+        statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
+        namespaceCounts: { prod: 1 },
+        nodeCounts: { 'node-a': 1, 'node-b': 1 },
+        deviceCounts: {},
+      },
+    })
+  })
+  await page.route(workloadListPattern, (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('page_size') !== '100') {
+      containerQueries.push(Object.fromEntries(url.searchParams))
+    }
+    return fulfillWorkloadFixture(route, { items: [], total: 0 })
+  })
+
+  try {
+    // F03: Multi-node +1 expands on Enter/Space, Tab enters node link, Esc closes & returns focus.
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    const moreBtn = page.locator('.workload-node-more').first()
+    await moreBtn.waitFor()
+    await moreBtn.focus()
+    await page.keyboard.press('Enter')
+    assert.equal(await moreBtn.getAttribute('aria-expanded'), 'true')
+    const popupLinks = page.locator('.workload-nodes-popup__list .workload-nodes-popup__item--link')
+    await popupLinks.first().waitFor({ state: 'visible' })
+    await page.keyboard.press('Tab')
+    const focusedFirstLink = await page.evaluate(() => Boolean(document.activeElement?.classList?.contains('workload-nodes-popup__item--link')))
+    assert.equal(focusedFirstLink, true)
+    await page.keyboard.press('Escape')
+    assert.equal(await moreBtn.getAttribute('aria-expanded'), 'false')
+    await page.locator('.workload-nodes-popup__list').waitFor({ state: 'hidden' })
+    const focusedTriggerAfterEsc = await page.evaluate(() => Boolean(document.activeElement?.classList?.contains('workload-node-more')))
+    assert.equal(focusedTriggerAfterEsc, true)
+
+    await page.keyboard.press('Space')
+    assert.equal(await moreBtn.getAttribute('aria-expanded'), 'true')
+    await popupLinks.first().waitFor({ state: 'visible' })
+    await page.keyboard.press('Escape')
+    assert.equal(await moreBtn.getAttribute('aria-expanded'), 'false')
+
+    // F05: Bookmark ?view=containers&status=closed&namespace=prod&q=npu clears status=closed while preserving other filters.
+    await page.goto(`${target}${basePath}workloads?view=containers&status=closed&namespace=prod&q=npu`, { waitUntil: 'networkidle' })
+    await waitUntil(() => !new URL(page.url()).searchParams.has('status'), 'Container view bookmark must strip status=closed from URL')
+    const cleanedUrl = new URL(page.url())
+    assert.equal(cleanedUrl.searchParams.get('view'), 'containers')
+    assert.equal(cleanedUrl.searchParams.get('namespace'), 'prod')
+    assert.equal(cleanedUrl.searchParams.get('q'), 'npu')
+    const lastContainerReq = containerQueries.at(-1)
+    assert.equal(lastContainerReq.status, undefined)
+    assert.equal(lastContainerReq.namespace, 'prod')
+    assert.equal(lastContainerReq.keyword, 'npu')
+
+    // Groups view preserves status=closed.
+    await page.goto(`${target}${basePath}workloads?view=groups&status=closed&namespace=prod`, { waitUntil: 'networkidle' })
+    const groupUrl = new URL(page.url())
+    assert.equal(groupUrl.searchParams.get('status'), 'closed')
+    assert.equal(groupQueries.at(-1).status, 'closed')
+  } finally {
+    await page.close()
+  }
+})
+
+test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs terminating hints, FilterPopover keyboard flow, and Container Namespace facet', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+
+  let oldRsCalls = 0
+  let ptjCalls = 0
+  const containerQueries = []
+  const redirectDetailPayload = {
+    summary: {
+      owner: { apiVersion: 'kubeflow.org/v1', kind: 'PyTorchJob', name: 'qwen-dup', uid: 'ptj-1' },
+      namespace: 'ml-prod',
+      status: 'success',
+      pods: 1,
+      readyPods: 1,
+      pendingPods: 0,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+      nodes: [{ uid: 'uid-n2', name: 'node-2' }],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    redirectUid: 'ptj-1',
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-1'], pendingPods: 0, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-1', name: 'qwen-dup-0', namespace: 'ml-prod', nodeName: 'node-2', nodeUid: 'uid-n2',
+      ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+      containers: [{ name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] }],
+    }],
+    cards: [{
+      deviceId: 'GPU-dup', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'Ascend', model: 'Ascend-910B2',
+      mode: 'template', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192',
+      podUids: ['pod-1'],
+    }],
+  }
+  const ascendMemOnlyPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'ascend-mem-only', uid: 'ascend-mem-only' },
+      namespace: 'npu',
+      status: 'pending',
+      pods: 1,
+      readyPods: 0,
+      pendingPods: 1,
+      abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-ascend-mem'], pendingPods: 1, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-ascend-mem', name: 'ascend-mem-only-0', namespace: 'npu', ready: false, pending: true, status: 'pending',
+      representativeContainer: 'worker', createTime: '2026-12-05T10:00:00Z',
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      scheduling: null,
+      containers: [{
+        name: 'worker', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+        request: { resources: [{ name: 'huawei.com/Ascend910B3-memory', kind: 'memory', value: '16384', unit: 'MiB' }] },
+      }],
+    }],
+    cards: [],
+  }
+  const terminatingUnboundPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'term-unbound', uid: 'term-unbound' },
+      namespace: 'gpu',
+      status: 'terminating',
+      pods: 1,
+      readyPods: 0,
+      pendingPods: 1,
+      abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-term'], pendingPods: 1, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-term', name: 'term-unbound-0', namespace: 'gpu', ready: false, pending: true, status: 'terminating',
+      representativeContainer: 'worker', createTime: '2026-12-05T10:00:00Z',
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      scheduling: null,
+      containers: [{
+        name: 'worker', kind: 'regular', status: 'terminating', allocationState: 'requested_unobserved', detailSupported: false,
+        request: { resources: [{ name: 'nvidia.com/gpu', kind: 'count', value: '1', unit: '' }] },
+      }],
+    }],
+    cards: [],
+  }
+  const amdUnboundPayload = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'amd-unbound', uid: 'amd-unbound' },
+      namespace: 'amd',
+      status: 'pending',
+      pods: 1,
+      readyPods: 0,
+      pendingPods: 1,
+      abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-amd'], pendingPods: 1, abnormalPods: 0 }],
+    pods: [{
+      podUid: 'pod-amd', name: 'amd-unbound-0', namespace: 'amd', ready: false, pending: true, status: 'pending',
+      representativeContainer: 'worker', createTime: '2026-12-05T10:00:00Z',
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      scheduling: null,
+      containers: [{
+        name: 'worker', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
+        request: { resources: [{ name: 'amd.com/gpu', kind: 'count', value: '1', unit: '' }] },
+      }],
+    }],
+    cards: [],
+  }
+  const multiCardPayload = {
+    summary: {
+      owner: { apiVersion: 'kubeflow.org/v1', kind: 'PyTorchJob', name: 'qwen-multi', uid: 'ptj-multi' },
+      namespace: 'ml-prod',
+      status: 'success',
+      pods: 2,
+      readyPods: 2,
+      pendingPods: 0,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 2, vgpuCount: 2, computeCores: 100, coresKnown: true, memoryMib: '16384' },
+      nodes: [{ uid: 'uid-n1', name: 'node-1' }, { uid: 'uid-n2', name: 'node-2' }],
+      createTime: '2026-12-05T10:00:00Z',
+    },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-m1', 'pod-m2'], pendingPods: 0, abnormalPods: 0 }],
+    pods: [
+      {
+        podUid: 'pod-m1', name: 'qwen-multi-0', namespace: 'ml-prod', nodeName: 'node-1', nodeUid: 'uid-n1',
+        ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+        containers: [{ name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] }],
+      },
+      {
+        podUid: 'pod-m2', name: 'qwen-multi-1', namespace: 'ml-prod', nodeName: 'node-2', nodeUid: 'uid-n2',
+        ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+        containers: [{ name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] }],
+      },
+    ],
+    cards: [
+      {
+        deviceId: 'GPU-dup', nodeUid: 'uid-n1', nodeName: 'node-1', vendor: 'Ascend', model: 'Ascend-910B2',
+        mode: 'template', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192', podUids: ['pod-m1'],
+      },
+      {
+        deviceId: 'GPU-dup', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'Ascend', model: 'Ascend-910B2',
+        mode: 'template', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192', podUids: ['pod-m2'],
+      },
+    ],
+  }
+
+  await page.route('**/api/v1/nodes', (route) => route.fulfill({
+    json: {
+      list: [
+        { name: 'node-1', uid: 'uid-n1', ip: '10.0.0.1', isSchedulable: true, isReady: true },
+        { name: 'node-2', uid: 'uid-n2', ip: '10.0.0.2', isSchedulable: true, isReady: true },
+      ],
+    },
+  }))
+  await page.route('**/api/v1/devices', (route) => route.fulfill({
+    json: {
+      list: [
+        { uuid: 'GPU-dup', nodeName: 'node-1', nodeUid: 'uid-n1', type: 'Ascend-910B2', vendor: 'Ascend', health: true },
+        { uuid: 'GPU-dup', nodeName: 'node-2', nodeUid: 'uid-n2', type: 'Ascend-910B2', vendor: 'Ascend', health: true },
+      ],
+    },
+  }))
+  await page.route(workloadGroupListPattern, (route) => route.fulfill({
+    json: {
+      items: [
+        workloadGroupFixture({
+          uid: 'old-rs-uid',
+          name: 'qwen-dup',
+          namespace: 'ml-prod',
+          nodes: [{ uid: 'uid-n1', name: 'node-1' }, { uid: 'uid-n2', name: 'node-2' }],
+        }),
+      ],
+      total: 1,
+      statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
+      namespaceCounts: { default: 1, stable: 1 },
+      nodeCounts: { 'node-1': 1, 'node-2': 1 },
+      deviceCounts: { 'GPU-dup': 1 },
+    },
+  }))
+  await page.route(workloadListPattern, (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('page_size') !== '100') {
+      containerQueries.push(Object.fromEntries(url.searchParams))
+    }
+    return fulfillWorkloadFixture(route, {
+      items: [
+        {
+          name: 'c-stable', appName: 'stable-app', podUid: 'p-stable', namespace: 'stable',
+          nodeName: 'node-1', nodeUid: 'uid-n1', status: 'success',
+          allocatedDevices: 1, allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 8192,
+          type: 'A100', vendor: 'NVIDIA', deviceIds: ['GPU-1'], devices: [{ id: 'GPU-1', allocatedMem: 8192 }],
+        },
+        {
+          name: 'c-work', appName: 'work-app', podUid: 'p-work', namespace: 'work',
+          nodeName: 'node-2', nodeUid: 'uid-n2', status: 'success',
+          allocatedDevices: 1, allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 8192,
+          type: 'A100', vendor: 'NVIDIA', deviceIds: ['GPU-2'], devices: [{ id: 'GPU-2', allocatedMem: 8192 }],
+        },
+      ],
+      total: 2,
+    })
+  })
+  await page.route('**/api/v1/workloads/old-rs-uid*', (route) => {
+    oldRsCalls += 1
+    return route.fulfill({ json: redirectDetailPayload })
+  })
+  await page.route('**/api/v1/workloads/ptj-1*', (route) => {
+    ptjCalls += 1
+    return route.fulfill({ json: { ...redirectDetailPayload, redirectUid: '' } })
+  })
+  await page.route('**/api/v1/workloads/ptj-multi*', (route) => route.fulfill({ json: multiCardPayload }))
+  await page.route('**/api/v1/workloads/ascend-mem-only*', (route) => route.fulfill({ json: ascendMemOnlyPayload }))
+  await page.route('**/api/v1/workloads/amd-unbound*', (route) => route.fulfill({ json: amdUnboundPayload }))
+  await page.route('**/api/v1/workloads/term-unbound*', (route) => route.fulfill({ json: terminatingUnboundPayload }))
+
+  try {
+    // Finding 1: Filtered workload click redirecting old-rs-uid -> ptj-1 preserves GPU selection & inspector with single fetch,
+    // and back/revisit to /workloads/old-rs-uid redirects cleanly to ptj-1 (never stuck on old-rs-uid).
+    await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup&nodeName=node-2`, { waitUntil: 'networkidle' })
+    await page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' }).click()
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1') && url.searchParams.get('deviceId') === 'GPU-dup' && url.searchParams.get('nodeUid') === 'uid-n2')
+    await page.locator('.workload-inspector .inspector-section--split').waitFor()
+    assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
+    assert.equal(oldRsCalls, 1)
+    assert.equal(ptjCalls, 0)
+
+    await page.goBack()
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads'))
+    await page.goto(`${target}${basePath}workloads/old-rs-uid?deviceId=GPU-dup&nodeUid=uid-n2`, { waitUntil: 'networkidle' })
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
+    await page.locator('.workload-inspector .inspector-section--split').waitFor()
+    assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
+    assert.equal(oldRsCalls, 2)
+    assert.equal(ptjCalls, 0)
+
+    // Edge-case 2: Navigating Back to an ambiguous deviceId route clears previous selectedId (no stale selection).
+    await page.goto(`${target}${basePath}workloads/ptj-multi?deviceId=GPU-dup`, { waitUntil: 'networkidle' })
+    assert.equal(await page.locator('.gpu-card.is-selected').count(), 0)
+    assert.equal(await page.locator('.workload-inspector').count(), 0)
+    await page.goto(`${target}${basePath}workloads/ptj-multi?deviceId=GPU-dup&nodeUid=uid-n2`, { waitUntil: 'networkidle' })
+    await page.locator('.workload-inspector .inspector-section--split').waitFor()
+    assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
+    assert.equal(await page.locator('.topology-node-box', { hasText: 'node-2' }).locator('.gpu-card.is-selected').count(), 1)
+    assert.equal(await page.locator('.topology-node-box', { hasText: 'node-1' }).locator('.gpu-card.is-selected').count(), 0)
+    await page.goBack()
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-multi') && !url.searchParams.has('nodeUid'))
+    await page.locator('.topology-canvas').waitFor()
+    assert.equal(await page.locator('.gpu-card.is-selected').count(), 0)
+    assert.equal(await page.locator('.workload-inspector').count(), 0)
+
+    // Finding 2: Memory-only Ascend & active unbound amd.com/gpu pending Pods show scheduling.resourceNames hint; terminating nvidia.com/gpu unbound Pod does NOT.
+    await page.goto(`${target}${basePath}workloads/ascend-mem-only`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    await page.locator('.workload-inspector .inspector-alert__note').waitFor()
+    assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
+    await page.locator('.topology-pod', { hasText: 'ascend-mem-only-0' }).click()
+    assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
+
+    await page.goto(`${target}${basePath}workloads/amd-unbound`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-root').click()
+    await page.locator('.workload-inspector .inspector-alert__note').waitFor()
+    assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
+    await page.locator('.topology-pod', { hasText: 'amd-unbound-0' }).click()
+    assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
+
+    await page.goto(`${target}${basePath}workloads/term-unbound`, { waitUntil: 'networkidle' })
+    const termPodCard = page.locator('.topology-pod', { hasText: 'term-unbound-0' })
+    await termPodCard.waitFor()
+    assert.equal((await termPodCard.locator('.topology-pod__sub').textContent()).trim(), 'Terminating')
+    assert.equal(await termPodCard.locator('.topology-pod__sub.is-pending').count(), 0)
+    assert.equal(await termPodCard.locator('.topology-pod__resource.is-warning').count(), 0)
+    assert.equal((await termPodCard.locator('.topology-pod__resource').textContent()).trim(), 'No accelerator')
+    await page.locator('.topology-root').click()
+    await page.locator('.workload-inspector .inspector-issue').waitFor()
+    assert.equal(await page.locator('.workload-inspector .inspector-alert__note').count(), 0)
+    await termPodCard.click()
+    await page.locator('.workload-inspector').waitFor()
+    assert.equal(await page.locator('.workload-inspector .inspector-alert').count(), 0)
+
+    // Finding 5 & Edge-case 1: /workloads?view=containers unions namespaceCounts (default, stable) with tableData namespaces (work).
+    await page.goto(`${target}${basePath}workloads?view=containers`, { waitUntil: 'networkidle' })
+    await page.locator('.workload-filters .filter-popover-trigger').click()
+    const wfPopover = page.locator('.filter-popover')
+    await wfPopover.waitFor()
+    await wfPopover.locator('.filter-rail-item', { hasText: 'Namespace' }).click()
+    await wfPopover.getByRole('option', { name: /^default\b/ }).waitFor()
+    await wfPopover.getByRole('option', { name: /^stable\b/ }).waitFor()
+    const workOpt = wfPopover.getByRole('option', { name: 'work', exact: true })
+    await workOpt.waitFor()
+    await workOpt.click()
+    await waitUntil(() => new URL(page.url()).searchParams.get('namespace') === 'work', 'Container view must allow filtering by table-derived work namespace')
+    await waitUntil(() => containerQueries.some((query) => query.namespace === 'work'), 'Expected a container list request with namespace=work')
+    const workQuery = containerQueries.findLast((query) => query.namespace === 'work')
+    assert.equal(workQuery.namespace, 'work')
+  } finally {
+    await page.close()
+  }
+
+  // Finding 4: FilterPopover keyboard flow on Accelerators (Enter -> focus inside dialog, Tab cycling past last option stays inside, Esc returns focus, ArrowDown+Enter filters).
+  const accelPage = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } })
+  await mockLocalSearchLists(accelPage)
+  try {
+    await accelPage.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
+    const trigger = accelPage.locator('.table-toolbar .filter-popover-trigger')
+    await trigger.focus()
+    await accelPage.keyboard.press('Enter')
+    const dialog = accelPage.locator('[role="dialog"].filter-popover')
+    await dialog.waitFor({ state: 'visible' })
+    await waitUntil(() => accelPage.evaluate(() => Boolean(document.querySelector('[role="dialog"].filter-popover')?.contains(document.activeElement))), 'Focus must move inside FilterPopover dialog')
+    const focusableCount = await dialog.locator('button:not([disabled]), input:not([disabled])').count()
+    for (let step = 0; step < focusableCount + 2; step += 1) {
+      await accelPage.keyboard.press('Tab')
+      const tabInsideDialog = await accelPage.evaluate(() => Boolean(document.querySelector('[role="dialog"].filter-popover')?.contains(document.activeElement)))
+      assert.equal(tabInsideDialog, true, `Tab step ${step} must keep focus inside FilterPopover dialog`)
+    }
+    await accelPage.keyboard.press('Shift+Tab')
+    const shiftTabInsideDialog = await accelPage.evaluate(() => Boolean(document.querySelector('[role="dialog"].filter-popover')?.contains(document.activeElement)))
+    assert.equal(shiftTabInsideDialog, true)
+    await accelPage.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    const focusReturned = await accelPage.evaluate(() => Boolean(document.activeElement?.classList?.contains('filter-popover-trigger')))
+    assert.equal(focusReturned, true)
+
+    await accelPage.keyboard.press('Enter')
+    await dialog.waitFor({ state: 'visible' })
+    const searchInput = dialog.locator('.filter-popover__search-input')
+    await searchInput.fill('a100')
+    await accelPage.keyboard.press('ArrowDown')
+    await accelPage.keyboard.press('Enter')
+    await waitUntil(() => new URL(accelPage.url()).searchParams.get('type') === 'NVIDIA-A100-SXM4-80GB', 'ArrowDown + Enter must filter accelerators to NVIDIA-A100-SXM4-80GB')
+    assert.equal(await accelPage.locator('.accelerator-table tbody tr').count(), 1)
+
+    // F03 live regression: immediately reopen after Esc (0ms and 150ms gaps) must keep focus on search input,
+    // keep ArrowDown working, and allow Esc to close back to the trigger.
+    for (const gapMs of [0, 150]) {
+      await accelPage.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+      assert.equal(await accelPage.evaluate(() => Boolean(document.activeElement?.classList?.contains('filter-popover-trigger'))), true)
+      if (gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs))
+      await accelPage.keyboard.press('Enter')
+      await dialog.waitFor({ state: 'visible' })
+      // Wait beyond TDesign's 200ms transition to ensure focus does not drop to document.body.
+      await new Promise((resolve) => setTimeout(resolve, 260))
+      const afterReopen = await accelPage.evaluate(() => ({
+        tag: document.activeElement?.tagName,
+        isSearch: Boolean(document.activeElement?.classList?.contains('filter-popover__search-input')),
+      }))
+      assert.equal(afterReopen.isSearch, true, `gapMs=${gapMs}: search input must hold focus after quick reopen, got ${JSON.stringify(afterReopen)}`)
+      await accelPage.keyboard.press('ArrowDown')
+      const highlighted = await accelPage.evaluate(() => document.activeElement?.getAttribute('aria-activedescendant'))
+      assert.ok(highlighted, `gapMs=${gapMs}: ArrowDown must highlight an option after quick reopen`)
+    }
+    await accelPage.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    assert.equal(await accelPage.evaluate(() => Boolean(document.activeElement?.classList?.contains('filter-popover-trigger'))), true)
+  } finally {
+    await accelPage.close()
+  }
+
+  // F03 live regression: Tab through a long overflowing option list at 1280x800 must scroll every focused option into view,
+  // and quick reopen after selecting a namespace + Esc (0ms / 150ms) must hold focus on the search input.
+  const scrollPage = await browser.newPage({ locale: 'en-US', viewport: { width: 1280, height: 800 } })
+  const manyNamespaces = Array.from({ length: 18 }, (_, i) => `ns-${String(i + 1).padStart(2, '0')}`)
+  await scrollPage.route('**/api/v1/workloads**', (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/api/v1/workloads')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          items: manyNamespaces.slice(0, 10).map((ns, i) => ({
+            owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: `app-${i}`, uid: `uid-${i}` },
+            namespace: ns,
+            status: 'success',
+            pods: 1,
+            readyPods: 1,
+            pendingPods: 0,
+            abnormalPods: 0,
+            allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+            nodes: [{ uid: 'node-1', name: 'gpu-node-01' }],
+          })),
+          total: manyNamespaces.length,
+          statusCounts: { all: manyNamespaces.length, success: manyNamespaces.length },
+          namespaceCounts: Object.fromEntries(manyNamespaces.map((ns) => [ns, 1])),
+        }),
+      })
+    }
+    return route.continue()
+  })
+  try {
+    await scrollPage.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    const trigger = scrollPage.locator('.workload-filters .filter-popover-trigger')
+    await trigger.focus()
+    await scrollPage.keyboard.press('Enter')
+    const dialog = scrollPage.locator('[role="dialog"].filter-popover')
+    await dialog.waitFor({ state: 'visible' })
+    await waitUntil(() => scrollPage.evaluate(() => Boolean(document.activeElement?.classList?.contains('filter-popover__search-input'))), 'Search input must receive focus')
+    const optionCount = await dialog.locator('[role="option"]').count()
+    assert.ok(optionCount >= 18, `Expected >= 18 namespace options to force overflow, got ${optionCount}`)
+    const totalFocusables = await dialog.locator('button:not([disabled]), input:not([disabled])').count()
+    let scrolledCount = 0
+    for (let step = 0; step < totalFocusables + 2; step += 1) {
+      await scrollPage.keyboard.press('Tab')
+      const state = await scrollPage.evaluate(() => {
+        const active = document.activeElement
+        const list = document.querySelector('.filter-popover__options')
+        if (!active || !list || active.getAttribute('role') !== 'option') return { isOption: false }
+        const itemRect = active.getBoundingClientRect()
+        const listRect = list.getBoundingClientRect()
+        return {
+          isOption: true,
+          text: active.textContent?.trim(),
+          scrollTop: list.scrollTop,
+          visible: itemRect.top >= listRect.top - 1 && itemRect.bottom <= listRect.bottom + 1,
+          itemTop: itemRect.top,
+          itemBottom: itemRect.bottom,
+          listTop: listRect.top,
+          listBottom: listRect.bottom,
+        }
+      })
+      if (state.isOption) {
+        assert.equal(state.visible, true, `Tab step ${step} option must be scrolled into view: ${JSON.stringify(state)}`)
+        if (state.scrollTop > 0) scrolledCount += 1
+      }
+    }
+    assert.ok(scrolledCount > 0, 'Expected overflowing option list to scroll while Tabbing through 18 namespaces')
+
+    // Close and reopen cleanly, then select ns-01 via keyboard, Esc, and immediately reopen on /workloads (0ms and 150ms gaps).
+    await scrollPage.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    await scrollPage.keyboard.press('Enter')
+    await dialog.waitFor({ state: 'visible' })
+    await waitUntil(() => scrollPage.evaluate(() => Boolean(document.activeElement?.classList?.contains('filter-popover__search-input'))), 'Search input must focus on reopen')
+    await scrollPage.keyboard.press('ArrowDown')
+    await scrollPage.keyboard.press('ArrowDown')
+    await scrollPage.keyboard.press('Enter')
+    await waitUntil(() => new URL(scrollPage.url()).searchParams.get('namespace') === 'ns-01', 'Namespace filter ns-01 must apply')
+    for (const gapMs of [0, 150]) {
+      await scrollPage.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+      if (gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs))
+      await scrollPage.keyboard.press('Enter')
+      await dialog.waitFor({ state: 'visible' })
+      await new Promise((resolve) => setTimeout(resolve, 260))
+      const afterReopen = await scrollPage.evaluate(() => ({
+        tag: document.activeElement?.tagName,
+        isSearch: Boolean(document.activeElement?.classList?.contains('filter-popover__search-input')),
+      }))
+      assert.equal(afterReopen.isSearch, true, `workloads gapMs=${gapMs}: search input must hold focus after quick reopen, got ${JSON.stringify(afterReopen)}`)
+      await scrollPage.keyboard.press('ArrowDown')
+      assert.ok(await scrollPage.evaluate(() => document.activeElement?.getAttribute('aria-activedescendant')))
+    }
+    await scrollPage.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+  } finally {
+    await scrollPage.close()
+  }
+})
+
+test('PR #400 regressions: refresh clears stale pod dimming, navigation closes scheduling drawer, and FilterPopover ignores IME Enter', async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
+
+  let dropSelectedPod = false
+  const makeDetailA = () => ({
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'svc-a', uid: 'dep-a' },
+      namespace: 'prod',
+      status: 'success',
+      pods: dropSelectedPod ? 1 : 2,
+      readyPods: dropSelectedPod ? 1 : 2,
+      pendingPods: 0,
+      abnormalPods: 0,
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+      nodes: [{ uid: 'n1', name: 'node-1' }],
+    },
+    groups: [{
+      key: 'rs-a',
+      kind: 'revision',
+      name: 'rs-a',
+      newest: true,
+      podUids: dropSelectedPod ? ['pod-keep'] : ['pod-keep', 'pod-drop'],
+    }],
+    pods: [
+      {
+        podUid: 'pod-keep', name: 'svc-a-keep', namespace: 'prod', nodeUid: 'n1', nodeName: 'node-1',
+        ready: true, pending: false, status: 'success', representativeContainer: 'app',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
+        containers: [{ name: 'app', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-a0', allocatedMem: 8192 }] }],
+      },
+      ...(dropSelectedPod ? [] : [{
+        podUid: 'pod-drop', name: 'svc-a-drop', namespace: 'prod', nodeUid: 'n1', nodeName: 'node-1',
+        ready: true, pending: false, status: 'success', representativeContainer: 'app',
+        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        containers: [{ name: 'app', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false }],
+      }]),
+    ],
+    cards: [
+      {
+        deviceId: 'GPU-a0', nodeUid: 'n1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'A100',
+        mode: 'hami-core', memoryMib: '8192', memoryTotalMib: '81920', cardMemoryMib: '8192',
+        otherWorkloadCount: 0, otherWorkloadCountComplete: true, cardMemoryComplete: true, podUids: ['pod-keep'],
+      },
+    ],
+  })
+  const detailB = {
+    summary: {
+      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'svc-b', uid: 'dep-b' },
+      namespace: 'prod',
+      status: 'pending',
+      pods: 1,
+      readyPods: 0,
+      pendingPods: 1,
+      abnormalPods: 0,
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      nodes: [],
+    },
+    groups: [{ key: 'rs-b', kind: 'revision', name: 'rs-b', newest: true, podUids: ['pod-b-pend'], pendingPods: 1 }],
+    pods: [{
+      podUid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod',
+      ready: false, pending: true, status: 'pending', representativeContainer: 'trainer',
+      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      scheduling: { uid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod', stage: 'unschedulable', schedulerName: 'hami-scheduler' },
+      containers: [{ name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false }],
+    }],
+    cards: [],
+  }
+
+  await page.route(workloadGroupListPattern, (route) => route.fulfill({
+    json: {
+      items: [
+        workloadGroupFixture({ uid: 'dep-a', name: 'svc-a', namespace: 'prod' }),
+        workloadGroupFixture({ uid: 'dep-b', name: 'svc-b', namespace: 'prod', status: 'pending' }),
+      ],
+      total: 2,
+      statusCounts: { all: 2, success: 1, pending: 1, waiting: 0, abnormal: 0, closed: 0 },
+      namespaceCounts: { prod: 2, staging: 1 },
+      nodeCounts: { 'node-1': 1 },
+      deviceCounts: { 'GPU-a0': 1 },
+      namespaceAllocations: [{ namespace: 'prod', workloads: 2, memoryMib: '8192', computeCores: 50, coresKnown: true }],
+      clusterCapacity: { memoryMib: '81920', computeCores: 100 },
+    },
+  }))
+  await page.route('**/api/v1/workloads/dep-a*', (route) => route.fulfill({ json: makeDetailA() }))
+  await page.route('**/api/v1/workloads/dep-b*', (route) => route.fulfill({ json: detailB }))
+  await page.route('**/api/v1/scheduling/pods/prod/svc-b-pend-0*', (route) => route.fulfill({
+    json: {
+      pod: {
+        uid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod', stage: 'unschedulable', schedulerName: 'hami-scheduler',
+        condition: { status: 'False', reason: 'Unschedulable', message: 'Insufficient nvidia.com/gpu' },
+      },
+      eventStatus: 'empty',
+      events: [],
+      eventsIncomplete: false,
+    },
+  }))
+
+  try {
+    // 1. IME composition Enter inside FilterPopover must NOT select an option; regular Enter must.
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.locator('.workload-filters .filter-popover-trigger').click()
+    const popover = page.locator('[role="dialog"].filter-popover')
+    await popover.waitFor({ state: 'visible' })
+    await popover.locator('.filter-rail-item', { hasText: 'Namespace' }).click()
+    const searchInput = popover.locator('.filter-popover__search-input')
+    await searchInput.fill('stag')
+    await searchInput.evaluate((el) => {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }))
+      const legacyEvent = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      Object.defineProperty(legacyEvent, 'keyCode', { value: 229 })
+      el.dispatchEvent(legacyEvent)
+    })
+    assert.equal(new URL(page.url()).searchParams.get('namespace'), null, 'IME Enter must not select filter option')
+    await searchInput.press('Enter')
+    await waitUntil(() => new URL(page.url()).searchParams.get('namespace') === 'staging', 'Regular Enter must select matching filter option')
+    await page.keyboard.press('Escape')
+
+    // 2. Refresh removing selected Pod must clear topology dimming (no stale selectedId dimming).
+    await page.goto(`${target}${basePath}workloads/dep-a`, { waitUntil: 'networkidle' })
+    await page.locator('.topology-pod', { hasText: 'svc-a-drop' }).click()
+    await page.locator('.workload-inspector').waitFor()
+    assert.ok(await page.locator('.topology-canvas .is-dimmed').count() > 0)
+    dropSelectedPod = true
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await waitUntil(async() => await page.locator('.topology-pod', { hasText: 'svc-a-drop' }).count() === 0, 'Refresh did not remove deleted pod')
+    assert.equal(await page.locator('.topology-canvas .is-dimmed').count(), 0, 'Topology must not stay dimmed after selected pod disappears')
+    assert.equal(await page.locator('.workload-inspector').count(), 0)
+
+    // 3. Navigating Back to workload A closes workload B's SchedulingDrawer on the reused WorkloadDetail instance.
+    await page.evaluate(() => {
+      const app = document.querySelector('#app')?.__vue_app__
+      return app?.config?.globalProperties?.$router?.push('/workloads/dep-b')
+    })
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/dep-b'))
+    await page.locator('.topology-pod', { hasText: 'svc-b-pend-0' }).click()
+    await page.locator('.workload-inspector').getByRole('button', { name: 'Check scheduling', exact: true }).click()
+    const drawer = page.getByRole('dialog')
+    await drawer.waitFor({ state: 'visible' })
+    await drawer.getByText('No events found. They may not have been recorded yet or may have expired.').waitFor()
+    await page.goBack()
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/dep-a'))
+    await drawer.waitFor({ state: 'hidden' })
+    await page.locator('.topology-pod', { hasText: 'svc-a-keep' }).waitFor({ state: 'visible' })
   } finally {
     await page.close()
   }

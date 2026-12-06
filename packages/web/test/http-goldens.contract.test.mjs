@@ -7,6 +7,8 @@ import { parseDeviceSplitPage } from '../src/components/device-split.mjs';
 import { readOverviewInventory } from '../src/api/overview-inventory.mjs';
 import { classifyDetailPayload } from '../src/hooks/detail-resource-state.mjs';
 import { REQUEST_STATUS } from '../src/hooks/request-state.mjs';
+import { readClusterCapacity } from '../src/views/workloads/workload-group-display.mjs';
+import { buildTopologyGraph } from '../src/views/workloads/workload-topology.mjs';
 
 const goldensDir = resolve(new URL('../../../test/contracts/http-goldens', import.meta.url).pathname);
 
@@ -52,4 +54,27 @@ test('frontend contract parsers match serialized Kratos HTTP JSON goldens', () =
   const workloadsEmpty = loadGolden('api-v1-containers-empty.json');
   const emptyPage = parseDeviceSplitPage(workloadsEmpty, 100);
   assert.deepEqual(emptyPage, { items: [], totalContainers: 0, truncated: false });
+
+  const workloadGroups = loadGolden('api-v1-workloads.json');
+  assert.equal(workloadGroups.total, 3);
+  assert.equal(workloadGroups.items.length, 3);
+  assert.equal(workloadGroups.statusCounts.pending, 1);
+  assert.equal(workloadGroups.statusCounts.success, 2);
+  assert.deepEqual(readClusterCapacity(workloadGroups), { memoryGiB: 80, compute: 1 });
+
+  const workloadDetail = loadGolden('api-v1-workload-detail.json');
+  assert.equal(
+    classifyDetailPayload(workloadDetail.summary, {
+      identityKeys: ['namespace'],
+      expectedIdentity: { namespace: 'default' },
+    }),
+    REQUEST_STATUS.READY,
+  );
+  const graph = buildTopologyGraph(workloadDetail);
+  assert.equal(graph.root.owner.uid, 'deploy-golden-vllm');
+  assert.equal(graph.groups.length, 1);
+  assert.equal(graph.groups[0].readyCount, 1);
+  assert.equal(graph.cards.length, 1);
+  assert.equal(graph.cards[0].coTenancy.state, 'shared');
+  assert.equal(graph.cards[0].coTenancy.count, 1);
 });

@@ -49,10 +49,30 @@ test('createApiClient encodes path segments, validates required params, and forw
   await client.getNode('node/a b', { signal: controller.signal });
   assert.equal(seen[1].url, '/gpu-ui/api/v1/nodes/node%2Fa%20b');
 
+  await client.listWorkloadGroups({
+    status: 'abnormal',
+    namespace: 'serving',
+    nodeName: 'node-1',
+    nodeUid: 'node-uid-1',
+    deviceId: 'GPU-1',
+    keyword: 'vllm',
+    sort: 'memory',
+    page: 2,
+    pageSize: 20,
+  }, { signal: controller.signal });
+  assert.equal(
+    seen[2].url,
+    '/gpu-ui/api/v1/workloads?status=abnormal&namespace=serving&node_name=node-1&node_uid=node-uid-1&device_id=GPU-1&keyword=vllm&sort=memory&page=2&page_size=20',
+  );
+
+  await client.getWorkloadGroup('deploy/1', { deviceId: 'GPU-1', nodeUid: 'node-uid-1', signal: controller.signal });
+  assert.equal(seen[3].url, '/gpu-ui/api/v1/workloads/deploy%2F1?device_id=GPU-1&node_uid=node-uid-1');
+
   await assert.rejects(() => client.getNode(' '), TypeError);
   await assert.rejects(() => client.listNodeContainers('uid-1', ''), TypeError);
   await assert.rejects(() => client.getDevice(''), TypeError);
   await assert.rejects(() => client.getContainer('', 'ctr'), TypeError);
+  await assert.rejects(() => client.getWorkloadGroup(' '), TypeError);
   await assert.rejects(() => client.getSchedulingPod('ns', 'pod', ' '), TypeError);
   await assert.rejects(() => client.getTelemetryTrends({}), TypeError);
 });
@@ -93,6 +113,8 @@ test('createApiClient parses every frozen /api/v1 HTTP golden payload cleanly', 
     ['/api/v1/containers/pod-uid-1/trainer', { status: 200, file: 'api-v1-container-detail.json' }],
     ['/api/v1/scheduling/pods/default/train-job-0?uid=pod-uid-1', { status: 200, file: 'api-v1-scheduling-pod.json' }],
     ['/api/v1/device-config', { status: 200, file: 'api-v1-device-config.json' }],
+    ['/api/v1/workloads?page=1&page_size=10', { status: 200, file: 'api-v1-workloads.json' }],
+    ['/api/v1/workloads/deploy-golden-vllm', { status: 200, file: 'api-v1-workload-detail.json' }],
     ['/api/v1/about', { status: 200, file: 'api-v1-about.json' }],
   ]);
 
@@ -156,6 +178,16 @@ test('createApiClient parses every frozen /api/v1 HTTP golden payload cleanly', 
 
   const deviceConfig = await client.getDeviceConfig();
   assert.equal(deviceConfig.ascendModels[0].templates[0].computeShare, 25);
+
+  const workloads = await client.listWorkloadGroups({ page: 1, pageSize: 10 });
+  assert.equal(workloads.total, 3);
+  assert.equal(workloads.items[0].owner.uid, 'job-golden-eval');
+  assert.equal(workloads.items[0].scheduling.reasonCodes[0], 'CardInsufficientMemory');
+
+  const workloadDetail = await client.getWorkloadGroup('deploy-golden-vllm');
+  assert.equal(workloadDetail.summary.owner.uid, 'deploy-golden-vllm');
+  assert.equal(workloadDetail.pods[0].containers[0].devices[0].id, 'GPU-1');
+  assert.equal(workloadDetail.cards[0].otherWorkloadCount, 1);
 
   const about = await client.getAbout();
   assert.equal(about.hami.state, 'ok');

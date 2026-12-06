@@ -80,6 +80,11 @@ export const constantRoutes = [
         meta: { title: 'routes.tasks', icon: 'vgpu-task', noCache: true },
       },
       {
+        path: '/workloads/:uid',
+        component: () => import('@/views/workloads/WorkloadDetail.vue'),
+        name: 'workload-group-detail',
+      },
+      {
         path: '/workloads/:podUid/containers/:container',
         component: () => import('@/views/workloads/Detail.vue'),
         name: 'workload-detail',

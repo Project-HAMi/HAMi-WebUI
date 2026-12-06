@@ -1,6 +1,6 @@
 <template>
   <page-header
-    :title="$t('task.workload')"
+    :title="$t('task.group.container')"
     :name="workloadDisplayName"
     :status="headerStatusDisplay.label"
   >
@@ -117,6 +117,12 @@
             </div>
           </div>
           <div class="basic-info-summary">
+            <div v-if="owningWorkloadLocation" class="summary-item">
+              <span class="summary-item-label">{{ $t('task.group.owningWorkload') }}</span>
+              <span class="summary-item-value summary-identity-value">
+                <RouterLink class="vgpu-resource-link" :to="owningWorkloadLocation">{{ owningWorkloadLabel }}</RouterLink>
+              </span>
+            </div>
             <div class="summary-item">
               <span class="summary-item-label">{{ $t('task.detail.podName') }}</span>
               <span class="summary-item-value summary-identity-value">{{ detail.appName || '--' }}</span>
@@ -297,6 +303,7 @@ import { buildTimeSeriesOptions } from '@/metrics/chart-presets.mjs';
 import { CHART_COLORS } from '@/metrics/chart-colors.mjs';
 import { useI18n } from 'vue-i18n';
 import { formatWorkloadName } from './workload-identity.mjs';
+import { buildWorkloadGroupLocation } from './workload-group-display.mjs';
 import WorkloadStatus from './WorkloadStatus.vue';
 import { getWorkloadStatus } from './workload-status.mjs';
 import DetailPageState from '@/components/DetailPageState.vue';
@@ -352,6 +359,16 @@ const workloadDisplayName = computed(() => (
     ? formatWorkloadName(detail.value)
     : requestedIdentity.value.name || '--'
 ));
+const owningWorkloadLocation = computed(() => (
+  detailStatus.value === REQUEST_STATUS.READY && detail.value?.owner?.uid
+    ? buildWorkloadGroupLocation({ owner: detail.value.owner })
+    : null
+));
+const owningWorkloadLabel = computed(() => {
+  const owner = detail.value?.owner;
+  if (!owner?.name) return '';
+  return owner.kind ? `${owner.kind} / ${owner.name}` : owner.name;
+});
 const nodeUid = ref('');
 const nodeDetailLocation = computed(() => buildNodeDetailLocation({
   uid: nodeUid.value,

@@ -119,7 +119,7 @@ const inventoryState = useInventorySource(
   readResourceInventory,
 );
 const workloadState = useInventorySource(
-  (signal) => resourcesApi.listContainers({ page: 1, pageSize: 1 }, { signal }),
+  (signal) => resourcesApi.listWorkloadGroups({ page: 1, pageSize: 1 }, { signal }),
   readContainerSummary,
 );
 

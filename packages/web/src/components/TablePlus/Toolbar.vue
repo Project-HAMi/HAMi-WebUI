@@ -4,6 +4,7 @@
       <slot />
     </div>
     <div class="table-toolbar-right">
+      <slot name="actions" />
       <t-popup trigger="click" placement="bottom-right">
         <t-button size="medium" variant="outline" theme="default">
           <template #icon>
@@ -69,7 +70,7 @@ const innerValue = computed({
 <style scoped lang="scss">
 .table-toolbar {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
 }
@@ -93,17 +94,17 @@ const innerValue = computed({
   padding: 12px 14px;
 }
 
-:deep(.table-toolbar-left .t-input) {
+.table-toolbar-left :deep(.t-input) {
   height: 36px;
   font: var(--td-font-body-medium);
   border-radius: 6px !important;
   border-color: #e4ebf1 !important;
 }
 
-:deep(.table-toolbar-left .t-input:hover),
-:deep(.table-toolbar-left .t-select:hover .t-input),
-:deep(.table-toolbar-left .t-input--focused),
-:deep(.table-toolbar-left .t-is-focused .t-input) {
+.table-toolbar-left :deep(.t-input:hover),
+.table-toolbar-left :deep(.t-select:hover .t-input),
+.table-toolbar-left :deep(.t-input--focused),
+.table-toolbar-left :deep(.t-is-focused .t-input) {
   border-color: #2563eb !important;
   box-shadow: none !important;
 }
@@ -123,13 +124,19 @@ const innerValue = computed({
   }
 }
 
-:deep(.table-toolbar .t-button) {
+.table-toolbar :deep(.t-button) {
   height: 36px;
   border-radius: 6px;
+  border-color: #e4ebf1;
   font: var(--td-font-body-medium);
+
+  &:not(:disabled):hover {
+    border-color: var(--td-brand-color, #2563eb);
+    color: var(--td-brand-color, #2563eb);
+  }
 }
 
-:deep(.table-toolbar-right .t-button) {
+.table-toolbar-right :deep(.t-button) {
   width: 38px;
   min-width: 38px;
   padding-left: 0;

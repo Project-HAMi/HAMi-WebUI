@@ -216,6 +216,33 @@ export function createApiClient({
       );
     },
 
+    async listWorkloadGroups(query = {}, options = {}) {
+      return requestJson('workloads', {
+        query: {
+          status: query.status,
+          namespace: query.namespace,
+          node_name: query.nodeName,
+          node_uid: query.nodeUid,
+          device_id: query.deviceId,
+          keyword: query.keyword,
+          sort: query.sort,
+          page: query.page,
+          page_size: query.pageSize,
+        },
+        signal: options.signal,
+      });
+    },
+
+    async getWorkloadGroup(uid, options = {}) {
+      return requestJson(`workloads/${requireSegment('uid', uid)}`, {
+        query: {
+          device_id: options.deviceId,
+          node_uid: options.nodeUid,
+        },
+        signal: options.signal,
+      });
+    },
+
     async getSchedulingPod(namespace, name, uid, options = {}) {
       return requestJson(
         `scheduling/pods/${requireSegment('namespace', namespace)}/${requireSegment('name', name)}`,

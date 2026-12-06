@@ -59,7 +59,7 @@ test('two instances of one card in one request are two parts, both current', () 
   assert.equal(new Set(split.holders.map((holder) => holder.key)).size, 2);
 });
 
-test('overlapping or unregistered placements are drawn where they are, not repacked', () => {
+test('overlapping or unregistered placements are drawn where they are, not repacked, and suppress fits', () => {
   const split = buildDeviceSplit({
     device: a100,
     containers: [
@@ -73,6 +73,29 @@ test('overlapping or unregistered placements are drawn where they are, not repac
   assert.deepEqual(split.blocks.map(({ placement, lane }) => [placement.start, lane]), [[0, 0], [2, 1], [9, 0]]);
   assert.equal(split.beyondRegistered, true);
   assert.equal(split.slots, 10);
+  assert.equal(split.fits, undefined);
+  assert.ok(split.cells.filter((cell) => cell.state !== 'used').every((cell) => cell.state === 'unknown'));
+
+  const overlapOnly = buildDeviceSplit({
+    device: a100,
+    containers: [
+      container('p1', 'a', [mig('GPU-A', '3g.20gb', 0, 4)]),
+      container('p2', 'b', [mig('GPU-A', '1g.5gb', 1, 1)]),
+    ],
+  });
+  assert.equal(overlapOnly.overlapping, true);
+  assert.equal(overlapOnly.beyondRegistered, false);
+  assert.equal(overlapOnly.fits, undefined);
+  assert.ok(overlapOnly.cells.slice(4).every((cell) => cell.state === 'unknown'));
+
+  const beyondOnly = buildDeviceSplit({
+    device: a100,
+    containers: [container('p1', 'a', [mig('GPU-A', '1g.5gb', 8, 1)])],
+  });
+  assert.equal(beyondOnly.overlapping, false);
+  assert.equal(beyondOnly.beyondRegistered, true);
+  assert.equal(beyondOnly.fits, undefined);
+  assert.ok(beyondOnly.cells.slice(0, 8).every((cell) => cell.state === 'unknown'));
 });
 
 test('a MIG card without registered profiles cannot tell open slices from stranded ones', () => {
@@ -244,4 +267,27 @@ test('init reservations or incomplete node occupancy prevent advertising open MI
   assert.equal(sharedInitOnly.kind, 'shared');
   assert.equal(sharedInitOnly.holders.length, 0);
   assert.equal(sharedInitOnly.incomplete, true);
+});
+
+test('highlight.podUids marks all matching member pods as current', () => {
+  const split = buildDeviceSplit({
+    device: { uuid: 'GPU-C', mode: 'hami-core', memoryTotal: 24000, coreTotal: 100 },
+    containers: [
+      container('p1', 'worker-a', [{ id: 'GPU-C', allocationShape: 'soft', allocatedMem: 4000, allocatedCores: 25 }]),
+      container('p2', 'worker-b', [{ id: 'GPU-C', allocationShape: 'soft', allocatedMem: 4000, allocatedCores: 25 }]),
+      container('neighbor', 'other', [{ id: 'GPU-C', allocationShape: 'soft', allocatedMem: 4000, allocatedCores: 25 }]),
+    ],
+    highlight: { podUids: ['p1', 'p2'] },
+  });
+  assert.equal(split.holders.find((holder) => holder.workload.podUid === 'p1')?.current, true);
+  assert.equal(split.holders.find((holder) => holder.workload.podUid === 'p2')?.current, true);
+  assert.equal(split.holders.find((holder) => holder.workload.podUid === 'neighbor')?.current, false);
+});
+
+test('collectHolders preserves owning workload metadata when provided', () => {
+  const owner = { apiVersion: 'apps/v1', kind: 'Deployment', name: 'llm-gateway', uid: 'dep-1' };
+  const [holder] = collectHolders({ uuid: 'GPU-C' }, [
+    { ...container('p1', 'gw', [{ id: 'GPU-C', allocationShape: 'soft', allocatedMem: 4096 }]), owner },
+  ]);
+  assert.deepEqual(holder.workload.owner, owner);
 });

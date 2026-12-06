@@ -351,6 +351,152 @@ export interface ContainerItem {
   allocationShapeReason: string;
   cpuLimitCores?: number;
   memoryLimitBytes?: string | number;
+  owner?: WorkloadOwner | null;
+}
+
+export interface WorkloadOwner {
+  apiVersion: string;
+  kind: string;
+  name: string;
+  uid: string;
+}
+
+export interface WorkloadNodeRef {
+  uid: string;
+  name: string;
+}
+
+export interface WorkloadNamespaceAllocation {
+  namespace: string;
+  workloads: number;
+  memoryMib: string | number;
+  computeCores: number;
+  coresKnown: boolean;
+  memoryKnown?: boolean;
+}
+
+export interface WorkloadClusterCapacity {
+  memoryMib?: string | number | null;
+  computeCores?: number | null;
+}
+
+export interface WorkloadAllocatedTotals {
+  hasAllocation: boolean;
+  cardCount: number;
+  vgpuCount: number;
+  computeCores?: number | null;
+  coresKnown: boolean;
+  memoryMib: string | number;
+}
+
+export interface WorkloadCardSummary {
+  deviceId: string;
+  nodeUid: string;
+  nodeName: string;
+  vendor: string;
+  model: string;
+  memoryMib: string | number;
+  podUids: string[];
+  mode: string;
+  memoryTotalMib: string | number;
+  cardMemoryMib: string | number;
+  otherWorkloadCount?: number | null;
+  otherWorkloadCountComplete?: boolean | null;
+  cardMemoryComplete?: boolean | null;
+}
+
+export interface WorkloadMemberGroup {
+  key: string;
+  kind: string;
+  name: string;
+  imageTag: string;
+  newest: boolean;
+  podUids: string[];
+  pendingPods: number;
+  abnormalPods: number;
+}
+
+export interface WorkloadPodContainer {
+  name: string;
+  kind: string;
+  image: string;
+  status: string;
+  statusDetail?: ContainerStatusDetail | null;
+  allocationState: string;
+  detailSupported: boolean;
+  request?: SchedulingContainerRequest | null;
+  devices: ContainerDeviceAllocation[];
+  allocatedMem: number;
+  allocatedCores: number;
+  allocatedCoresKnown?: boolean;
+}
+
+export interface WorkloadPodSummary {
+  podUid: string;
+  name: string;
+  namespace: string;
+  nodeName: string;
+  nodeUid: string;
+  ready: boolean;
+  pending: boolean;
+  status: string;
+  statusDetail?: ContainerStatusDetail | null;
+  representativeContainer: string;
+  createTime: string;
+  allocated: WorkloadAllocatedTotals;
+  scheduling?: SchedulingPod | null;
+  containers: WorkloadPodContainer[];
+}
+
+export interface WorkloadGroupSummary {
+  owner: WorkloadOwner;
+  namespace: string;
+  status: string;
+  pods: number;
+  readyPods: number;
+  pendingPods: number;
+  abnormalPods: number;
+  allocated: WorkloadAllocatedTotals;
+  nodes: WorkloadNodeRef[];
+  resolutionNote: string;
+  statusDetail?: ContainerStatusDetail | null;
+  scheduling?: SchedulingPod | null;
+  scopedAllocated?: WorkloadAllocatedTotals | null;
+  representativePodUid: string;
+  representativeContainer: string;
+  source?: WorkloadOwner | null;
+  createTime: string;
+}
+
+export interface ListWorkloadGroupsQuery {
+  status?: string;
+  namespace?: string;
+  nodeName?: string;
+  nodeUid?: string;
+  deviceId?: string;
+  keyword?: string;
+  sort?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface WorkloadGroupsReply {
+  items: WorkloadGroupSummary[];
+  total: number;
+  statusCounts: Record<string, number>;
+  namespaceCounts: Record<string, number>;
+  nodeCounts: Record<string, number>;
+  deviceCounts: Record<string, number>;
+  namespaceAllocations?: WorkloadNamespaceAllocation[];
+  clusterCapacity?: WorkloadClusterCapacity | null;
+}
+
+export interface WorkloadGroupDetailReply {
+  summary: WorkloadGroupSummary;
+  pods: WorkloadPodSummary[];
+  cards: WorkloadCardSummary[];
+  redirectUid: string;
+  groups: WorkloadMemberGroup[];
 }
 
 export interface NodeContainersReply {
@@ -550,6 +696,11 @@ export interface ApiClient {
     container: string,
     options?: RequestOptions & { deviceId?: string },
   ): Promise<ContainerItem>;
+  listWorkloadGroups(query?: ListWorkloadGroupsQuery, options?: RequestOptions): Promise<WorkloadGroupsReply>;
+  getWorkloadGroup(
+    uid: string,
+    options?: RequestOptions & { deviceId?: string; nodeUid?: string },
+  ): Promise<WorkloadGroupDetailReply>;
   getSchedulingPod(
     namespace: string,
     name: string,

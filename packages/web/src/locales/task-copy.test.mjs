@@ -22,3 +22,24 @@ test('interface copy calls GPU jobs workloads, not tasks', () => {
   assert.equal(zh.task.title, zh.routes.tasks);
   assert.equal(en.task.title, en.routes.tasks);
 });
+
+test('overview workload status help describes workload groups and topology uses vendor-neutral accelerator copy', () => {
+  assert.match(zh.dashboard.resourceSummary.workloadStatusHelp, /工作负载分组/);
+  assert.doesNotMatch(zh.dashboard.resourceSummary.workloadStatusHelp, /按容器统计/);
+  assert.match(en.dashboard.resourceSummary.workloadStatusHelp, /workload groups/i);
+  assert.doesNotMatch(en.dashboard.resourceSummary.workloadStatusHelp, /Counts containers/i);
+
+  assert.equal(en.task.group.cardsCount, '{count} card | {count} cards');
+  assert.equal(en.task.group.columnDevices, 'Accelerators in Use');
+  assert.equal(en.task.group.gpuCount, 'Accelerators');
+  assert.equal(zh.task.group.cardsCount, '{count} 卡');
+  assert.equal(zh.task.group.columnDevices, '占用的算力卡');
+  assert.equal(zh.task.group.gpuCount, '算力卡');
+  assert.equal(zh.task.group.deviceFilterLabel, '算力卡');
+  assert.equal(zh.task.group.noAllocation, '暂未分配算力卡');
+  assert.equal(zh.task.group.noGpu, '不占卡');
+  assert.equal(zh.task.group.statusPartial, '部分就绪');
+  assert.equal(zh.task.group.statusPartialRunning, '部分运行');
+  assert.equal(en.task.group.statusPartial, 'Partly ready');
+  assert.equal(en.task.group.statusPartialRunning, 'Partly running');
+});

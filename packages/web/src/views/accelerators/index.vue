@@ -30,30 +30,6 @@
             :options="healthOptions"
             :aria-label="$t('card.status')"
           />
-          <t-select
-            class="inventory-filter-select"
-            v-model="filters.type"
-            clearable
-            filterable
-            :filter="filterOption"
-            :popup-props="{ overlayClassName: 'select-option-label-popup', overlayInnerStyle: fitPopupToOptions }"
-            :placeholder="$t('card.allCardTypes')"
-            :options="cardTypeOptions"
-            @change="onTypeChange"
-          />
-          <t-select
-            class="inventory-filter-select"
-            v-model="filters.nodeName"
-            clearable
-            filterable
-            :popup-props="{ overlayClassName: 'select-option-label-popup', overlayInnerStyle: nodePopupStyle }"
-            :panel-bottom-content="shownNodeOptions.hidden ? renderMoreOptions(shownNodeOptions.hidden) : undefined"
-            :placeholder="$t('card.allNodes')"
-            :options="shownNodeOptions.options"
-            @search="showGivenOptions"
-            @input-change="(text) => (nodeSearch = text)"
-            @change="onNodeNameChange"
-          />
           <t-input
             v-model="filters.keyword"
             class="list-keyword-search inventory-filter-search"
@@ -65,8 +41,10 @@
               <search-icon aria-hidden="true" />
             </template>
           </t-input>
+          <FilterPopover :facets="filterFacets" @select="onFilterSelect" @clear="clearScopeFilters" />
         </div>
       </toolbar>
+      <ActiveFilterTags :tags="filterTags" @remove="removeScopeFilter" @clear="clearScopeFilters" />
       <stateful-table
         :status="tableStatus"
         :refreshing="tableRefreshing"
@@ -112,6 +90,8 @@ import VendorMark from '@/components/VendorMark.vue';
 import PreviewBar from '@/components/previewBar.vue';
 import SegmentedControl from '@/components/SegmentedControl/index.vue';
 import Toolbar from '@/components/TablePlus/Toolbar.vue';
+import FilterPopover from '@/components/TablePlus/FilterPopover.vue';
+import ActiveFilterTags from '@/components/TablePlus/ActiveFilterTags.vue';
 import TablePagination from '@/components/TablePlus/Pagination.vue';
 import StatefulTable from '@/components/TablePlus/StatefulTable.vue';
 import EllipsisText from '@/components/EllipsisText.vue';
@@ -122,9 +102,7 @@ import { roundToDecimal, getResourceColor } from '@/utils';
 import { useI18n } from 'vue-i18n';
 import useTableColumnVisibility from '@/hooks/useTableColumnVisibility';
 import { readQuery, sameQuery, writeQuery } from '@/hooks/route-filters.mjs';
-import { createOptionFilter, limitOptions, matchesKeywords, parseKeywords } from '@/utils/keyword-search.mjs';
-import { fitPopupToOptions } from '@/utils/select-popup.mjs';
-import SelectOptionLabel from '@/components/SelectOptionLabel.vue';
+import { matchesKeywords, parseKeywords } from '@/utils/keyword-search.mjs';
 import useLocalPagination from '@/hooks/useLocalPagination';
 import { physicalCardRankings } from './physical-card-rankings.mjs';
 import { computeAllocationPercent, memoryAllocationPercent } from './allocation-percent.mjs';
@@ -151,6 +129,16 @@ const filters = reactive({
   nodeName: undefined,
   type: parseTypeFromQuery(route.query.type),
 });
+// GPU type and node live in the filter popover and read back as removable tags.
+const filterTags = computed(() => [
+  filters.type && { key: 'type', label: t('card.model'), value: filters.type },
+  filters.nodeName && { key: 'nodeName', label: t('task.group.nodeFilterLabel'), value: filters.nodeName },
+].filter(Boolean));
+const removeScopeFilter = (key) => { filters[key] = undefined; };
+const clearScopeFilters = () => {
+  filters.type = undefined;
+  filters.nodeName = undefined;
+};
 const registeredNodes = ref([]);
 const optionsReady = computed(() => tableStatus.value === REQUEST_STATUS.READY);
 const rawNodes = computed(() => {
@@ -163,41 +151,47 @@ const rawNodes = computed(() => {
   return Array.from(models, ([name, types]) => ({ name, ip: ips.get(name), types: [...types] }));
 });
 const rawCardTypes = computed(() => [...new Set(tableData.value.map(row => row.type).filter(Boolean))].sort());
-const nodeOptions = computed(() => {
+const nodeFacetOptions = computed(() => {
   // When a card type is selected, only offer nodes that actually carry that type.
   const nodes = filters.type
     ? rawNodes.value.filter((node) => node.types.includes(filters.type))
     : rawNodes.value;
-  return [
-  // An empty value keeps "All" pickable without showing its label as typed text before a filter is chosen.
-    { label: t('card.allNodes'), value: '' },
-    ...nodes.map((node) => ({
-      label: node.name,
-      value: node.name,
-      content: () => <SelectOptionLabel label={node.name} hints={[node.ip]} {...cardCount(nodeCardCounts.value.get(node.name))} />,
-    })),
-  ];
+  return nodes.map((node) => ({
+    label: node.name,
+    value: node.name,
+    hints: [node.ip].filter(Boolean),
+    ...cardCount(nodeCardCounts.value.get(node.name)),
+  }));
 });
-const filterOption = createOptionFilter();
-const nodeIps = computed(() => new Map(rawNodes.value.map((node) => [node.name, node.ip])));
-// A fixed width keeps the popup steady while typing changes the matches.
-const nodePopupStyle = { width: '260px', maxWidth: 'calc(100vw - 24px)' };
-// Large clusters have thousands of candidates; render the first matches and filter the rest by typing.
-const nodeSearch = ref('');
-// An onSearch handler makes TDesign show these options as given. The text comes from
-// input-change instead, which is not debounced and is cleared when the popup closes.
-const showGivenOptions = () => {};
-const shownNodeOptions = computed(() => limitOptions(nodeOptions.value, nodeSearch.value, (name) => [nodeIps.value.get(name)]));
-const renderMoreOptions = (count) => () => <div class="select-more-hint">{t('common.moreOptionsHidden', { count })}</div>;
-const cardTypeOptions = computed(() => [
-  // An empty value keeps "All" pickable without showing its label as typed text before a filter is chosen.
-  { label: t('card.allCardTypes'), value: '' },
-  ...rawCardTypes.value.map((type) => ({
-    label: type,
-    value: type,
-    content: () => <SelectOptionLabel label={type} {...cardCount(typeCardCount.value(type))} />,
-  })),
+const cardTypeFacetOptions = computed(() => rawCardTypes.value.map((type) => ({
+  label: type,
+  value: type,
+  ...cardCount(typeCardCount.value(type)),
+})));
+const filterFacets = computed(() => [
+  {
+    key: 'type',
+    label: t('card.model'),
+    value: filters.type,
+    allLabel: t('card.allCardTypes'),
+    options: cardTypeFacetOptions.value,
+  },
+  {
+    key: 'nodeName',
+    label: t('task.group.nodeFilterLabel'),
+    value: filters.nodeName,
+    allLabel: t('card.allNodes'),
+    options: nodeFacetOptions.value,
+  },
 ]);
+const onFilterSelect = ({ key, value }) => {
+  filters[key] = value || undefined;
+  if (key === 'type') {
+    onTypeChange();
+    return;
+  }
+  onNodeNameChange();
+};
 
 let filterOptionsController = null;
 onUnmounted(() => {
