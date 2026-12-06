@@ -73,9 +73,11 @@ func frameworkLookupNote(ref biz.WorkloadOwnerRef) string {
 	return ""
 }
 
+type podOwnerLookup func(uid string) (biz.PodOwnerMeta, bool)
+
 // prewarmOwners resolves distinct climbable direct owners concurrently with bounded parallelism
 // so cold caches do not serialize hundreds of metadata GETs.
-func (s *WorkloadService) prewarmOwners(ctx context.Context, podOwners map[string]biz.PodOwnerMeta, podUIDs []string) {
+func (s *WorkloadService) prewarmOwners(ctx context.Context, lookup podOwnerLookup, podUIDs []string) {
 	if s.owners == nil || len(podUIDs) <= 1 {
 		return
 	}
@@ -87,7 +89,7 @@ func (s *WorkloadService) prewarmOwners(ctx context.Context, podOwners map[strin
 	seenOwner := make(map[string]struct{}, len(podUIDs))
 	tasks := make([]task, 0, len(podUIDs))
 	for _, uid := range podUIDs {
-		meta, ok := podOwners[uid]
+		meta, ok := lookup(uid)
 		if !ok || meta.Owner == nil || !s.owners.Supports(*meta.Owner) {
 			continue
 		}
@@ -116,7 +118,7 @@ func (s *WorkloadService) prewarmOwners(ctx context.Context, podOwners map[strin
 				if ctx.Err() != nil {
 					return
 				}
-				_ = s.resolveOwner(ctx, t.podUID, t.podName, t.namespace, podOwners)
+				_ = s.resolveOwner(ctx, t.podUID, t.podName, t.namespace, lookup)
 			}
 		}()
 	}
@@ -125,8 +127,8 @@ func (s *WorkloadService) prewarmOwners(ctx context.Context, podOwners map[strin
 
 // resolveOwner climbs from the Pod's controller to the workload root. A Job started by
 // a CronJob stays its own workload, one per run, and reports the CronJob as its source.
-func (s *WorkloadService) resolveOwner(ctx context.Context, podUID, podName, namespace string, podOwners map[string]biz.PodOwnerMeta) ownerChain {
-	meta, ok := podOwners[podUID]
+func (s *WorkloadService) resolveOwner(ctx context.Context, podUID, podName, namespace string, lookup podOwnerLookup) ownerChain {
+	meta, ok := lookup(podUID)
 	if !ok || meta.Owner == nil || meta.Owner.Kind == "" || meta.Owner.Name == "" {
 		if podName == "" && ok {
 			podName = meta.Name
@@ -148,7 +150,7 @@ func (s *WorkloadService) resolveOwner(ctx context.Context, podUID, podName, nam
 		}
 		if ownerIs(chain.root, "", "Pod") {
 			// LWS worker StatefulSets are owned by their leader Pod; resolve via Pod cache (0 API calls).
-			leader, found := podOwners[chain.root.UID]
+			leader, found := lookup(chain.root.UID)
 			if !found || leader.Owner == nil {
 				break
 			}

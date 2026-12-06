@@ -127,7 +127,7 @@ func TestMixedNodeHoldersAfterReplacement(t *testing.T) {
 			})
 			e, _ := repo.facts.Get(late.UID)
 			e.Facts.Metadata.ResourceVersion = "13"
-			repo.facts.PutWithRevision(e.Facts, func() bool { return true }, e.InputRevision, e.Assignment)
+			repo.facts.PutWithRevision(e.Facts, func() bool { return true }, e.InputRevision)
 			h, err := repo.NodeHolders(context.Background(), node.Name, string(node.UID))
 			if err != nil || len(h.Containers) != 1 || h.Containers[0].PodUID != string(late.UID) || len(h.UncertainDeviceIDs) != 1 {
 				t.Fatalf("expected only the late-bound container: %+v, %v", h, err)

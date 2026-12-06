@@ -123,7 +123,7 @@ func TestResourceSnapshotSourceCaptureContinuityLagAndDeleteGuard(t *testing.T) 
 	if !ok {
 		t.Fatal("missing pod entry")
 	}
-	if !repo.facts.PutWithRevision(entry.Facts, func() bool { return true }, "stale-input-rev", entry.Assignment) {
+	if !repo.facts.PutWithRevision(entry.Facts, func() bool { return true }, "stale-input-rev") {
 		t.Fatal("expected stale PutWithRevision to succeed")
 	}
 	cap2, err := source.Capture(context.Background())

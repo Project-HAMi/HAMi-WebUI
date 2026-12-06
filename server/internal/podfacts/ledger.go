@@ -39,17 +39,34 @@ func NewLedger() *Ledger {
 // guard for event updates and catalog replays, so neither restores old objects.
 func (l *Ledger) Put(f *Facts, current func() bool) bool { return l.PutWithRevision(f, current, "") }
 
-// PutWithRevision binds facts to the producer's exact dependency snapshot.
-// Readers may use this opaque local token to detect pending dependent replays.
-func (l *Ledger) PutWithRevision(f *Facts, current func() bool, revision string, assignment ...NodeAssignment) bool {
+// PutWithRevision binds facts to the producer's exact dependency snapshot while
+// preserving any stored NodeAssignment. Readers may use this opaque local token
+// to detect pending dependent replays.
+func (l *Ledger) PutWithRevision(f *Facts, current func() bool, revision string) bool {
+	committed, _ := l.put(f, current, revision, nil, nil)
+	return committed
+}
+
+// PutIfAssignmentUnchanged atomically commits facts only when current() holds
+// and the stored NodeAssignment for this Pod UID still equals expected. When
+// current() holds but the stored assignment has changed concurrently, it makes
+// no mutation and reports assignmentChanged=true so the caller can re-observe.
+func (l *Ledger) PutIfAssignmentUnchanged(f *Facts, current func() bool, revision string, expected, assignment NodeAssignment) (committed, assignmentChanged bool) {
+	return l.put(f, current, revision, &expected, &assignment)
+}
+
+func (l *Ledger) put(f *Facts, current func() bool, revision string, expected, assignment *NodeAssignment) (bool, bool) {
 	if f == nil || f.Metadata.UID == "" || current == nil {
-		return false
+		return false, false
 	}
-	copy := Clone(f)
+	copied := Clone(f)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !current() {
-		return false
+		return false, false
+	}
+	if expected != nil && !l.assignments[f.Metadata.UID].equal(*expected) {
+		return false, true
 	}
 	key := f.Metadata.Namespace + "/" + f.Metadata.Name
 	if previous := l.names[key]; previous != "" && previous != f.Metadata.UID {
@@ -61,17 +78,17 @@ func (l *Ledger) PutWithRevision(f *Facts, current func() bool, revision string,
 	// The scheduler keeps a release once observed for this UID. While
 	// terminating it preserves the cached reservation, including an init peak.
 	if previous := l.pods[f.Metadata.UID]; previous != nil && previous.hasInitReservation {
-		copy.hasInitReservation = true
-		if previous.InitUsageReleased || copy.Metadata.DeletionTimestamp != nil {
-			copy.InitUsageReleased = previous.InitUsageReleased
+		copied.hasInitReservation = true
+		if previous.InitUsageReleased || copied.Metadata.DeletionTimestamp != nil {
+			copied.InitUsageReleased = previous.InitUsageReleased
 		}
 	}
-	l.pods[f.Metadata.UID] = copy
+	l.pods[f.Metadata.UID] = copied
 	l.revisions[f.Metadata.UID] = revision
-	if len(assignment) > 0 {
-		l.assignments[f.Metadata.UID] = assignment[0]
+	if assignment != nil {
+		l.assignments[f.Metadata.UID] = *assignment
 	}
-	return true
+	return true, false
 }
 func (l *Ledger) Delete(uid types.UID) {
 	l.mu.Lock()

@@ -3,9 +3,12 @@ package podfacts
 import (
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -179,4 +182,100 @@ func TestPeakPreservesExactQuantities(t *testing.T) {
 	if got := EffectiveOccupancies(f)[0].Quantities["memory"].Value; got.Cmp(*quantity("5m")) != 0 {
 		t.Fatalf("rounded quantity %s", got.String())
 	}
+}
+
+func TestLedgerPutIfAssignmentUnchangedPreservesConcurrentNodeUID(t *testing.T) {
+	l := NewLedger()
+	p := fixture()
+	p.Spec.NodeName = "node-a"
+	f := extract(t, p, Evidence{Allocations: []AllocationSnapshot{allocationFixture(p)}}, Options{})
+	nodeOld := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-old", CreationTimestamp: metav1.NewTime(time.Unix(50, 0))}}
+
+	// Initial commit records node-old UID from zero assignment.
+	zero := l.NodeAssignment(p.UID)
+	withNodeOld, conflict := zero.Observe(p, nodeOld, []AllocationSnapshot{allocationFixture(p)})
+	if conflict || withNodeOld.UID != "node-old" {
+		t.Fatalf("observe node-old = (%+v, %v), want UID=node-old conflict=false", withNodeOld, conflict)
+	}
+	committed, changed := l.PutIfAssignmentUnchanged(f, func() bool { return true }, "rev-node-old", zero, withNodeOld)
+	if !committed || changed {
+		t.Fatalf("initial CAS commit = (%v, %v), want (true, false)", committed, changed)
+	}
+
+	// A stale caller that observed node==nil before node-old arrived must NOT clobber node-old.
+	staleNil, _ := zero.Observe(p, nil, []AllocationSnapshot{allocationFixture(p)})
+	committed, changed = l.PutIfAssignmentUnchanged(f, func() bool { return true }, "rev-missing", zero, staleNil)
+	if committed || !changed {
+		t.Fatalf("stale CAS commit = (%v, %v), want (false, true)", committed, changed)
+	}
+	if entry, ok := l.Get(p.UID); !ok || entry.Assignment.UID != "node-old" || entry.InputRevision != "rev-node-old" {
+		t.Fatalf("stale CAS mutated ledger: ok=%v assignment=%+v rev=%q", ok, entry.Assignment, entry.InputRevision)
+	}
+
+	// When current() is false, PutIfAssignmentUnchanged must report (false, false) so callers do not retry.
+	committed, changed = l.PutIfAssignmentUnchanged(f, func() bool { return false }, "rev-stale", zero, staleNil)
+	if committed || changed {
+		t.Fatalf("stale input commit = (%v, %v), want (false, false)", committed, changed)
+	}
+
+	// Retrying from the latest NodeAssignment preserves node-old and advances InputRevision.
+	latest := l.NodeAssignment(p.UID)
+	preserved, _ := latest.Observe(p, nil, []AllocationSnapshot{allocationFixture(p)})
+	committed, changed = l.PutIfAssignmentUnchanged(f, func() bool { return true }, "rev-missing", latest, preserved)
+	if !committed || changed {
+		t.Fatalf("retry CAS commit = (%v, %v), want (true, false)", committed, changed)
+	}
+	if entry, ok := l.Get(p.UID); !ok || entry.Assignment.UID != "node-old" || entry.InputRevision != "rev-missing" {
+		t.Fatalf("retry CAS lost UID or revision: ok=%v assignment=%+v rev=%q", ok, entry.Assignment, entry.InputRevision)
+	}
+
+	t.Run("concurrent_cas_never_drops_node_uid", func(t *testing.T) {
+		cl := NewLedger()
+		var observedNodeOld atomic.Bool
+		var droppedUID atomic.Bool
+		alloc := []AllocationSnapshot{allocationFixture(p)}
+
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			useNode := i%2 == 0
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 150; j++ {
+					for {
+						exp := cl.NodeAssignment(p.UID)
+						var n *corev1.Node
+						rev := "missing"
+						if useNode {
+							n = nodeOld
+							rev = "node-old"
+						}
+						next, _ := exp.Observe(p, n, alloc)
+						ok, retry := cl.PutIfAssignmentUnchanged(f, func() bool { return true }, rev, exp, next)
+						if ok {
+							if next.UID == "node-old" {
+								observedNodeOld.Store(true)
+							}
+							break
+						}
+						if !retry {
+							break
+						}
+					}
+					if observedNodeOld.Load() && cl.NodeAssignment(p.UID).UID != "node-old" {
+						droppedUID.Store(true)
+					}
+					_, _ = cl.Get(p.UID)
+					_ = cl.Snapshot()
+				}
+			}()
+		}
+		wg.Wait()
+		if !observedNodeOld.Load() {
+			t.Fatal("test never observed node-old")
+		}
+		if droppedUID.Load() || cl.NodeAssignment(p.UID).UID != "node-old" {
+			t.Fatalf("concurrent CAS dropped Node UID: final=%+v", cl.NodeAssignment(p.UID))
+		}
+	})
 }

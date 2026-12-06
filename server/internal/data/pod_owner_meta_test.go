@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-kratos/kratos/v2/log"
+	kratoserrors "github.com/go-kratos/kratos/v2/errors"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -965,4 +966,204 @@ func TestAscendEnpuModeWithNativeSidecarKeepsMemoryAndMarksCoresUnknown(t *testi
 		listReply.NamespaceAllocations[0].CoresKnown {
 		t.Fatalf("enpu namespace allocations = %+v, err=%v", listReply.GetNamespaceAllocations(), err)
 	}
+}
+
+func TestSameUIDAnnotationWithdrawalRemovesStaleWorkloadGroup(t *testing.T) {
+	ctx := context.Background()
+	n, p := coldAllocationObjects("NVIDIA")
+	// Keep GPU evidence purely in HAMi allocation annotations (no container GPU limit),
+	// so withdrawing the annotations must remove the Pod from both container and workload group views.
+	p.Spec.Containers[0].Resources.Limits = nil
+	p.Spec.Containers[0].Resources.Requests = nil
+	p.Status.Phase = corev1.PodRunning
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: p.Spec.Containers[0].Name, Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+
+	api, repo := startLedgerContractAPI(t, n, p)
+	initialList, err := api.ListWorkloadGroups(ctx, &pb.ListWorkloadGroupsRequest{})
+	if err != nil || initialList.Total != 1 || initialList.Items[0].Allocated.MemoryMib != 4096 {
+		t.Fatalf("initial ListWorkloadGroups = (%+v, %v), want 1 group with 4096 MiB", initialList, err)
+	}
+
+	withdrawn := p.DeepCopy()
+	withdrawn.ResourceVersion = "14"
+	withdrawn.Annotations = nil
+	if err := repo.podIndexer.Update(withdrawn); err != nil {
+		t.Fatal(err)
+	}
+	repo.onUpdatePod(p, withdrawn)
+	repo.onFactsPod(withdrawn)
+
+	if rows, err := repo.ListAll(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("ListAll after withdrawal = (%+v, %v), want empty", rows, err)
+	}
+	if holders, err := repo.NodeHolders(ctx, n.Name, string(n.UID)); err != nil || len(holders.Containers) != 0 || len(holders.Reservations) != 0 {
+		t.Fatalf("NodeHolders after withdrawal = (%+v, %v), want empty", holders, err)
+	}
+	afterList, err := api.ListWorkloadGroups(ctx, &pb.ListWorkloadGroupsRequest{})
+	if err != nil || afterList.Total != 0 || len(afterList.Items) != 0 {
+		t.Fatalf("ListWorkloadGroups after withdrawal = (%+v, %v), want 0 groups", afterList, err)
+	}
+	if _, err := api.GetWorkloadGroup(ctx, &pb.GetWorkloadGroupRequest{Uid: string(p.UID)}); !kratoserrors.IsNotFound(err) {
+		t.Fatalf("GetWorkloadGroup after withdrawal err = %v, want NotFound", err)
+	}
+	if _, err := api.GetContainer(ctx, &pb.GetResourceContainerRequest{PodUid: string(p.UID), Container: p.Spec.Containers[0].Name}); !kratoserrors.IsNotFound(err) {
+		t.Fatalf("GetContainer after withdrawal err = %v, want NotFound", err)
+	}
+}
+
+func TestPodRepoGetPodOwnerMetaUsesUIDIndexAndMatchesList(t *testing.T) {
+	ctx := context.Background()
+	ctrl := true
+	created := time.Date(2026, 6, 1, 9, 30, 0, 0, time.UTC)
+
+	rsPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "serving", Name: "vllm-0", UID: "pod-vllm-0", ResourceVersion: "1",
+			CreationTimestamp: metav1.NewTime(created),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "vllm-rs", UID: "rs-1", Controller: &ctrl,
+			}},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "vllm"}}},
+	}
+	lwsWorker := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "serving", Name: "lws-0-1", UID: "pod-lws-worker", ResourceVersion: "1",
+			Labels: map[string]string{"leaderworkerset.sigs.k8s.io/group-index": "0"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "StatefulSet", Name: "lws-0", UID: "sts-worker", Controller: &ctrl,
+			}},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "worker"}}},
+	}
+	mirrorPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system", Name: "static-node-1", UID: "pod-mirror", ResourceVersion: "1",
+			Annotations: map[string]string{corev1.MirrorPodAnnotationKey: "hash"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1", Kind: "Node", Name: "node-1", UID: "node-uid-1", Controller: &ctrl,
+			}},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "agent"}}},
+	}
+
+	client := newResourceTestClient(rsPod, lwsWorker, mirrorPod)
+	catalog := &mutableCatalog{current: loadedTestCatalog(t)}
+	repo, _ := startResourceTestSource(t, client, catalog, map[string]string{"NVIDIA": ""})
+	awaitContinuity(t, func() bool {
+		return repo.data.continuity.pods.snapshot().ready
+	})
+
+	// Verify podUIDIndex is registered and resolves directly by UID.
+	indexed, err := repo.podIndexer.ByIndex(podUIDIndex, "pod-vllm-0")
+	if err != nil || len(indexed) != 1 {
+		t.Fatalf("ByIndex(podUIDIndex, pod-vllm-0) = (%d, %v), want (1, nil)", len(indexed), err)
+	}
+
+	allMeta, err := repo.ListPodOwnerMeta(ctx)
+	if err != nil {
+		t.Fatalf("ListPodOwnerMeta: %v", err)
+	}
+	for _, uid := range []string{"pod-vllm-0", "pod-lws-worker", "pod-mirror"} {
+		got, ok, err := repo.GetPodOwnerMeta(ctx, uid)
+		if err != nil || !ok {
+			t.Fatalf("GetPodOwnerMeta(%q) = (%+v, %v, %v), want found", uid, got, ok, err)
+		}
+		want := allMeta[uid]
+		if got.PodUID != want.PodUID || got.Namespace != want.Namespace || got.Name != want.Name ||
+			got.NodeName != want.NodeName || !got.CreatedAt.Equal(want.CreatedAt) ||
+			got.Role != want.Role || got.RoleKind != want.RoleKind {
+			t.Fatalf("GetPodOwnerMeta(%q) mismatch: got=%+v want=%+v", uid, got, want)
+		}
+		if (got.Owner == nil) != (want.Owner == nil) || (got.Owner != nil && *got.Owner != *want.Owner) {
+			t.Fatalf("GetPodOwnerMeta(%q) Owner = %+v, want %+v", uid, got.Owner, want.Owner)
+		}
+	}
+
+	if _, ok, err := repo.GetPodOwnerMeta(ctx, "missing-uid"); err != nil || ok {
+		t.Fatalf("GetPodOwnerMeta(missing) = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := repo.GetPodOwnerMeta(canceled, "pod-vllm-0"); err != context.Canceled {
+		t.Fatalf("GetPodOwnerMeta(canceled) err = %v, want context.Canceled", err)
+	}
+
+	// Missing podUIDIndex on a configured indexer must surface an error rather than scanning podLister.
+	unindexed := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+	})
+	if err := unindexed.Add(rsPod); err != nil {
+		t.Fatal(err)
+	}
+	brokenRepo := &podRepo{
+		podIndexer: unindexed,
+		podLister:  listerscorev1.NewPodLister(unindexed),
+	}
+	if _, _, err := brokenRepo.GetPodOwnerMeta(ctx, "pod-vllm-0"); err == nil {
+		t.Fatal("GetPodOwnerMeta with missing podUIDIndex unexpectedly succeeded via cluster scan fallback")
+	}
+}
+
+func TestAddPodIgnoresStaleCatalogReplayAgainstNewerCachedRV(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("stale_unassigned_replay_does_not_delete_live_rv2", func(t *testing.T) {
+		n, assigned := coldAllocationObjects("NVIDIA")
+		assigned.ResourceVersion = "14"
+		api, repo := startLedgerContractAPI(t, n, assigned)
+
+		staleUnassigned := assigned.DeepCopy()
+		staleUnassigned.ResourceVersion = "13"
+		staleUnassigned.Annotations = map[string]string{
+			"hami.io/PrivateNPU-devices-allocated": "NPU-0,PrivateNPU,8,10:;",
+		}
+
+		// Simulate a delayed onCatalogChange replay of RV13 after RV14 is live.
+		repo.addPod(ctx, staleUnassigned)
+
+		if rows, err := repo.ListAll(ctx); err != nil || len(rows) != 1 || rows[0].PodUID != string(assigned.UID) {
+			t.Fatalf("stale unassigned replay deleted live RV14 from ListAll: (%+v, %v)", rows, err)
+		}
+		holders, err := repo.NodeHolders(ctx, n.Name, string(n.UID))
+		if err != nil || len(holders.Containers) != 1 || holders.Reservations["GPU-a"].MemoryMiB != 4096 {
+			t.Fatalf("stale unassigned replay broke NodeHolders for live RV14: (%+v, %v)", holders, err)
+		}
+		if det, err := api.GetWorkloadGroup(ctx, &pb.GetWorkloadGroupRequest{Uid: string(assigned.UID)}); err != nil || det.Summary.Allocated.MemoryMib != 4096 {
+			t.Fatalf("stale unassigned replay degraded workload group: (%+v, %v)", det, err)
+		}
+	})
+
+	t.Run("stale_assigned_replay_does_not_resurrect_withdrawn_rv2", func(t *testing.T) {
+		n, assigned := coldAllocationObjects("NVIDIA")
+		assigned.ResourceVersion = "13"
+		assigned.Spec.Containers[0].Resources.Limits = nil
+		assigned.Spec.Containers[0].Resources.Requests = nil
+		_, repo := startLedgerContractAPI(t, n, assigned)
+
+		withdrawn := assigned.DeepCopy()
+		withdrawn.ResourceVersion = "14"
+		withdrawn.Annotations = nil
+		if err := repo.podIndexer.Update(withdrawn); err != nil {
+			t.Fatal(err)
+		}
+		repo.onUpdatePod(assigned, withdrawn)
+		repo.onFactsPod(withdrawn)
+
+		// Simulate a delayed onCatalogChange replay of assigned RV13 after RV14 withdrew.
+		repo.addPod(ctx, assigned)
+
+		if rows, err := repo.ListAll(ctx); err != nil || len(rows) != 0 {
+			t.Fatalf("stale assigned replay resurrected withdrawn RV14 in ListAll: (%+v, %v)", rows, err)
+		}
+		repo.mutex.RLock()
+		_, exists := repo.pods[assigned.UID]
+		repo.mutex.RUnlock()
+		if exists {
+			t.Fatal("stale assigned replay reinserted withdrawn Pod into r.pods")
+		}
+	})
 }

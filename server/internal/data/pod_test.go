@@ -618,6 +618,53 @@ func TestLegacyAndCurrentMigAllocationsCountOnlyOnTheirParent(t *testing.T) {
 	}
 }
 
+func TestSameUIDUpdateClearsCacheOnAnnotationWithdrawal(t *testing.T) {
+	ctx := context.Background()
+	for name, withdraw := range map[string]func(*corev1.Pod){
+		"vgpu-node deleted": func(p *corev1.Pod) {
+			delete(p.Annotations, util.AssignedNodeAnnotations)
+			delete(p.Annotations, "hami.io/vgpu-devices-allocated")
+		},
+		"vgpu-node cleared": func(p *corev1.Pod) {
+			p.Annotations[util.AssignedNodeAnnotations] = ""
+			delete(p.Annotations, "hami.io/vgpu-devices-allocated")
+		},
+		"devices-allocated deleted": func(p *corev1.Pod) {
+			delete(p.Annotations, "hami.io/vgpu-devices-allocated")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := ascendTestRepo(t, &mutableCatalog{current: loadedTestCatalog(t)})
+			initial := allocatedTestPod("pod-1")
+			initial.ResourceVersion = "1"
+			repo.onAddPod(initial)
+			if containers, err := repo.ListAll(ctx); err != nil || len(containers) != 1 {
+				t.Fatalf("initial ListAll = (%+v, %v), want 1 container", containers, err)
+			}
+
+			updated := initial.DeepCopy()
+			updated.ResourceVersion = "2"
+			withdraw(updated)
+			repo.onUpdatePod(initial, updated)
+
+			if containers, err := repo.ListAll(ctx); err != nil || len(containers) != 0 {
+				t.Fatalf("after same-UID withdrawal ListAll = (%+v, %v), want empty", containers, err)
+			}
+			if ctr, err := repo.FindOne(ctx, "pod-1", "worker"); err == nil {
+				t.Fatalf("after same-UID withdrawal FindOne returned stale container %+v", ctr)
+			}
+			if updated.Annotations[util.AssignedNodeAnnotations] == "" {
+				repo.mutex.RLock()
+				_, stillCached := repo.pods[updated.UID]
+				repo.mutex.RUnlock()
+				if stillCached {
+					t.Fatal("stale r.pods[uid] entry remained after vgpu-node withdrawal")
+				}
+			}
+		})
+	}
+}
+
 func mustDecodePodDevices(t *testing.T, pod *corev1.Pod) util.PodDevices {
 	t.Helper()
 	decoded, failures := util.DecodePodDevices(pod, log.NewHelper(log.NewStdLogger(io.Discard)))
