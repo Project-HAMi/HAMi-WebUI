@@ -40,20 +40,35 @@ type deviceCatalog struct {
 	current     *devicecatalog.Snapshot
 	subscribers []func(previous, current *devicecatalog.Snapshot)
 	firstList   chan struct{}
+	wg          sync.WaitGroup
 }
 
 // NewDeviceCatalog waits briefly for the first read so Pods decoded at startup see it.
-func NewDeviceCatalog(data *Data, c *conf.Bootstrap, logger log.Logger) devicecatalog.Source {
-	return newDeviceCatalog(data.k8sCl, c.GetDeviceConfig(), log.NewHelper(logger), deviceCatalogFirstWait)
+func NewDeviceCatalog(data *Data, c *conf.Bootstrap, logger log.Logger) (devicecatalog.Source, func()) {
+	ctx, cancel := context.WithCancel(data.context())
+	var client kubernetes.Interface
+	if data != nil {
+		client = data.k8sCl
+	}
+	source := newDeviceCatalog(ctx, client, c.GetDeviceConfig(), log.NewHelper(logger), deviceCatalogFirstWait)
+	return source, func() {
+		cancel()
+		if catalog, ok := source.(*deviceCatalog); ok {
+			catalog.wait()
+		}
+	}
 }
 
-func newDeviceCatalog(client kubernetes.Interface, config *conf.DeviceConfig, logger *log.Helper, firstWait time.Duration) devicecatalog.Source {
+func newDeviceCatalog(ctx context.Context, client kubernetes.Interface, config *conf.DeviceConfig, logger *log.Helper, firstWait time.Duration) devicecatalog.Source {
 	ref := devicecatalog.Ref{Namespace: config.GetNamespace(), Name: config.GetName(), Key: config.GetKey()}
 	if ref.Key == "" {
 		ref.Key = defaultDeviceConfigKey
 	}
 	if !config.GetEnabled() || ref.Namespace == "" || ref.Name == "" {
 		return devicecatalog.Static{Current: &devicecatalog.Snapshot{State: devicecatalog.StateDisabled, Ref: ref}}
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	r := &deviceCatalog{
 		ref:       ref,
@@ -65,20 +80,32 @@ func newDeviceCatalog(client kubernetes.Interface, config *conf.DeviceConfig, lo
 	selector := fields.OneTermEqualSelector("metadata.name", ref.Name).String()
 	listWatch := &cache.ListWatch{
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			options.FieldSelector = selector
-			ctx, cancel := context.WithTimeout(context.Background(), deviceCatalogListTimeout)
+			listCtx, cancel := context.WithTimeout(ctx, deviceCatalogListTimeout)
 			defer cancel()
-			list, err := client.CoreV1().ConfigMaps(ref.Namespace).List(ctx, options)
-			r.recordList(err)
+			list, err := client.CoreV1().ConfigMaps(ref.Namespace).List(listCtx, options)
+			if ctx.Err() == nil {
+				r.recordList(err)
+			}
 			return list, err
 		},
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			options.FieldSelector = selector
-			return client.CoreV1().ConfigMaps(ref.Namespace).Watch(context.Background(), options)
+			return client.CoreV1().ConfigMaps(ref.Namespace).Watch(ctx, options)
 		},
 	}
 	r.informer = cache.NewSharedIndexInformer(listWatch, &corev1.ConfigMap{}, 0, cache.Indexers{})
-	refresh := func(interface{}) { r.refresh() }
+	refresh := func(interface{}) {
+		if ctx.Err() == nil {
+			r.refresh()
+		}
+	}
 	if _, err := r.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    refresh,
 		UpdateFunc: func(_, obj interface{}) { refresh(obj) },
@@ -86,32 +113,48 @@ func newDeviceCatalog(client kubernetes.Interface, config *conf.DeviceConfig, lo
 	}); err != nil {
 		return devicecatalog.Static{Current: &devicecatalog.Snapshot{State: devicecatalog.StateError, Reason: err.Error(), Ref: ref}}
 	}
-	go r.informer.Run(make(chan struct{}))
+	if ctx.Err() != nil {
+		return r
+	}
+	r.wg.Add(2)
 	go func() {
+		defer r.wg.Done()
+		r.informer.Run(ctx.Done())
+	}()
+	go func() {
+		defer r.wg.Done()
 		// Bounded: later reads refresh from the list outcome and the event handlers.
-		if cache.WaitForCacheSync(timeoutChannel(firstWait), r.informer.HasSynced) {
+		waitCtx, cancel := context.WithTimeout(ctx, firstWait)
+		defer cancel()
+		if cache.WaitForCacheSync(waitCtx.Done(), r.informer.HasSynced) && ctx.Err() == nil {
 			r.refresh()
 		}
 	}()
+	firstCtx, cancelFirst := context.WithTimeout(ctx, firstWait)
+	defer cancelFirst()
 	select {
 	case <-r.firstList:
-	case <-time.After(firstWait):
-		r.log.Warnf("HAMi device configuration %s/%s was not read within %s", ref.Namespace, ref.Name, firstWait)
+	case <-firstCtx.Done():
+		if ctx.Err() == nil {
+			r.log.Warnf("HAMi device configuration %s/%s was not read within %s", ref.Namespace, ref.Name, firstWait)
+		}
 		return r
 	}
 	r.mu.Lock()
 	listed := r.listErr == nil
 	r.mu.Unlock()
-	if listed && cache.WaitForCacheSync(timeoutChannel(firstWait), r.informer.HasSynced) {
-		r.refresh()
+	if listed {
+		syncCtx, cancelSync := context.WithTimeout(ctx, firstWait)
+		defer cancelSync()
+		if cache.WaitForCacheSync(syncCtx.Done(), r.informer.HasSynced) && ctx.Err() == nil {
+			r.refresh()
+		}
 	}
 	return r
 }
 
-func timeoutChannel(d time.Duration) <-chan struct{} {
-	ch := make(chan struct{})
-	time.AfterFunc(d, func() { close(ch) })
-	return ch
+func (r *deviceCatalog) wait() {
+	r.wg.Wait()
 }
 
 func (r *deviceCatalog) Snapshot() *devicecatalog.Snapshot {

@@ -84,7 +84,9 @@ func NewPodRepo(data *Data, logger log.Logger, config *conf.Bootstrap, catalog d
 func (r *podRepo) init(catalog devicecatalog.Source) error {
 	// Pod events read their node, so the node cache is filled first.
 	r.nodeLister = r.data.informers.Core().V1().Nodes().Lister()
-	r.data.startInformers()
+	if err := r.data.startInformers(); err != nil {
+		return err
+	}
 
 	pods := r.data.informers.Core().V1().Pods()
 	r.podLister = pods.Lister()
@@ -106,7 +108,9 @@ func (r *podRepo) init(catalog devicecatalog.Source) error {
 	}); err != nil {
 		return fmt.Errorf("watch pods: %w", err)
 	}
-	r.data.startInformers()
+	if err := r.data.startInformers(); err != nil {
+		return err
+	}
 	return nil
 }
 
