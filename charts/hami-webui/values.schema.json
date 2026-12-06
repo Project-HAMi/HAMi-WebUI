@@ -230,6 +230,23 @@
           "enum": ["unknown", "node", "template"]
         }
       }
+    },
+    "workloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ownerLookup": {
+          "type": "boolean"
+        },
+        "frameworks": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ray": { "type": "boolean" },
+            "jobset": { "type": "boolean" }
+          }
+        }
+      }
     }
   },
   "definitions": {

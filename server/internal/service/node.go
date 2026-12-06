@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"math/big"
 	"sort"
 	"strconv"
 
@@ -46,11 +47,11 @@ func (s *NodeService) GetAllNodes(ctx context.Context, req *pb.GetAllNodesReq) (
 	if err != nil {
 		return nil, err
 	}
-	reservations := biz.AggregateDeviceReservations(containers)
+	reservations, coreRats := biz.AggregateDeviceReservationsExact(containers)
 
 	var res = &pb.NodesReply{List: []*pb.NodeReply{}}
 	for _, node := range nodes {
-		nodeReply := s.buildNodeReply(node, reservations)
+		nodeReply := s.buildNodeReply(node, reservations, coreRats)
 
 		if !matchesNodeFilters(nodeReply, filters) {
 			continue
@@ -100,13 +101,14 @@ func (s *NodeService) GetNode(ctx context.Context, req *pb.GetNodeReq) (*pb.Node
 		return nil, err
 	}
 
-	return s.buildNodeReply(node, biz.AggregateDeviceReservations(containers)), nil
+	reservations, coreRats := biz.AggregateDeviceReservationsExact(containers)
+	return s.buildNodeReply(node, reservations, coreRats), nil
 }
 
 // buildNodeReply assembles a node reply from in-memory state only. The caller
 // passes pre-aggregated per-device reservations so per-device lookups stay O(1)
 // rather than rescanning all containers for every device.
-func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.DeviceReservationKey]biz.DeviceReservation) *pb.NodeReply {
+func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.DeviceReservationKey]biz.DeviceReservation, coreRats map[biz.DeviceReservationKey]*big.Rat) *pb.NodeReply {
 	coreUsedKnown := true
 	nodeReply := &pb.NodeReply{
 		Name:                    node.Name,
@@ -124,7 +126,8 @@ func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.Device
 		CreationTimestamp:       node.CreationTimestamp,
 	}
 
-	var vgpuTotal, coreTotal, memoryTotal, vgpuUsed, coreUsed, memoryUsed int32
+	var vgpuTotal, coreTotal, memoryTotal, vgpuUsed, memoryUsed int32
+	coreRat := new(big.Rat)
 	for _, device := range node.Devices {
 		nodeReply.Type = append(nodeReply.Type, device.Type)
 		if !device.Unconfigured {
@@ -132,14 +135,20 @@ func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.Device
 			coreTotal += biz.PhysicalCoreBaselinePerDevice
 			memoryTotal += device.Devmem
 		}
-		reservation := reservations[biz.DeviceReservationKey{NodeUID: device.NodeUid, DeviceID: device.AliasId}]
+		key := biz.DeviceReservationKey{NodeUID: device.NodeUid, DeviceID: device.AliasId}
+		reservation := reservations[key]
 		vgpuUsed += reservation.Slots
-		coreUsed += reservation.Cores
+		if rat := coreRats[key]; rat != nil {
+			coreRat.Add(coreRat, rat)
+		} else {
+			coreRat.Add(coreRat, big.NewRat(int64(reservation.Cores), 1))
+		}
 		if reservation.CoreUnknown {
 			coreUsedKnown = false
 		}
 		memoryUsed += reservation.MemoryMiB
 	}
+	coreUsed := biz.RoundRatHalfUpInt32(coreRat)
 	nodeReply.CoreUsedKnown = &coreUsedKnown
 
 	nodeReply.Type = arrutil.Unique(nodeReply.Type)

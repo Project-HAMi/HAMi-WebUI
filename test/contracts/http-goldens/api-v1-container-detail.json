@@ -45,5 +45,6 @@
   ],
   "allocationShapeReason": "",
   "cpuLimitCores": 4,
-  "memoryLimitBytes": "8589934592"
+  "memoryLimitBytes": "8589934592",
+  "owner": null
 }

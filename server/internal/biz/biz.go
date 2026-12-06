@@ -1,6 +1,8 @@
 package biz
 
 import (
+	"math/big"
+
 	"github.com/google/wire"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -34,9 +36,10 @@ type ContainerDevice struct {
 	Idx       int
 	UUID      string
 	Type      string
-	Usedmem   int32
-	Usedcores int32
-	Priority  string
+	Usedmem      int32
+	Usedcores    int32
+	UsedCoresRat *big.Rat
+	Priority     string
 
 	// Set by providers that interpret allocations against HAMi's device configuration.
 	Vendor string
@@ -69,6 +72,31 @@ type AscendFacts struct {
 	NodeRead      bool
 	Mode          string
 	ModeReason    string
+	RawMode       string
+}
+
+// ExactDeviceCoreRat returns the exact rational core percentage for d, falling
+// back to integer Usedcores when UsedCoresRat is unset.
+func ExactDeviceCoreRat(d ContainerDevice) *big.Rat {
+	if d.UsedCoresRat != nil {
+		return d.UsedCoresRat
+	}
+	return big.NewRat(int64(d.Usedcores), 1)
+}
+
+// RoundRatHalfUpInt32 rounds a rational core percentage half-up once to int32.
+func RoundRatHalfUpInt32(r *big.Rat) int32 {
+	if r == nil || r.Sign() == 0 {
+		return 0
+	}
+	if r.Sign() < 0 {
+		return -RoundRatHalfUpInt32(new(big.Rat).Neg(r))
+	}
+	num := r.Num()
+	den := r.Denom()
+	twoNumPlusDen := new(big.Int).Add(new(big.Int).Lsh(num, 1), den)
+	twoDen := new(big.Int).Lsh(den, 1)
+	return int32(new(big.Int).Quo(twoNumPlusDen, twoDen).Int64())
 }
 
 type ContainerDeviceRequest struct {

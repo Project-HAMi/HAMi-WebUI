@@ -13,6 +13,7 @@
 {{- $scheduling := default (dict) .Values.scheduling -}}
 {{- $deviceConfig := include "hami-webui.deviceConfig" . | fromJson -}}
 {{- $ascend := default (dict) .Values.ascend -}}
+{{- $workloads := default (dict) .Values.workloads -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -65,6 +66,19 @@ data:
       key: {{ $deviceConfig.key | quote }}
     ascend:
       annotationless_pod_mode: {{ default "unknown" (get $ascend "annotationlessPodMode") | quote }}
+    {{- $ownerLookup := true }}
+    {{- if and (hasKey $workloads "ownerLookup") (kindIs "bool" (index $workloads "ownerLookup")) }}
+    {{- $ownerLookup = index $workloads "ownerLookup" }}
+    {{- end }}
+    {{- $frameworks := default (dict) (get $workloads "frameworks") }}
+    workloads:
+      owner_lookup: {{ $ownerLookup }}
+      frameworks:
+      {{- range $name := list "ray" "jobset" }}
+      {{- if and (kindIs "map" $frameworks) (hasKey $frameworks $name) (index $frameworks $name) }}
+        - {{ $name }}
+      {{- end }}
+      {{- end }}
     node_selectors:
     {{- range $key, $value := .Values.vendorNodeSelectors }}
       {{ $key }}: {{ $value }}

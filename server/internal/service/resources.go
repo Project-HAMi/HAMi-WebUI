@@ -91,13 +91,20 @@ func (s *ResourcesService) ListNodeContainers(ctx context.Context, req *pb.ListN
 	if uid == "" || nodeName == "" {
 		return nil, kratoserrors.BadRequest("INVALID_ARGUMENT", "Node uid and node_name are required")
 	}
-	return s.containers.GetAllContainers(ctx, &pb.GetAllContainersReq{
+	reply, err := s.containers.GetAllContainers(ctx, &pb.GetAllContainersReq{
 		Filters: &pb.GetAllContainersReq_Filters{
 			NodeName: nodeName,
 			NodeUid:  uid,
 		},
 		UseNodeAllocation: true,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if s.workloads != nil {
+		s.workloads.AttachContainerOwners(ctx, reply.GetItems())
+	}
+	return reply, nil
 }
 
 func (s *ResourcesService) ListDevices(ctx context.Context, req *pb.ListDevicesRequest) (*pb.GPUsReply, error) {
@@ -196,6 +203,9 @@ func (s *ResourcesService) GetContainer(ctx context.Context, req *pb.GetResource
 	if reply == nil || reply.GetPodUid() == "" || reply.GetName() == "" || (deviceID != "" && reply.GetAllocatedDevices() == 0) {
 		return nil, kratoserrors.NotFound("RESOURCE_CONTAINER_NOT_FOUND", "Allocated container was not found")
 	}
+	if s.workloads != nil {
+		s.workloads.AttachContainerOwners(ctx, []*pb.ContainerReply{reply})
+	}
 	return reply, nil
 }
 
@@ -228,4 +238,24 @@ func (s *ResourcesService) GetAbout(ctx context.Context, req *pb.GetAboutReq) (*
 		req = &pb.GetAboutReq{}
 	}
 	return s.about.GetAbout(ctx, req)
+}
+
+func (s *ResourcesService) ListWorkloadGroups(ctx context.Context, req *pb.ListWorkloadGroupsRequest) (*pb.WorkloadGroupsReply, error) {
+	if s == nil || s.workloads == nil {
+		return nil, unavailableService("workload")
+	}
+	if req.GetPage() < 0 || req.GetPageSize() < 0 {
+		return nil, kratoserrors.BadRequest("INVALID_ARGUMENT", "page and page_size must be non-negative")
+	}
+	return s.workloads.ListWorkloadGroups(ctx, req)
+}
+
+func (s *ResourcesService) GetWorkloadGroup(ctx context.Context, req *pb.GetWorkloadGroupRequest) (*pb.WorkloadGroupDetailReply, error) {
+	if s == nil || s.workloads == nil {
+		return nil, unavailableService("workload")
+	}
+	if strings.TrimSpace(req.GetUid()) == "" {
+		return nil, kratoserrors.BadRequest("INVALID_ARGUMENT", "Workload uid is required")
+	}
+	return s.workloads.GetWorkloadGroup(ctx, req)
 }

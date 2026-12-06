@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,6 +107,7 @@ type Result struct {
 	Shape    string
 	Template string
 	Cores    int32
+	CoresRat *big.Rat
 	Known    bool
 	Reason   string
 }
@@ -119,17 +121,17 @@ func Interpret(snapshot *devicecatalog.Snapshot, facts Facts, policy string) Res
 	}
 	switch mode {
 	case ModeSoft:
-		return Result{Shape: ShapeSoft, Cores: facts.AnnotatedCore, Known: true}
+		return Result{Shape: ShapeSoft, Cores: facts.AnnotatedCore, CoresRat: big.NewRat(int64(facts.AnnotatedCore), 1), Known: true}
 	case ModeTemplate:
 	default:
 		return Result{Shape: ShapeUnknown, Template: facts.Template, Reason: reason}
 	}
 	model, configured := snapshot.AscendModel(facts.CommonWord)
 	if facts.Recorded && facts.Template == "" {
-		return Result{Shape: ShapeWhole, Cores: 100, Known: true}
+		return Result{Shape: ShapeWhole, Cores: 100, CoresRat: big.NewRat(100, 1), Known: true}
 	}
 	if !facts.Recorded && facts.Memory > 0 && (configured && facts.Memory == model.MemoryAllocatable || facts.Memory == facts.CardMemory) {
-		return Result{Shape: ShapeWhole, Cores: 100, Known: true}
+		return Result{Shape: ShapeWhole, Cores: 100, CoresRat: big.NewRat(100, 1), Known: true}
 	}
 	result := Result{Shape: ShapeTemplate, Template: facts.Template}
 	switch {
@@ -157,6 +159,7 @@ func Interpret(snapshot *devicecatalog.Snapshot, facts Facts, policy string) Res
 		result.Reason = ReasonComputeNotConfigured
 		return result
 	}
+	result.CoresRat = big.NewRat(int64(template.AICore)*100, int64(model.AICore))
 	result.Known = true
 	return result
 }

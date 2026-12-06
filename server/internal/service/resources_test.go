@@ -185,7 +185,7 @@ func TestResourcesServiceValidationAndDelegation(t *testing.T) {
 	nodeSvc := NewNodeService(nodeUC, podUC, snapSource)
 	cardSvc := NewCardService(nodeUC, podUC, snapSource)
 	ctrSvc := NewContainerService(nodeUC, podUC)
-	workloadSvc := NewWorkloadService(ctrSvc, biz.NewSchedulingUsecase(resourcesTestSchedulingRepo{}))
+	workloadSvc := NewWorkloadService(ctrSvc, biz.NewSchedulingUsecase(resourcesTestSchedulingRepo{}), nil, nil)
 	schedSvc := NewSchedulingService(biz.NewSchedulingUsecase(resourcesTestSchedulingRepo{}))
 	cfgSvc := NewDeviceConfigService(devicecatalog.Static{Current: &devicecatalog.Snapshot{State: devicecatalog.StateLoaded}})
 

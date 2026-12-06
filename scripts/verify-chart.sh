@@ -1175,19 +1175,30 @@ expected_subjects = [{"kind": "ServiceAccount", "name": sa_meta["name"], "namesp
 
 crs = by_kind.get("ClusterRole", [])
 assert len(crs) == 1 and crs[0].get("metadata", {}).get("name") == "hami-webui-reader", f"Unexpected ClusterRoles: {crs}"
-allowed_cr = {("nodes", ("get", "list", "watch")), ("pods", ("get", "list", "watch")), ("events", ("list",))}
+cr_meta = crs[0].get("metadata", {})
+assert "namespace" not in cr_meta, f"ClusterRole must not define metadata.namespace: {cr_meta}"
+allowed_cr = {
+    (("",), ("nodes",), ("get", "list", "watch")),
+    (("",), ("pods",), ("get", "list", "watch")),
+    (("",), ("events",), ("list",)),
+    (("apps",), ("replicasets", "deployments", "statefulsets"), ("get",)),
+    (("batch",), ("jobs",), ("get",)),
+}
 cr_rules = crs[0].get("rules", [])
+seen_cr = set()
 for rule in cr_rules:
     assert set(rule.keys()) == {"apiGroups", "resources", "verbs"}, f"ClusterRole unexpected rule keys: {rule}"
-    assert rule["apiGroups"] == [""], f"ClusterRole unexpected apiGroups: {rule}"
-    resources, verbs = tuple(rule["resources"]), tuple(rule["verbs"])
-    assert len(resources) == 1 and (resources[0], verbs) in allowed_cr, f"ClusterRole widened permissions: {rule}"
-assert len(cr_rules) == len(allowed_cr), f"ClusterRole rule count mismatch: {cr_rules}"
+    entry = (tuple(rule["apiGroups"]), tuple(rule["resources"]), tuple(rule["verbs"]))
+    assert entry in allowed_cr, f"ClusterRole widened permissions: {rule}"
+    seen_cr.add(entry)
+assert seen_cr == allowed_cr and len(cr_rules) == len(allowed_cr), f"ClusterRole rule mismatch: {cr_rules}"
 
 crbs = by_kind.get("ClusterRoleBinding", [])
 assert len(crbs) == 1, f"Expected 1 ClusterRoleBinding, got {crbs}"
+crb_meta = crbs[0].get("metadata", {})
+assert "namespace" not in crb_meta, f"ClusterRoleBinding must not define metadata.namespace: {crb_meta}"
 assert crbs[0].get("roleRef") == {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "hami-webui-reader"}, f"Unexpected ClusterRoleBinding roleRef: {crbs[0]}"
-assert crbs[0].get("subjects") == expected_subjects, f"Unexpected ClusterRoleBinding subjects: {crbs[0]}"
+assert crbs[0].get("subjects") == expected_subjects and crbs[0]["subjects"][0]["namespace"] == "hami-webui-test", f"Unexpected ClusterRoleBinding subjects: {crbs[0]}"
 
 roles = by_kind.get("Role", [])
 assert len(roles) == 1, f"Expected 1 Role, got {roles}"
@@ -1207,9 +1218,9 @@ assert rbs[0].get("roleRef") == {"apiGroup": "rbac.authorization.k8s.io", "kind"
 assert rbs[0].get("subjects") == expected_subjects, f"Unexpected RoleBinding subjects: {rbs[0]}"
 PY
 
-# Simulate --reuse-values from a release without scheduling or device configuration blocks.
+# Simulate --reuse-values from a release without scheduling, device configuration or workloads blocks.
 awk '
-  /^(scheduling|hami|ascend):$/ { skip = 1; next }
+  /^(scheduling|hami|ascend|workloads):$/ { skip = 1; next }
   skip && /^[^[:space:]#]/ { skip = 0 }
   !skip { print }
 ' "${work_dir}/hami-webui/values.yaml" >"${test_values_tmp}"
@@ -1221,5 +1232,50 @@ if grep -Fq 'resource_names:' <<<"${diagnostic_upgrade_render}"; then
 fi
 expect_device_config "${diagnostic_upgrade_render}" 'enabled: true' 'name: "hami-scheduler-device"' 'annotationless_pod_mode: "unknown"'
 expect_device_config "$(render_template templates/device-config-rbac.yaml)" 'namespace: kube-system' 'resourceNames: [ "hami-scheduler-device" ]'
+
+default_workloads_role="$(render_template templates/role.yaml)"
+for resource in '"replicasets", "deployments", "statefulsets"' '"jobs"'; do
+  if ! grep -Fq "resources: [ ${resource} ]" <<<"${default_workloads_role}"; then
+    echo "Default workload owner lookup must grant get on ${resource}" >&2
+    exit 1
+  fi
+done
+if grep -Eq 'verbs: \[ "(list|watch)"' <<<"$(grep -A2 -E 'replicasets|"jobs"' <<<"${default_workloads_role}")"; then
+  echo "Workload owner lookup must only get, never list or watch" >&2
+  exit 1
+fi
+if grep -Eq 'rayclusters|jobsets' <<<"${default_workloads_role}"; then
+  echo "Framework owner lookups must be off by default" >&2
+  exit 1
+fi
+ray_workloads_role="$(render_template templates/role.yaml --set 'workloads.frameworks.ray=true')"
+if ! grep -Fq 'resources: [ "rayclusters" ]' <<<"${ray_workloads_role}" ||
+  grep -Fq 'jobsets' <<<"${ray_workloads_role}"; then
+  echo "Enabling only Ray framework lookup must grant get on rayclusters without jobsets" >&2
+  exit 1
+fi
+jobset_workloads_role="$(render_template templates/role.yaml --set 'workloads.frameworks.jobset=true')"
+if ! grep -Fq 'apiGroups: [ "jobset.x-k8s.io" ]' <<<"${jobset_workloads_role}" ||
+  ! grep -Fq 'resources: [ "jobsets" ]' <<<"${jobset_workloads_role}" ||
+  grep -Fq 'rayclusters' <<<"${jobset_workloads_role}"; then
+  echo "Enabling only JobSet framework lookup must grant get on jobsets without rayclusters" >&2
+  exit 1
+fi
+both_frameworks_role="$(render_template templates/role.yaml --set 'workloads.frameworks.ray=true' --set 'workloads.frameworks.jobset=true')"
+if ! grep -Fq 'resources: [ "rayclusters" ]' <<<"${both_frameworks_role}" ||
+  ! grep -Fq 'resources: [ "jobsets" ]' <<<"${both_frameworks_role}"; then
+  echo "Enabling both Ray and JobSet framework lookups must grant get on rayclusters and jobsets" >&2
+  exit 1
+fi
+disabled_frameworks_role="$(render_template templates/role.yaml --set 'workloads.frameworks.ray=false' --set 'workloads.frameworks.jobset=false')"
+if grep -Eq 'rayclusters|jobsets' <<<"${disabled_frameworks_role}"; then
+  echo "Disabling Ray and JobSet framework lookups must omit rayclusters and jobsets" >&2
+  exit 1
+fi
+disabled_workloads_role="$(render_template templates/role.yaml --set 'workloads.ownerLookup=false' --set 'workloads.frameworks.ray=true' --set 'workloads.frameworks.jobset=true')"
+if grep -Eq 'replicasets|"jobs"|rayclusters|jobsets' <<<"${disabled_workloads_role}"; then
+  echo "Disabling workload owner lookup must drop its ClusterRole rules including frameworks" >&2
+  exit 1
+fi
 
 echo "Chart lint, single-container, migration, image reference, scheduling, RBAC and device configuration checks passed."

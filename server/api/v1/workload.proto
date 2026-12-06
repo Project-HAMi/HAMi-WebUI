@@ -3,6 +3,7 @@ syntax = "proto3";
 package api.v1;
 
 import "api/v1/container.proto";
+import "api/v1/scheduling_types.proto";
 
 option go_package = "vgpu/api/v1;v1";
 
@@ -56,4 +57,176 @@ message WorkloadRankingsReply {
   repeated ContainerAllocationRankingItem by_compute = 3;
   repeated ContainerAllocationRankingItem by_memory = 4;
   repeated ContainerAllocationRankingItem by_vgpu = 5;
+}
+
+message WorkloadNodeRef {
+  string uid = 1;
+  string name = 2;
+}
+
+message WorkloadNamespaceAllocation {
+  string namespace = 1;
+  int32 workloads = 2;
+  int64 memory_mib = 3;
+  int32 compute_cores = 4;
+  bool cores_known = 5;
+  bool memory_known = 6;
+}
+
+// Cluster-wide allocatable capacity across all configured physical devices when
+// every accelerator node and configured card has complete, known capacity.
+message WorkloadClusterCapacity {
+  optional int64 memory_mib = 1;
+  optional int32 compute_cores = 2;
+}
+
+message WorkloadAllocatedTotals {
+  bool has_allocation = 1;
+  int32 card_count = 2;
+  int32 vgpu_count = 3;
+  optional int32 compute_cores = 4;
+  bool cores_known = 5;
+  // Confirmed effective memory subtotal in MiB across allocations with verified card memory.
+  int64 memory_mib = 6;
+}
+
+message WorkloadCardSummary {
+  string device_id = 1;
+  string node_uid = 2;
+  string node_name = 3;
+  string vendor = 4;
+  string model = 5;
+  int64 memory_mib = 6;
+  repeated string pod_uids = 7;
+  // Split mode the device registered (hami-core, mig, template, ...).
+  string mode = 8;
+  int64 memory_total_mib = 9;
+  // Effective memory reservation every workload holds on this canonical card, including this one.
+  int64 card_memory_mib = 10;
+  // Distinct external workload groups with confirmed effective allocations on this
+  // canonical card (including 0-MiB reservations). Unset when not computed or card identity is unusable.
+  optional int32 other_workload_count = 11;
+  // True only when both card occupancy (no unconfirmed bound allocations affecting this card)
+  // and external owner identities on this card are complete.
+  optional bool other_workload_count_complete = 12;
+  // True only when card_memory_mib reflects complete, confirmed allocations on this card.
+  optional bool card_memory_complete = 13;
+}
+
+// Members that share a revision (Deployment), framework role, or LWS replica group.
+message WorkloadMemberGroup {
+  string key = 1;
+  // revision, role, replica_group, or all.
+  string kind = 2;
+  // ReplicaSet name, role, or replica group index.
+  string name = 3;
+  // Set only when revisions differ in their image tag.
+  string image_tag = 4;
+  bool newest = 5;
+  repeated string pod_uids = 6;
+  int32 pending_pods = 7;
+  int32 abnormal_pods = 8;
+}
+
+// One declared container inside a Pod (init, sidecar, or regular — GPU or CPU).
+message WorkloadPodContainer {
+  string name = 1;
+  // regular, init, or sidecar (native sidecar: initContainer with restartPolicy=Always).
+  string kind = 2;
+  string image = 3;
+  string status = 4;
+  ContainerStatusDetail status_detail = 5;
+  // allocated, released, requested_unobserved, or unrequested.
+  string allocation_state = 6;
+  // True only when GET /api/v1/containers/{pod_uid}/{name} supports this container.
+  bool detail_supported = 7;
+  SchedulingContainerRequest request = 8;
+  repeated ContainerDevice devices = 9;
+  int32 allocated_mem = 10;
+  int32 allocated_cores = 11;
+  optional bool allocated_cores_known = 12;
+}
+
+// Authoritative per-Pod health, effective allocation peak, and spec-complete container list.
+message WorkloadPodSummary {
+  string pod_uid = 1;
+  string name = 2;
+  string namespace = 3;
+  string node_name = 4;
+  string node_uid = 5;
+  bool ready = 6;
+  bool pending = 7;
+  string status = 8;
+  ContainerStatusDetail status_detail = 9;
+  string representative_container = 10;
+  string create_time = 11;
+  WorkloadAllocatedTotals allocated = 12;
+  SchedulingPod scheduling = 13;
+  repeated WorkloadPodContainer containers = 14;
+}
+
+message WorkloadGroupSummary {
+  WorkloadOwner owner = 1;
+  string namespace = 2;
+  string status = 3;
+  int32 pods = 4;
+  int32 ready_pods = 5;
+  int32 pending_pods = 6;
+  int32 abnormal_pods = 7;
+  WorkloadAllocatedTotals allocated = 8;
+  repeated WorkloadNodeRef nodes = 9;
+  string resolution_note = 10;
+  ContainerStatusDetail status_detail = 11;
+  // Allocation on the selected device, restricted to the selected node when supplied.
+  WorkloadAllocatedTotals scoped_allocated = 12;
+  // Deterministic member locator (Pod UID + container name) for status explanation / drawer.
+  string representative_pod_uid = 13;
+  string representative_container = 14;
+  // The CronJob that started this Job run, when known.
+  WorkloadOwner source = 15;
+  // Root owner creation timestamp (RFC3339) only when directly observed; empty otherwise.
+  string create_time = 16;
+  // Scheduling snapshot of the representative pending Pod when explain.pending is true.
+  SchedulingPod scheduling = 17;
+}
+
+message ListWorkloadGroupsRequest {
+  string status = 1;
+  string namespace = 2;
+  string node_name = 3;
+  string node_uid = 4;
+  string device_id = 5;
+  string keyword = 6;
+  int32 page = 7;
+  int32 page_size = 8;
+  // memory or compute ranks by allocation, largest first; otherwise by status.
+  string sort = 9;
+}
+
+message WorkloadGroupsReply {
+  repeated WorkloadGroupSummary items = 1;
+  int32 total = 2;
+  // Mutually exclusive primary buckets: all == abnormal + pending + waiting + success + closed.
+  map<string, int32> status_counts = 3;
+  map<string, int32> namespace_counts = 4;
+  map<string, int32> node_counts = 5;
+  map<string, int32> device_counts = 6;
+  // Cluster-wide allocated GPU totals per namespace across all workload groups.
+  repeated WorkloadNamespaceAllocation namespace_allocations = 7;
+  // Cluster-wide allocatable capacity when complete across all configured cards.
+  WorkloadClusterCapacity cluster_capacity = 8;
+}
+
+message GetWorkloadGroupRequest {
+  string uid = 1;
+  string device_id = 2;
+  string node_uid = 3;
+}
+
+message WorkloadGroupDetailReply {
+  WorkloadGroupSummary summary = 1;
+  repeated WorkloadPodSummary pods = 2;
+  repeated WorkloadCardSummary cards = 3;
+  string redirect_uid = 4;
+  repeated WorkloadMemberGroup groups = 5;
 }

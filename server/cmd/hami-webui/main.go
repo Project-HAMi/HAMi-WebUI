@@ -16,9 +16,12 @@ import (
 
 	"vgpu/internal/buildinfo"
 	"vgpu/internal/conf"
+	"vgpu/internal/data"
 	"vgpu/internal/exporter"
 	"vgpu/internal/server"
+	"vgpu/internal/service"
 	"vgpu/internal/webentry"
+	"vgpu/internal/workloadowner"
 
 	"github.com/go-kratos/kratos/v2"
 	"github.com/go-kratos/kratos/v2/log"
@@ -216,4 +219,11 @@ func newApp(
 
 func getNodeSelectors(c *conf.Bootstrap) map[string]string {
 	return c.NodeSelectors
+}
+
+func provideOwnerResolver(d *data.Data, cfg *conf.Bootstrap) service.OwnerResolver {
+	if d == nil || !cfg.GetWorkloads().GetOwnerLookup() {
+		return nil
+	}
+	return workloadowner.NewResolver(d.MetadataClient(), workloadowner.Options{Frameworks: cfg.GetWorkloads().GetFrameworks()})
 }

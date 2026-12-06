@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/big"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -174,7 +175,7 @@ func (r *podRepo) decodePodInfo(pod *corev1.Pod, node *corev1.Node, snapshot *de
 		r.log.Errorf("cannot decode Ascend allocations for pod %s/%s: %v", pod.Namespace, pod.Name, err)
 	}
 	for word, slots := range ascendDevices {
-		bizPodDev[word] = ascendPodSingleDevice(slots)
+		bizPodDev[word] = ascendPodSingleDevice(slots, pod.Annotations[ascend.VNPUModeAnnotation])
 	}
 	return &biz.PodInfo{
 		ResourceVersion: pod.ResourceVersion, AllocationRevision: factInputRevision(snapshot, node),
@@ -223,7 +224,7 @@ var nvidiaShapes = map[string]string{
 	"":                  biz.SplitShapeUnknown,
 }
 
-func ascendPodSingleDevice(slots [][]ascend.Device) biz.PodSingleDevice {
+func ascendPodSingleDevice(slots [][]ascend.Device, rawMode string) biz.PodSingleDevice {
 	result := make(biz.PodSingleDevice, 0, len(slots))
 	for _, slot := range slots {
 		devices := make(biz.ContainerDevices, 0, len(slot))
@@ -243,6 +244,7 @@ func ascendPodSingleDevice(slots [][]ascend.Device) biz.PodSingleDevice {
 					NodeRead:      facts.NodeRead,
 					Mode:          facts.Mode,
 					ModeReason:    facts.ModeReason,
+					RawMode:       rawMode,
 				},
 			})
 		}
@@ -269,19 +271,26 @@ func (r *podRepo) interpretContainer(snapshot *devicecatalog.Snapshot, container
 	interpreted.ContainerDevices = make(biz.ContainerDevices, len(container.ContainerDevices))
 	for i, device := range container.ContainerDevices {
 		if device.Ascend != nil {
-			result := ascend.Interpret(snapshot, ascend.Facts{
-				CommonWord:    device.Type,
-				Memory:        int64(device.Usedmem),
-				AnnotatedCore: device.Ascend.AnnotatedCore,
-				Template:      device.Ascend.Template,
-				Recorded:      device.Ascend.Recorded,
-				CardMemory:    device.Ascend.CardMemory,
-				NodeRead:      device.Ascend.NodeRead,
-				Mode:          device.Ascend.Mode,
-				ModeReason:    device.Ascend.ModeReason,
-			}, r.ascend.Policy)
-			device.Usedcores, device.Shape, device.Template = result.Cores, result.Shape, result.Template
-			device.CoreAllocationUnknown, device.CoreReason = !result.Known, result.Reason
+			if raw := device.Ascend.RawMode; raw != "" && raw != ascend.VNPUModeHamiCore && raw != ascend.ModeTemplate {
+				device.Usedcores, device.UsedCoresRat = 0, nil
+				device.Shape, device.Template = ascend.ShapeUnknown, ""
+				device.CoreAllocationUnknown, device.CoreReason = true, ascend.ReasonModeAmbiguous
+			} else {
+				result := ascend.Interpret(snapshot, ascend.Facts{
+					CommonWord:    device.Type,
+					Memory:        int64(device.Usedmem),
+					AnnotatedCore: device.Ascend.AnnotatedCore,
+					Template:      device.Ascend.Template,
+					Recorded:      device.Ascend.Recorded,
+					CardMemory:    device.Ascend.CardMemory,
+					NodeRead:      device.Ascend.NodeRead,
+					Mode:          device.Ascend.Mode,
+					ModeReason:    device.Ascend.ModeReason,
+				}, r.ascend.Policy)
+				device.Usedcores, device.Shape, device.Template = result.Cores, result.Shape, result.Template
+				device.UsedCoresRat = result.CoresRat
+				device.CoreAllocationUnknown, device.CoreReason = !result.Known, result.Reason
+			}
 		}
 		interpreted.ContainerDevices[i] = device
 	}
@@ -516,6 +525,7 @@ func (r *podRepo) NodeHolders(_ context.Context, name, uid string) (biz.NodeHold
 		return biz.NodeHolders{}, err
 	}
 	result := biz.NodeHolders{Reservations: make(map[string]biz.DeviceReservation), UncertainDeviceIDs: make(map[string]bool)}
+	coreRats := make(map[string]*big.Rat)
 	snapshot := r.ascend.Snapshot()
 	revision := factInputRevision(snapshot, node)
 	for _, obj := range pods {
@@ -554,7 +564,7 @@ func (r *podRepo) NodeHolders(_ context.Context, name, uid string) (biz.NodeHold
 		}
 		result.UnreadableAllocations = append(result.UnreadableAllocations, allocation.Unreadable...)
 		initDevices := activeInitDevices(current.Spec.InitContainers, pod.Devices, allocation.InitReleased)
-		countedPeaks := addInitReservations(&result, initDevices, allocation, name, uid)
+		countedPeaks := addInitReservationsExact(&result, coreRats, initDevices, allocation, name, uid)
 		for _, container := range pod.Ctrs {
 			if string(allocation.UID) != uid || (container.NodeName != "" && container.NodeName != name) {
 				for _, device := range container.ContainerDevices {
@@ -573,14 +583,24 @@ func (r *podRepo) NodeHolders(_ context.Context, name, uid string) (biz.NodeHold
 				total := result.Reservations[d.UUID]
 				total.Slots++
 				total.MemoryMiB += d.Usedmem
-				total.Cores += d.Usedcores
 				if d.CoreAllocationUnknown {
 					total.CoreUnknown = true
 					total.CoreUnknownCount++
 				}
 				result.Reservations[d.UUID] = total
+				rat := coreRats[d.UUID]
+				if rat == nil {
+					rat = new(big.Rat)
+					coreRats[d.UUID] = rat
+				}
+				rat.Add(rat, biz.ExactDeviceCoreRat(d))
 			}
 		}
+	}
+	for id, rat := range coreRats {
+		total := result.Reservations[id]
+		total.Cores = biz.RoundRatHalfUpInt32(rat)
+		result.Reservations[id] = total
 	}
 	return result, nil
 }
@@ -606,6 +626,17 @@ func activeInitDevices(init []corev1.Container, devices biz.PodDevices, released
 }
 
 func addInitReservations(h *biz.NodeHolders, ids map[string]bool, allocation podfacts.NodeAllocation, name, uid string) map[string]bool {
+	coreRats := make(map[string]*big.Rat, len(ids))
+	counted := addInitReservationsExact(h, coreRats, ids, allocation, name, uid)
+	for id, rat := range coreRats {
+		total := h.Reservations[id]
+		total.Cores += biz.RoundRatHalfUpInt32(rat)
+		h.Reservations[id] = total
+	}
+	return counted
+}
+
+func addInitReservationsExact(h *biz.NodeHolders, coreRats map[string]*big.Rat, ids map[string]bool, allocation podfacts.NodeAllocation, name, uid string) map[string]bool {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -644,8 +675,16 @@ func addInitReservations(h *biz.NodeHolders, ids map[string]bool, allocation pod
 			total.CoreUnknown = true
 			total.CoreUnknownCount++
 		} else {
-			// Device details report whole percentages, including for fractional Ascend templates.
-			total.Cores += int32(math.Round(cores.Value.AsApproximateFloat64()))
+			rat, ok := new(big.Rat).SetString(cores.Value.AsDec().String())
+			if !ok {
+				rat = big.NewRat(int64(math.Round(cores.Value.AsApproximateFloat64())), 1)
+			}
+			acc := coreRats[id]
+			if acc == nil {
+				acc = new(big.Rat)
+				coreRats[id] = acc
+			}
+			acc.Add(acc, rat)
 		}
 		h.Reservations[id] = total
 		counted[id] = true
@@ -676,4 +715,396 @@ func (r *podRepo) FindOne(_ context.Context, podUID string, name string) (*biz.C
 func (r *podRepo) isCachedVersion(pod *corev1.Pod) bool {
 	current, err := r.podLister.Pods(pod.Namespace).Get(pod.Name)
 	return err == nil && current != nil && current.UID == pod.UID && current.ResourceVersion == pod.ResourceVersion
+}
+
+// BuildPodOwnerMetaFromPods projects raw Kubernetes Pods into PodOwnerMeta using default
+// recognized accelerator resources (for snapshot and end-to-end contract tests).
+func BuildPodOwnerMetaFromPods(pods []*corev1.Pod) map[string]biz.PodOwnerMeta {
+	var r *podRepo
+	recognized := r.recognizedGPUDispatchResources()
+	out := make(map[string]biz.PodOwnerMeta, len(pods))
+	for _, pod := range pods {
+		if pod == nil || pod.UID == "" {
+			continue
+		}
+		meta := r.projectPodOwnerMeta(pod, recognized, nil)
+		out[meta.PodUID] = meta
+	}
+	return out
+}
+
+// ListPodOwnerMeta returns the current informer-backed Pod controlling owner, readiness,
+// and spec-complete container summary projection keyed by Pod UID.
+func (r *podRepo) ListPodOwnerMeta(ctx context.Context) (map[string]biz.PodOwnerMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.podLister == nil {
+		return map[string]biz.PodOwnerMeta{}, nil
+	}
+	pods, err := r.podLister.List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	recognized := r.recognizedGPUDispatchResources()
+	ascendSnap := r.ascend.Snapshot()
+	out := make(map[string]biz.PodOwnerMeta, len(pods))
+	for _, pod := range pods {
+		if pod == nil || pod.UID == "" {
+			continue
+		}
+		meta := r.projectPodOwnerMeta(pod, recognized, ascendSnap)
+		out[meta.PodUID] = meta
+	}
+	return out, nil
+}
+
+func (r *podRepo) projectPodOwnerMeta(
+	pod *corev1.Pod,
+	recognized map[corev1.ResourceName]struct{},
+	ascendSnap *devicecatalog.Snapshot,
+) biz.PodOwnerMeta {
+	meta := biz.PodOwnerMeta{
+		PodUID:          string(pod.UID),
+		Namespace:       pod.Namespace,
+		Name:            pod.Name,
+		NodeName:        pod.Spec.NodeName,
+		Phase:           string(pod.Status.Phase),
+		PodReason:       pod.Status.Reason,
+		PodMessage:      pod.Status.Message,
+		Deleting:        pod.DeletionTimestamp != nil,
+		CreatedAt:       pod.CreationTimestamp.Time,
+		CompletionIndex: pod.Labels["batch.kubernetes.io/job-completion-index"],
+		ReplicaIndex:    pod.Labels["training.kubeflow.org/replica-index"],
+	}
+	meta.Role, meta.RoleKind = podRole(pod.Labels)
+	meta.Containers = buildPodContainerSummaries(pod, recognized, ascendSnap)
+
+	hasGPUReq := false
+	for i := range meta.Containers {
+		if meta.Containers[i].RequestedGPU {
+			hasGPUReq = true
+			break
+		}
+	}
+	meta.HAMiAssigned = hamiAssigned(pod.Annotations) || hasGPUReq || (r != nil && r.schedulingCandidate(pod))
+
+	meta.InitUsageReleased = len(pod.Spec.InitContainers) > 0 && allOrdinaryInitSucceeded(pod)
+	if r != nil && r.facts != nil && pod.Spec.NodeName != "" && !biz.IsPodInTerminatedState(pod) {
+		r.applyPodAllocationConfirmation(pod, ascendSnap, &meta)
+	} else if r != nil && biz.IsPodInTerminatedState(pod) &&
+		pod.Spec.NodeName != "" && pod.Annotations[util.AssignedNodeAnnotations] == pod.Spec.NodeName &&
+		slices.ContainsFunc(meta.Containers, func(c biz.PodContainerSummary) bool { return !c.RequestedGPU }) {
+		// Terminal Pods have left the live allocation cache. Retained annotations
+		// identify which individual containers previously held devices.
+		meta.ContainerAllocations = r.podContainerAllocations(pod, nil, ascendSnap)
+	}
+
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			meta.HasReady = true
+			meta.PodReadyStatus = string(cond.Status)
+			meta.PodReadyReason = cond.Reason
+			meta.PodReadyMessage = cond.Message
+			meta.PodReady = cond.Status == corev1.ConditionTrue
+			break
+		}
+	}
+	if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; !isMirror {
+		for i := range pod.OwnerReferences {
+			ref := pod.OwnerReferences[i]
+			if ref.Controller != nil && *ref.Controller {
+				// Static/mirror Pods owned by Node must stay standalone Pod rows.
+				if ref.Kind == "Node" {
+					break
+				}
+				meta.Owner = &biz.WorkloadOwnerRef{
+					APIVersion: ref.APIVersion,
+					Kind:       ref.Kind,
+					Name:       ref.Name,
+					UID:        string(ref.UID),
+				}
+				break
+			}
+		}
+	}
+	return meta
+}
+
+func (r *podRepo) applyPodAllocationConfirmation(pod *corev1.Pod, ascendSnap *devicecatalog.Snapshot, meta *biz.PodOwnerMeta) {
+	var node *corev1.Node
+	if r.nodeLister != nil {
+		if n, err := r.nodeLister.Get(pod.Spec.NodeName); err == nil {
+			node = n
+		}
+	}
+	hasInit := len(pod.Spec.InitContainers) > 0
+	revision := factInputRevision(ascendSnap, node)
+	allocation, ready := r.facts.NodeAllocation(pod.UID, pod.ResourceVersion, revision, hasInit)
+	if !ready {
+		r.onFactsPod(pod)
+		allocation, ready = r.facts.NodeAllocation(pod.UID, pod.ResourceVersion, revision, hasInit)
+		if !ready {
+			meta.AllocationUnconfirmed = true
+			return
+		}
+	}
+	if allocation.UID == "" || (node != nil && allocation.UID != node.UID) {
+		meta.AllocationUnconfirmed = true
+		return
+	}
+	meta.ConfirmedNodeUID = string(allocation.UID)
+	meta.InitUsageReleased = allocation.InitReleased
+	if pod.Annotations[util.AssignedNodeAnnotations] != pod.Spec.NodeName {
+		// A binding identifies the current node, but cannot transfer an allocation
+		// recorded for another node (or one that has been withdrawn).
+		meta.AllocationUnconfirmed = true
+		return
+	}
+	meta.ContainerAllocations = r.podContainerAllocations(pod, node, ascendSnap)
+
+	markUnconfirmed := func(id string) {
+		if meta.UnconfirmedDevices == nil {
+			meta.UnconfirmedDevices = map[string]bool{}
+		}
+		meta.UnconfirmedDevices[id] = true
+	}
+
+	for _, u := range allocation.Unreadable {
+		if u.DeviceID == "" {
+			meta.AllocationUnconfirmed = true
+			return
+		}
+		markUnconfirmed(u.DeviceID)
+	}
+	if hasInit {
+		// Mirror NodeHolders addInitReservations: a phase peak is confirmed when a single
+		// authority establishes known slots and memory (unknown compute cores still preserve memory).
+		peaks := make(map[string]*podfacts.Occupancy, len(allocation.Peaks))
+		for i := range allocation.Peaks {
+			peak := &allocation.Peaks[i]
+			if peak.DeviceID == "" || peak.Node != pod.Spec.NodeName || peak.NodeUID != allocation.UID {
+				continue
+			}
+			if _, duplicate := peaks[peak.DeviceID]; duplicate {
+				peaks[peak.DeviceID] = nil
+			} else {
+				peaks[peak.DeviceID] = peak
+			}
+		}
+		confirmedByDev := make(map[string]bool, len(peaks))
+		for id, peak := range peaks {
+			if peak == nil {
+				markUnconfirmed(id)
+				continue
+			}
+			slots, memory := peak.Quantities["slots"], peak.Quantities["memory"]
+			if slots.Value == nil || memory.Value == nil || slots.Unit != "slots" || memory.Unit != "bytes" {
+				markUnconfirmed(id)
+				continue
+			}
+			confirmedByDev[id] = true
+		}
+		for _, ic := range pod.Spec.InitContainers {
+			if allocation.InitReleased && (ic.RestartPolicy == nil || *ic.RestartPolicy != corev1.ContainerRestartPolicyAlways) {
+				continue
+			}
+			for _, d := range meta.ContainerAllocations[ic.Name] {
+				if d.UUID != "" && !confirmedByDev[d.UUID] {
+					markUnconfirmed(d.UUID)
+				}
+			}
+		}
+	}
+}
+
+func (r *podRepo) recognizedGPUDispatchResources() map[corev1.ResourceName]struct{} {
+	extra := 0
+	if r != nil {
+		extra = len(r.schedulingResourceNames)
+	}
+	out := make(map[corev1.ResourceName]struct{}, extra+8)
+	if r != nil {
+		for name := range r.schedulingResourceNames {
+			out[name] = struct{}{}
+		}
+	}
+	for _, builtIn := range []corev1.ResourceName{
+		"nvidia.com/gpu", "nvidia.com/gpucores", "nvidia.com/gpumem", "nvidia.com/gpumem-percentage", "amd.com/gpu",
+	} {
+		out[builtIn] = struct{}{}
+	}
+	if r != nil && r.factsCatalog != nil {
+		if snap := r.factsCatalog.Snapshot(); snap != nil && snap.Loaded() {
+			for _, names := range snap.ResourceNames {
+				for _, n := range []string{names.Count, names.Memory, names.Compute} {
+					if n != "" {
+						out[corev1.ResourceName(n)] = struct{}{}
+					}
+				}
+			}
+			for _, dialect := range r.factAllocationDialects() {
+				for _, name := range dialect.CatalogResourceNames(snap) {
+					out[name] = struct{}{}
+				}
+			}
+			for n := range snap.NodeResourceNames {
+				if n != "" {
+					out[corev1.ResourceName(n)] = struct{}{}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func isRecognizedAcceleratorResource(name corev1.ResourceName, recognized map[corev1.ResourceName]struct{}) bool {
+	if _, ok := recognized[name]; ok {
+		return true
+	}
+	v := string(name)
+	return (strings.HasPrefix(v, "nvidia.com/mig-") && len(v) > len("nvidia.com/mig-")) ||
+		(strings.HasPrefix(v, "amd.com/gpu-") && len(v) > len("amd.com/gpu-"))
+}
+
+func buildPodContainerSummaries(
+	pod *corev1.Pod,
+	recognized map[corev1.ResourceName]struct{},
+	ascendSnap *devicecatalog.Snapshot,
+) []biz.PodContainerSummary {
+	out := make([]biz.PodContainerSummary, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers))
+	appendOne := func(ctr corev1.Container, kind string, idx int) {
+		status, detail := schedulingContainerStatus(pod, ctr, kind)
+		req := biz.SchedulingContainerRequest{Container: ctr.Name, ContainerKind: kind}
+		seenRes := map[corev1.ResourceName]struct{}{}
+		for _, resList := range []corev1.ResourceList{ctr.Resources.Requests, ctr.Resources.Limits} {
+			for resName, qty := range resList {
+				if _, done := seenRes[resName]; done {
+					continue
+				}
+				if !isRecognizedAcceleratorResource(resName, recognized) {
+					continue
+				}
+				if qty.Sign() <= 0 {
+					continue
+				}
+				seenRes[resName] = struct{}{}
+				req.Resources = append(req.Resources, schedulingResource(ascendSnap, resName, qty))
+			}
+		}
+		var reqPtr *biz.SchedulingContainerRequest
+		if len(req.Resources) > 0 {
+			slices.SortFunc(req.Resources, func(a, b biz.SchedulingResource) int {
+				return strings.Compare(a.Name, b.Name)
+			})
+			reqPtr = &req
+		}
+		out = append(out, biz.PodContainerSummary{
+			Name:         ctr.Name,
+			Kind:         kind,
+			Index:        idx,
+			Image:        ctr.Image,
+			Status:       status,
+			StatusDetail: detail,
+			RequestedGPU: reqPtr != nil,
+			Request:      reqPtr,
+		})
+	}
+	for i, ctr := range pod.Spec.InitContainers {
+		kind := "init"
+		if ctr.RestartPolicy != nil && *ctr.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			kind = "sidecar"
+		}
+		appendOne(ctr, kind, i)
+	}
+	for i, ctr := range pod.Spec.Containers {
+		appendOne(ctr, "regular", i)
+	}
+	return out
+}
+
+// podRoleLabels are framework labels that name a member's role, in lookup order.
+var podRoleLabels = []string{
+	"training.kubeflow.org/replica-type",
+	"training.kubeflow.org/job-role",
+	"jobset.sigs.k8s.io/replicatedjob-name",
+	"volcano.sh/task-spec",
+}
+
+// podRole reads the member's role from the controlling framework's well-known labels.
+func podRole(podLabels map[string]string) (role, kind string) {
+	if index, ok := podLabels["leaderworkerset.sigs.k8s.io/group-index"]; ok && index != "" {
+		return index, biz.PodRoleKindReplicaGroup
+	}
+	if podLabels["ray.io/node-type"] == "head" {
+		return "head", biz.PodRoleKindRole
+	}
+	if group := podLabels["ray.io/group"]; group != "" {
+		return group, biz.PodRoleKindRole
+	}
+	for _, key := range podRoleLabels {
+		if v := podLabels[key]; v != "" {
+			return strings.ToLower(v), biz.PodRoleKindRole
+		}
+	}
+	return "", ""
+}
+
+// hamiAssigned reports whether HAMi recorded a device assignment for the Pod.
+func hamiAssigned(annotations map[string]string) bool {
+	if annotations["hami.io/vgpu-node"] != "" {
+		return true
+	}
+	for key, val := range annotations {
+		if strings.HasPrefix(key, "hami.io/") && strings.HasSuffix(key, "-devices-allocated") && strings.Trim(val, ";:") != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *podRepo) podContainerAllocations(pod *corev1.Pod, node *corev1.Node, snapshot *devicecatalog.Snapshot) map[string]biz.ContainerDevices {
+	r.mutex.RLock()
+	podInfo := r.pods[pod.UID]
+	r.mutex.RUnlock()
+	if podInfo == nil || podInfo.ResourceVersion != pod.ResourceVersion || podInfo.AllocationRevision != factInputRevision(snapshot, node) {
+		// The allocation listener can lag the Pod store, or the node/catalog can
+		// change independently. Decode the immutable inputs used to confirm this Pod.
+		podInfo = r.decodePodInfo(pod, node, snapshot)
+	}
+	out := map[string]biz.ContainerDevices{}
+	slots := mergeContainerDevicesBySlot(len(pod.Spec.InitContainers)+len(pod.Spec.Containers), podInfo.Devices)
+	for i, devices := range slots {
+		if len(devices) == 0 {
+			continue
+		}
+		var name string
+		if i < len(pod.Spec.InitContainers) {
+			name = pod.Spec.InitContainers[i].Name
+		} else {
+			name = pod.Spec.Containers[i-len(pod.Spec.InitContainers)].Name
+		}
+		out[name] = r.interpretContainer(snapshot, &biz.Container{ContainerDevices: devices}).ContainerDevices
+	}
+	return out
+}
+
+func allOrdinaryInitSucceeded(pod *corev1.Pod) bool {
+	statuses := make(map[string]*corev1.ContainerStatus, len(pod.Status.InitContainerStatuses))
+	for i := range pod.Status.InitContainerStatuses {
+		st := &pod.Status.InitContainerStatuses[i]
+		statuses[st.Name] = st
+	}
+	hasOrdinary := false
+	for _, ctr := range pod.Spec.InitContainers {
+		if ctr.RestartPolicy != nil && *ctr.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			continue
+		}
+		hasOrdinary = true
+		st := statuses[ctr.Name]
+		if st == nil || st.State.Terminated == nil || st.State.Terminated.ExitCode != 0 {
+			return false
+		}
+	}
+	return hasOrdinary
 }

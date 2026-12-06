@@ -28,5 +28,6 @@ func initApp(configPath string, web webConfig, ctx context.Context) (*kratos.App
 		newWebServer,
 		newApp,
 		getNodeSelectors,
+		provideOwnerResolver,
 	))
 }

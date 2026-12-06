@@ -7,6 +7,7 @@ import (
 	"github.com/google/wire"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	"vgpu/internal/biz"
 	"vgpu/internal/data/prom"
@@ -30,9 +31,10 @@ var ProviderSet = wire.NewSet(
 
 // Data .
 type Data struct {
-	k8sCl    kubernetes.Interface
-	eventsCl kubernetes.Interface
-	promCl   *prom.Client
+	k8sCl      kubernetes.Interface
+	eventsCl   kubernetes.Interface
+	metadataCl metadata.Interface
+	promCl     *prom.Client
 	// Shared by the repositories, so each resource has one cache.
 	continuity *sharedContinuity
 	informers  informers.SharedInformerFactory
@@ -51,11 +53,16 @@ func NewData(logger log.Logger, promCl *prom.Client) (*Data, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	metadataCl, err := metadata.NewForConfig(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
 	stopCh := make(chan struct{})
 	factory, continuity := newTrackedInformerFactory(k8sCl, informerResyncPeriod)
 	return &Data{
 			k8sCl:      k8sCl,
 			eventsCl:   eventsCl,
+			metadataCl: metadataCl,
 			promCl:     promCl,
 			informers:  factory,
 			continuity: continuity,
@@ -64,6 +71,14 @@ func NewData(logger log.Logger, promCl *prom.Client) (*Data, func(), error) {
 			close(stopCh)
 			log.Info("message", "closing the data resources")
 		}, nil
+}
+
+// MetadataClient returns the Kubernetes metadata-only client used for optional controller owner lookups.
+func (d *Data) MetadataClient() metadata.Interface {
+	if d == nil {
+		return nil
+	}
+	return d.metadataCl
 }
 
 // startInformers starts the informers requested so far and waits for their caches.

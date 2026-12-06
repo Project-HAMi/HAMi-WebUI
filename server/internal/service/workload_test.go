@@ -16,7 +16,7 @@ func workloadTestService(containers []*biz.Container, pods ...*biz.SchedulingPod
 	return NewWorkloadService(NewContainerService(
 		biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger),
 		biz.NewPodUseCase(&containerTestPodRepo{containers: containers}, log.DefaultLogger),
-	), biz.NewSchedulingUsecase(&schedulingTestRepository{pods: pods}))
+	), biz.NewSchedulingUsecase(&schedulingTestRepository{pods: pods}), nil, nil)
 }
 
 func workloadTestContainer(pod, status string) *biz.Container {

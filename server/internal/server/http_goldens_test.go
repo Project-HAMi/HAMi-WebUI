@@ -404,13 +404,285 @@ func newGoldenHTTPHandler(empty bool) (nethttp.Handler, func()) {
 		service.NewCardService(nodeUC, podUC, snapSource),
 		ctrSvc,
 		schedSvc,
-		service.NewWorkloadService(ctrSvc, schedUC),
+		service.NewWorkloadService(ctrSvc, schedUC, nil, nil),
 		deviceConfigSvc,
 		service.NewOverviewService(snapSource),
 		telemetrySvc,
 		aboutSvc,
 	)
 	return handler, promServer.Close
+}
+
+type workloadGoldenPodRepo struct {
+	goldenPodRepo
+	owners map[string]biz.PodOwnerMeta
+}
+
+func (r *workloadGoldenPodRepo) ListPodOwnerMeta(context.Context) (map[string]biz.PodOwnerMeta, error) {
+	return r.owners, nil
+}
+
+type workloadGoldenSchedulingRepo struct {
+	pods []*biz.SchedulingPod
+}
+
+func (r workloadGoldenSchedulingRepo) ListSchedulingPods(context.Context) ([]*biz.SchedulingPod, error) {
+	return r.pods, nil
+}
+
+func (workloadGoldenSchedulingRepo) GetSchedulingPod(context.Context, string, string, string) (*biz.SchedulingDetail, error) {
+	return nil, errors.NotFound("POD_NOT_FOUND", "The selected Pod is no longer available")
+}
+
+type workloadGoldenOwnerResolver struct {
+	parents   map[string]service.OwnerResolution
+	redirects map[string]biz.WorkloadOwnerRef
+}
+
+func (r *workloadGoldenOwnerResolver) Supports(ref biz.WorkloadOwnerRef) bool {
+	switch ref.Kind {
+	case "ReplicaSet", "Deployment", "StatefulSet", "Job":
+		return true
+	}
+	return false
+}
+
+func (r *workloadGoldenOwnerResolver) ResolveParent(_ context.Context, _ string, ref biz.WorkloadOwnerRef) service.OwnerResolution {
+	if res, ok := r.parents[ref.UID]; ok {
+		return res
+	}
+	return service.OwnerResolution{}
+}
+
+func (r *workloadGoldenOwnerResolver) LookupRedirect(uid string) (biz.WorkloadOwnerRef, bool) {
+	ref, ok := r.redirects[uid]
+	return ref, ok
+}
+
+func newWorkloadGoldenHTTPHandler() nethttp.Handler {
+	logger := log.NewStdLogger(io.Discard)
+	at := time.Unix(1700000000, 0).UTC()
+	deployCreated := at.Add(-time.Hour)
+	jobCreated := at.Add(-10 * time.Minute)
+	podCreated := at.Add(-5 * time.Minute)
+
+	ready, schedulable, healthy, configured := true, true, true, true
+	knownNodeField := &obsv1.FieldState{State: resourceview.Known, Source: "node_spec", Scope: "node"}
+	knownDevField := &obsv1.FieldState{State: resourceview.Known, Source: "node_registration", Scope: "device"}
+	knownSrc := []*obsv1.SourceState{{Source: "shared_node_informer", State: resourceview.Known}}
+	uuid := "GPU-1"
+	devID := resourceview.DeviceIdentity{Provider: "NVIDIA", Node: "node-1", NodeUID: types.UID("node-uid-1"), DeviceID: "GPU-1"}
+	snap := resourceview.Snapshot{
+		At: at,
+		Nodes: []resourceview.Node{{
+			UID:            types.UID("node-uid-1"),
+			Name:           "node-1",
+			Ready:          &ready,
+			Schedulable:    &schedulable,
+			States:         map[string]*obsv1.FieldState{"ready": knownNodeField, "schedulable": knownNodeField},
+			Sources:        knownSrc,
+			DeviceCoverage: &obsv1.Coverage{Entity: "device", Observed: 1, Total: proto.Int32(1), Complete: true, Sources: knownSrc},
+		}},
+		Devices: []resourceview.Device{{
+			Identity:   devID,
+			Kind:       "physical",
+			UUID:       &uuid,
+			Vendor:     "nvidia",
+			Model:      "NVIDIA A100",
+			Healthy:    &healthy,
+			Configured: &configured,
+			States: map[string]*obsv1.FieldState{
+				"kind":   knownDevField,
+				"model":  knownDevField,
+				"health": knownDevField,
+				"uuid":   knownDevField,
+			},
+			Sources:              knownSrc,
+			Coverage:             &obsv1.Coverage{Entity: "device", Observed: 1, Total: proto.Int32(1), Complete: true, Sources: knownSrc},
+			MemoryCapacityBytes:  newGoldenQuantity("85899345920", "bytes", "node_registration"),
+			ComputeCapacityShare: newGoldenQuantity("1", "share", "node_registration"),
+		}},
+		NodeCoverage:   &obsv1.Coverage{Entity: "node", Observed: 1, Total: proto.Int32(1), Complete: true, Sources: knownSrc},
+		DeviceCoverage: &obsv1.Coverage{Entity: "device", Observed: 1, Total: proto.Int32(1), Complete: true, Sources: knownSrc},
+	}
+
+	dev := &biz.DeviceInfo{
+		Id:       "GPU-1",
+		AliasId:  "GPU-1",
+		Count:    4,
+		Devmem:   81920,
+		Devcore:  100,
+		Type:     "NVIDIA A100",
+		Mode:     "hami-core",
+		Health:   true,
+		NodeName: "node-1",
+		NodeUid:  "node-uid-1",
+		Provider: biz.NvidiaGPUDevice,
+	}
+	nodeRepo := &goldenNodeRepo{
+		nodes:   []*biz.Node{{Name: "node-1", Uid: "node-uid-1", IsReady: true, IsSchedulable: true, Devices: []*biz.DeviceInfo{dev}}},
+		devices: []*biz.DeviceInfo{dev},
+	}
+
+	deployOwner := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "Deployment", Name: "vllm", UID: "deploy-golden-vllm"}
+	rsOwner := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "vllm-7f8d9c4b6", UID: "rs-golden-vllm"}
+	jobOwner := &biz.WorkloadOwnerRef{APIVersion: "batch/v1", Kind: "Job", Name: "eval-pending", UID: "job-golden-eval"}
+	gpuReq := &biz.SchedulingContainerRequest{
+		Container:     "eval",
+		ContainerKind: "regular",
+		Resources: []biz.SchedulingResource{{
+			Name: "nvidia.com/gpu", Value: "1", Unit: "count", Kind: "count", Vendor: "NVIDIA",
+		}},
+	}
+
+	podRepo := &workloadGoldenPodRepo{
+		goldenPodRepo: goldenPodRepo{
+			containers: []*biz.Container{
+				{
+					Name:       "vllm",
+					PodUID:     "wl-pod-uid-1",
+					PodName:    "vllm-7f8d9c4b6-abcde",
+					Namespace:  "default",
+					NodeName:   "node-1",
+					NodeUID:    "node-uid-1",
+					Status:     biz.ContainerStatusSuccess,
+					CreateTime: podCreated,
+					ContainerDevices: biz.ContainerDevices{{
+						UUID:      "GPU-1",
+						Type:      "NVIDIA A100",
+						Vendor:    biz.NvidiaGPUDevice,
+						Usedmem:   20480,
+						Usedcores: 50,
+						Shape:     biz.SplitShapeSoft,
+					}},
+				},
+				{
+					Name:       "canary",
+					PodUID:     "wl-pod-uid-3",
+					PodName:    "canary-0",
+					Namespace:  "serving",
+					NodeName:   "node-1",
+					NodeUID:    "node-uid-1",
+					Status:     biz.ContainerStatusSuccess,
+					CreateTime: podCreated,
+					ContainerDevices: biz.ContainerDevices{{
+						UUID:      "GPU-1",
+						Type:      "NVIDIA A100",
+						Vendor:    biz.NvidiaGPUDevice,
+						Usedmem:   10240,
+						Usedcores: 25,
+						Shape:     biz.SplitShapeSoft,
+					}},
+				},
+			},
+		},
+		owners: map[string]biz.PodOwnerMeta{
+			"wl-pod-uid-1": {
+				PodUID:           "wl-pod-uid-1",
+				Namespace:        "default",
+				Name:             "vllm-7f8d9c4b6-abcde",
+				NodeName:         "node-1",
+				ConfirmedNodeUID: "node-uid-1",
+				Phase:            "Running",
+				HasReady:         true,
+				PodReady:         true,
+				PodReadyStatus:   "True",
+				HAMiAssigned:     true,
+				CreatedAt:        podCreated,
+				Owner:            rsOwner,
+				Containers: []biz.PodContainerSummary{{
+					Name:         "vllm",
+					Kind:         "regular",
+					Image:        "registry.example.com/vllm:v0.7.0",
+					Status:       biz.ContainerStatusSuccess,
+					RequestedGPU: true,
+				}},
+			},
+			"wl-pod-uid-2": {
+				PodUID:       "wl-pod-uid-2",
+				Namespace:    "batch",
+				Name:         "eval-pending-0",
+				Phase:        "Pending",
+				HAMiAssigned: true,
+				CreatedAt:    at,
+				Owner:        jobOwner,
+				Containers: []biz.PodContainerSummary{{
+					Name:         "eval",
+					Kind:         "regular",
+					Image:        "registry.example.com/eval:v1.0.0",
+					Status:       biz.ContainerStatusWaiting,
+					RequestedGPU: true,
+					Request:      gpuReq,
+				}},
+			},
+			"wl-pod-uid-3": {
+				PodUID:           "wl-pod-uid-3",
+				Namespace:        "serving",
+				Name:             "canary-0",
+				NodeName:         "node-1",
+				ConfirmedNodeUID: "node-uid-1",
+				Phase:            "Running",
+				HasReady:         true,
+				PodReady:         true,
+				PodReadyStatus:   "True",
+				HAMiAssigned:     true,
+				CreatedAt:        podCreated,
+				Containers: []biz.PodContainerSummary{{
+					Name:         "canary",
+					Kind:         "regular",
+					Image:        "registry.example.com/canary:v1.0.0",
+					Status:       biz.ContainerStatusSuccess,
+					RequestedGPU: true,
+				}},
+			},
+		},
+	}
+
+	schedRepo := workloadGoldenSchedulingRepo{
+		pods: []*biz.SchedulingPod{{
+			UID:           "wl-pod-uid-2",
+			Name:          "eval-pending-0",
+			Namespace:     "batch",
+			CreatedAt:     at,
+			SchedulerName: "hami-scheduler",
+			Stage:         "waiting",
+			ReasonCodes:   []string{"CardInsufficientMemory"},
+			ReasonSource:  "hami",
+			Requests:      []biz.SchedulingContainerRequest{*gpuReq},
+		}},
+	}
+
+	resolver := &workloadGoldenOwnerResolver{
+		parents: map[string]service.OwnerResolution{
+			"rs-golden-vllm":     {Parent: deployOwner, Revision: "1"},
+			"deploy-golden-vllm": {CreatedAt: deployCreated},
+			"job-golden-eval":    {CreatedAt: jobCreated},
+		},
+		redirects: map[string]biz.WorkloadOwnerRef{
+			"rs-golden-vllm-old": *deployOwner,
+		},
+	}
+
+	nodeUC := biz.NewNodeUsecase(nodeRepo, logger)
+	podUC := biz.NewPodUseCase(podRepo, logger)
+	schedUC := biz.NewSchedulingUsecase(schedRepo)
+	snapSource := resourceview.WithObservations(goldenSnapshotSource{snapshot: snap}, nil)
+	ctrSvc := service.NewContainerService(nodeUC, podUC)
+	schedSvc := service.NewSchedulingService(schedUC)
+	workloadSvc := service.NewWorkloadService(ctrSvc, schedUC, resolver, snapSource)
+
+	return NewAPIHandler(
+		&conf.Bootstrap{Server: &conf.Server{Http: &conf.Server_HTTP{}}},
+		service.NewNodeService(nodeUC, podUC, snapSource),
+		service.NewCardService(nodeUC, podUC, snapSource),
+		ctrSvc,
+		schedSvc,
+		workloadSvc,
+		service.NewDeviceConfigService(devicecatalog.Static{Current: &devicecatalog.Snapshot{State: devicecatalog.StateLoaded}}),
+		service.NewOverviewService(snapSource),
+		service.NewTelemetryServiceWithReader(telemetry.NewHistoricalObservationReaderWithQuerier(goldenRangeQuerier{at: at})),
+		service.NewAboutService(nil, nodeUC, goldenClusterRepo{}, logger),
+	)
 }
 
 func TestHTTPJSONGoldens(t *testing.T) {
@@ -420,6 +692,7 @@ func TestHTTPJSONGoldens(t *testing.T) {
 	cases := []struct {
 		name       string
 		empty      bool
+		workload   bool
 		method     string
 		target     string
 		body       string
@@ -445,12 +718,20 @@ func TestHTTPJSONGoldens(t *testing.T) {
 		{name: "api-v1-scheduling-pod.json", empty: false, method: "GET", target: "/api/v1/scheduling/pods/default/train-job-0?uid=pod-uid-1", wantStatus: 200},
 		{name: "api-v1-device-config.json", empty: false, method: "GET", target: "/api/v1/device-config", wantStatus: 200},
 		{name: "api-v1-about.json", empty: false, method: "GET", target: "/api/v1/about", wantStatus: 200},
+		{name: "api-v1-workloads.json", workload: true, method: "GET", target: "/api/v1/workloads?page=1&pageSize=10", wantStatus: 200},
+		{name: "api-v1-workload-detail.json", workload: true, method: "GET", target: "/api/v1/workloads/deploy-golden-vllm", wantStatus: 200},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			handler, cleanup := newGoldenHTTPHandler(tc.empty)
-			defer cleanup()
+			var handler nethttp.Handler
+			if tc.workload {
+				handler = newWorkloadGoldenHTTPHandler()
+			} else {
+				var cleanup func()
+				handler, cleanup = newGoldenHTTPHandler(tc.empty)
+				defer cleanup()
+			}
 			var reqBody io.Reader
 			if tc.body != "" {
 				reqBody = bytes.NewBufferString(tc.body)
@@ -564,6 +845,32 @@ func TestAPIHandlerRejectsLegacyAndPrivateRoutes(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		if rec.Code != nethttp.StatusNotFound {
 			t.Errorf("%s %s status = %d, want 404 (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestWorkloadGoldenRedirectUID(t *testing.T) {
+	handler := newWorkloadGoldenHTTPHandler()
+	for _, legacyUID := range []string{"rs-golden-vllm", "rs-golden-vllm-old"} {
+		req := httptest.NewRequest(nethttp.MethodGet, "/api/v1/workloads/"+legacyUID, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != nethttp.StatusOK {
+			t.Fatalf("GET /api/v1/workloads/%s status = %d, want 200 (body=%s)", legacyUID, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			RedirectUid string `json:"redirectUid"`
+			Summary     struct {
+				Owner struct {
+					Uid string `json:"uid"`
+				} `json:"owner"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal %s: %v", legacyUID, err)
+		}
+		if body.RedirectUid != "deploy-golden-vllm" || body.Summary.Owner.Uid != "deploy-golden-vllm" {
+			t.Fatalf("GET /api/v1/workloads/%s = %+v, want redirectUid=deploy-golden-vllm", legacyUID, body)
 		}
 	}
 }

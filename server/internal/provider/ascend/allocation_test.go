@@ -1,6 +1,7 @@
 package ascend
 
 import (
+	"math/big"
 	"os"
 	"reflect"
 	"testing"
@@ -52,17 +53,22 @@ func TestInterpretMatchesHAMiShippedTemplates(t *testing.T) {
 		memory   int64
 		template string
 		cores    int32
+		coresRat *big.Rat
 	}{
-		{"Ascend910A", 2184, "vir02", 7},
-		{"Ascend910B2", 8192, "vir03_1c_8g", 13},
-		{"Ascend910B4", 8192, "vir05_1c_8g", 25},
-		{"Ascend910B4-1", 32768, "vir10_3c_32g", 50},
-		{"Ascend310P", 6144, "vir02", 25},
+		{"Ascend910A", 2184, "vir02", 7, big.NewRat(200, 30)},
+		{"Ascend910B2", 8192, "vir03_1c_8g", 13, big.NewRat(25, 2)},
+		{"Ascend910B4", 8192, "vir05_1c_8g", 25, big.NewRat(25, 1)},
+		{"Ascend910B4-1", 32768, "vir10_3c_32g", 50, big.NewRat(50, 1)},
+		{"Ascend310P", 6144, "vir02", 25, big.NewRat(25, 1)},
 	}
 	for _, tt := range tests {
 		got := Interpret(catalog, Facts{CommonWord: tt.word, Memory: tt.memory, Mode: ModeTemplate}, PolicyUnknown)
-		if want := (Result{Shape: ShapeTemplate, Template: tt.template, Cores: tt.cores, Known: true}); got != want {
+		want := Result{Shape: ShapeTemplate, Template: tt.template, Cores: tt.cores, Known: true}
+		if got.Shape != want.Shape || got.Template != want.Template || got.Cores != want.Cores || got.Known != want.Known || got.Reason != want.Reason {
 			t.Errorf("%s %d = %+v, want %+v", tt.word, tt.memory, got, want)
+		}
+		if got.CoresRat == nil || got.CoresRat.Cmp(tt.coresRat) != 0 {
+			t.Errorf("%s %d CoresRat = %v, want %v", tt.word, tt.memory, got.CoresRat, tt.coresRat)
 		}
 	}
 }
@@ -98,8 +104,16 @@ func TestInterpretShapesAndReasons(t *testing.T) {
 		{"the applied template name wins over memory", catalog, Facts{CommonWord: "Ascend910B3", Memory: 20000, Template: "vir10_3c_32g", Mode: ModeTemplate}, "", Result{Shape: ShapeTemplate, Template: "vir10_3c_32g", Cores: 50, Known: true}},
 	}
 	for _, tt := range tests {
-		if got := Interpret(tt.snapshot, tt.facts, tt.policy); got != tt.want {
+		got := Interpret(tt.snapshot, tt.facts, tt.policy)
+		if got.Shape != tt.want.Shape || got.Template != tt.want.Template || got.Cores != tt.want.Cores || got.Known != tt.want.Known || got.Reason != tt.want.Reason {
 			t.Errorf("%s: %+v, want %+v", tt.name, got, tt.want)
+		}
+		if tt.want.Known {
+			if got.CoresRat == nil {
+				t.Errorf("%s: expected non-nil CoresRat for known result", tt.name)
+			}
+		} else if got.CoresRat != nil {
+			t.Errorf("%s: expected nil CoresRat for unknown result, got %v", tt.name, got.CoresRat)
 		}
 	}
 }

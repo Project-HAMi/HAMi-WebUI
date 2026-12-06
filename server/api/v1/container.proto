@@ -72,6 +72,16 @@ message ContainerReply {
   string allocation_shape_reason = 31;
   optional double cpu_limit_cores = 32;
   optional int64 memory_limit_bytes = 33;
+  // Resolved controlling workload owner (e.g. Deployment, Job, PyTorchJob, or standalone Pod).
+  WorkloadOwner owner = 34;
+}
+
+// WorkloadOwner identifies the controlling workload root of a Pod.
+message WorkloadOwner {
+  string api_version = 1;
+  string kind = 2;
+  string name = 3;
+  string uid = 4;
 }
 
 message ContainerDevice {
