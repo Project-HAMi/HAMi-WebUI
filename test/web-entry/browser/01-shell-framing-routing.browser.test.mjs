@@ -7,6 +7,13 @@ import { expectedIconIds } from '../../../packages/web/test/expected-icon-catalo
 
 import { createBrowserSuite } from './support/harness.mjs'
 import {
+  makeCard,
+  makeContainer,
+  makePod,
+  makeWorkloadDetail,
+  makeWorkloadListResponse,
+} from './support/fixtures.mjs'
+import {
   basePath,
   deepRoute,
   selectTrendRange,
@@ -319,7 +326,7 @@ test('Escape dismisses the full version before closing the About dialog', async(
     await page.route('**/api/v1/about', route => route.fulfill({
       json: { checkedAt: '2026-11-17T12:00:00Z', kubernetesVersion: fullVersion },
     }))
-    await page.goto(`${target}${deepRoute}`)
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
     await page.locator('.side-about').click()
     const version = page.getByRole('button', { name: fullVersion, exact: true })
     const hint = page.getByRole('tooltip').filter({ hasText: fullVersion })
@@ -336,11 +343,10 @@ test('Escape dismisses the full version before closing the About dialog', async(
 test('About panel vendor tabs show left and right scroll arrows when overflowing and scroll cleanly', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ viewport: { width: 1280, height: 900 }, locale: 'en-US' }, async(page) => {
-    await page.emulateMedia({ reducedMotion: 'reduce' })
     await page.route('**/api/v1/about', route => route.fulfill({
       json: { checkedAt: '2026-11-17T12:00:00Z', kubernetesVersion: 'v1.31.0' },
     }))
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
     await page.locator('.side-about').click()
     await page.locator('.environment-sources').waitFor()
 
@@ -510,14 +516,15 @@ test('old physical bookmarks are replaced by the standard accelerator list and k
     page.on('request', request => {
       if (new URL(request.url()).pathname.endsWith('/overview/inventory')) compactRequests.push(request.url())
     })
-    await page.goto(target + basePath + 'nodes')
-    await page.goto(target + basePath + 'accelerators?scope=physical&type=NVIDIA&q=gpu')
+    await page.goto(target + basePath + 'nodes', { waitUntil: 'domcontentloaded' })
+    await page.locator('.node-admin-page').waitFor()
+    await page.goto(target + basePath + 'accelerators?scope=physical&type=NVIDIA&q=gpu', { waitUntil: 'domcontentloaded' })
     await page.waitForURL(url => url.pathname === basePath + 'accelerators' && !url.searchParams.has('scope'))
     assert.deepEqual(Object.fromEntries(new URL(page.url()).searchParams), { type: 'NVIDIA', q: 'gpu' })
     await page.locator('.accelerator-table tbody').getByRole('link', { name: 'gpu-1', exact: true }).waitFor()
     await page.locator('.card-admin-top-wrap .pie canvas').waitFor()
     assert.ok(compactRequests.length > 0)
-    await page.goBack()
+    await page.goBack({ waitUntil: 'domcontentloaded' })
     await page.waitForURL(target + basePath + 'nodes')
   })
 })
@@ -551,8 +558,10 @@ test('router recovers once from transient chunk 404 during rolling upgrade and a
       return route.continue()
     })
 
-    await page.goto(`${target}${basePath}overview`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}overview`, { waitUntil: 'domcontentloaded' })
     await page.getByRole('link', { name: 'Nodes', exact: true }).waitFor()
+    await page.locator('.home-bottom-trend-row .echarts canvas').first().waitFor()
+    await page.locator('.model-distribution').waitFor()
 
     // Phase 1: a transient 404 on the lazy Nodes chunk recovers via a single controlled reload.
     documentNavigations = 0
@@ -562,7 +571,7 @@ test('router recovers once from transient chunk 404 during rolling upgrade and a
     await page.locator('.node-admin-page').waitFor()
     await waitUntil(() => transientDropped && documentNavigations >= 1, 'Expected one controlled reload on transient chunk 404')
     assert.equal(documentNavigations, 1, 'Transient chunk 404 should trigger exactly one reload')
-    await page.waitForLoadState('networkidle')
+    await page.locator('.node-table tbody tr').first().waitFor()
 
     // Phase 2: a permanent 404 on the lazy Workloads chunk must trigger at most one reload, never a loop.
     documentNavigations = 0
@@ -605,7 +614,7 @@ test('deep-link Back falls back to owning list while in-app Back preserves filte
 
   for (const item of deepLinkCases) {
     await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 800 } }, async(page) => {
-      await page.goto(item.url, { waitUntil: 'networkidle' })
+      await page.goto(item.url, { waitUntil: 'domcontentloaded' })
       await page.locator('.layout-page-header__back').waitFor()
       await page.locator('.layout-page-header__back').click()
       await page.waitForURL((url) => url.pathname === item.expectedPathname && url.search === item.expectedSearch)
@@ -627,36 +636,32 @@ test('deep-link Back falls back to owning list while in-app Back preserves filte
       nodes: [{ uid: 'node-1', name: 'node-1' }],
     })
     await page.route('**/api/v1/workloads?*', (route) => route.fulfill({
-      json: {
-        items: [filteredGroup],
-        total: 1,
-        statusCounts: { all: 1, pending: 0, waiting: 0, success: 0, abnormal: 1, closed: 0 },
-        namespaceCounts: { 'lab-npu': 1 },
-        nodeCounts: { 'node-1': 1 },
-        deviceCounts: { 'gpu-1': 1 },
-      },
+      json: makeWorkloadListResponse([filteredGroup], { deviceCounts: { 'gpu-1': 1 } }),
     }))
     await page.route('**/api/v1/workloads/wl-filtered*', (route) => route.fulfill({
-      json: {
+      json: makeWorkloadDetail({
+        uid: 'wl-filtered',
+        name: 'npu-crash',
+        namespace: 'lab-npu',
         summary: filteredGroup,
-        pods: [{
+        pods: [makePod({
           podUid: 'pod-npu',
           name: 'npu-crash-0',
           namespace: 'lab-npu',
           nodeName: 'node-1',
           nodeUid: 'node-1',
           ready: false,
-          pending: false,
           status: 'error',
           createTime: '2026-09-12T00:00:00Z',
-          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-          containers: [{ name: 'worker', kind: 'regular', status: 'error', allocationState: 'allocated', detailSupported: true, allocatedMem: 8192, allocatedCores: 50, allocatedCoresKnown: true, devices: [{ id: 'gpu-1', allocatedMem: 8192, allocatedCores: 50 }] }],
-        }],
-        cards: [{ deviceId: 'gpu-1', nodeUid: 'node-1', nodeName: 'node-1', vendor: 'Ascend', model: 'Ascend910B2', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192', podUids: ['pod-npu'] }],
-        groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-npu'], pendingPods: 0, abnormalPods: 1 }],
-      },
+          containers: [makeContainer({ status: 'error', deviceId: 'gpu-1', allocatedMem: 8192, allocatedCores: 50 })],
+        })],
+        cards: [makeCard({
+          deviceId: 'gpu-1', nodeUid: 'node-1', nodeName: 'node-1', vendor: 'Ascend', model: 'Ascend910B2',
+          memoryMib: '8192', memoryTotalMib: '65536', podUids: ['pod-npu'],
+        })],
+      }),
     }))
-    await page.goto(`${target}${basePath}workloads?status=abnormal&namespace=lab-npu`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads?status=abnormal&namespace=lab-npu`, { waitUntil: 'domcontentloaded' })
     const link = page.locator('.workload-table a.workload-group-name', { hasText: 'npu-crash' })
     await link.waitFor()
     await link.click()

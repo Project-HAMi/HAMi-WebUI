@@ -2,13 +2,16 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { createBrowserSuite } from './support/harness.mjs'
+import { makeNode, makePhysicalInventory } from './support/fixtures.mjs'
 import {
   basePath,
   captureTrendScreenshot,
   coverageFixture,
+  createGate,
   fulfillWorkloadFixture,
   listFixture,
   localSearchRows,
+  waitForSidebar,
   waitUntil,
 } from './support/helpers.mjs'
 
@@ -95,9 +98,9 @@ test('node device allocation uses two node-scoped batches and shows at most four
     for (const count of [0, 1, 4, 5, 8]) {
       Object.assign(state, nodeAllocationFixture(count))
       const start = requests.length
-      await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=incorrect-url-name`, { waitUntil: 'networkidle' })
+      await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=incorrect-url-name`, { waitUntil: 'domcontentloaded' })
       const section = page.getByRole('region', { name: 'Device allocation', exact: true })
-      await section.waitFor()
+      await page.locator('section.node-allocation[aria-busy="false"]').waitFor()
       const cards = section.locator('article[data-device-id]:visible')
       assert.equal(await cards.count(), Math.min(count, 4), `Node with ${count} devices has the wrong initial visible count`)
       if (!count) await section.getByText('No device records for this node', { exact: true }).waitFor()
@@ -126,7 +129,8 @@ test('node device allocation keyboard expansion and occupancy drawer preserve id
   await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 800 } }, async(page) => {
     const state = nodeAllocationFixture()
     const requests = await installNodeAllocationFixture(page, state)
-    await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('section.node-allocation[aria-busy="false"]').waitFor()
     const section = page.getByRole('region', { name: 'Device allocation', exact: true })
     const expand = section.getByRole('button', { name: 'Show 4 more devices', exact: true })
     await expand.focus()
@@ -258,7 +262,8 @@ test('node device allocation remains readable in Chinese and English across comm
   for (const locale of ['zh-CN', 'en-US']) {
     await suite.withPage({ locale, viewport: { width: 1366, height: 900 } }, async(page) => {
       await installNodeAllocationFixture(page, state)
-      await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'networkidle' })
+      await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'domcontentloaded' })
+      await page.locator('section.node-allocation[aria-busy="false"]').waitFor()
       const section = page.getByRole('region', { name: locale === 'zh-CN' ? '设备分配' : 'Device allocation', exact: true })
       await section.waitFor()
       assert.equal(await section.locator('article[data-device-id]:visible').count(), 4)
@@ -269,6 +274,7 @@ test('node device allocation remains readable in Chinese and English across comm
         await page.setViewportSize({ width, height: 900 })
         if (collapsed) {
           await page.getByRole('button', { name: locale === 'zh-CN' ? '收起侧栏' : 'Collapse sidebar', exact: true }).click()
+          await waitForSidebar(page)
           await waitUntil(async() => (await section.boundingBox()).width > 250, 'The collapsed sidebar did not release space for narrow node details')
         }
         await section.scrollIntoViewIfNeeded()
@@ -359,7 +365,8 @@ test('node device allocation never turns failed or incomplete holder data into f
     ]) {
       state.containerStatus = scenario.status
       state.containerPayload = scenario.payload
-      await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'networkidle' })
+      await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'domcontentloaded' })
+      await page.locator('section.node-allocation[aria-busy="false"]').waitFor()
       const section = page.getByRole('region', { name: 'Device allocation', exact: true })
       const cards = section.locator('article[data-device-id]:visible')
       assert.equal(await cards.count(), 4, `${scenario.label}: device inventory disappeared with its holders`)
@@ -381,7 +388,7 @@ test('node device allocation never turns failed or incomplete holder data into f
     Object.assign(state.devices[0], { mode: 'mig', vgpuUsed: 1, memoryUsed: 10240, coreUsed: 0 })
     state.containers = [state.containers[0]]
     state.containers[0].devices = [{ id: allocationDeviceIDs[0], allocationShape: 'mig', template: '1g.10gb', allocatedCoresKnown: false }]
-    await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'domcontentloaded' })
     const card = section.locator('article[data-device-id]')
     await card.getByText('Allocation details are incomplete', { exact: true }).waitFor()
     assert.equal(await card.getByText('10 GiB', { exact: true }).count(), 1, 'Known inventory memory was discarded with missing allocation fields')
@@ -399,7 +406,7 @@ test('node device allocation never turns failed or incomplete holder data into f
     await drawer.waitFor({ state: 'hidden' })
     state.devices[0].mode = 'hami-core'
     state.containers[0].devices[0].allocationShape = 'soft'
-    await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'domcontentloaded' })
     await card.getByText('Allocation details are incomplete', { exact: true }).waitFor()
     await card.getByRole('button', { name: `View occupancy for ${allocationDeviceIDs[0]}`, exact: true }).click()
     await drawer.waitFor()
@@ -459,7 +466,8 @@ test('node device allocation retains the same allocation display when opening de
         Array.from(track.querySelectorAll('.split-meter__part')).filter((part) => part.getBoundingClientRect().width > 0).length))
       return { values, parts }
     }
-    await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('section.node-allocation[aria-busy="false"]').waitFor()
     const firstCard = page.getByRole('region', { name: 'Device allocation', exact: true })
       .locator(`article[data-device-id="${allocationDeviceIDs[0]}"]`)
     const nodeSplit = firstCard.locator('.device-split')
@@ -500,11 +508,9 @@ test('node allocation loading follows identity and both allocation snapshots wit
     await t.test(`${width}px ${first} first`, async() => {
       await suite.withPage({ locale: 'en-US', viewport: { width, height: 1000 } }, async(page) => {
         const requests = await installNodeAllocationFixture(page, nodeAllocationFixture())
-        const gates = Object.fromEntries(['node', 'devices', 'containers'].map((key) => {
-          let release
-          const promise = new Promise((resolve) => { release = resolve })
-          return [key, { promise, release, delivered: false }]
-        }))
+        const gates = Object.fromEntries(['node', 'devices', 'containers'].map((key) => [
+          key, { ...createGate(), delivered: false },
+        ]))
         for (const [key, pattern] of [
           ['node', `**/api/v1/nodes/${allocationNode.uid}`],
           ['devices', '**/api/v1/devices?*'],
@@ -522,9 +528,7 @@ test('node allocation loading follows identity and both allocation snapshots wit
           if (width === 375) {
             await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click()
             // Compare allocation layouts at the same content width.
-            await page.locator('.page-aside').evaluate(async(aside) => {
-              await Promise.all(aside.getAnimations().map((animation) => animation.finished))
-            })
+            await waitForSidebar(page)
           }
           assert.equal(await page.locator('.node-allocation').count(), 0, 'Unknown node identity must not imply four real devices or a split mode')
           assert.equal(requests.length, 0, 'Allocation requests need the resolved node identity')
@@ -588,15 +592,15 @@ test('node pagination keeps the detail return position and adjusts to filters an
       await rows.first().getByText(firstNode, { exact: true }).waitFor()
       assert.equal(await rows.count(), count)
     }
-    await page.goto(`${target}${basePath}nodes?q=gpu&page=2`)
+    await page.goto(`${target}${basePath}nodes?q=gpu&page=2`, { waitUntil: 'domcontentloaded' })
     await expectPage('gpu-11', 10)
-    await page.reload()
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await expectPage('gpu-11', 10)
     await page.locator('.table-plus-pagination').getByText('3', { exact: true }).click()
     await expectPage('gpu-21', 5)
     await rows.first().getByRole('link', { name: 'gpu-21', exact: true }).click()
     await page.waitForURL('**/nodes/node-21?*')
-    await page.goBack()
+    await page.goBack({ waitUntil: 'domcontentloaded' })
     await expectPage('gpu-21', 5)
 
     nodes = nodes.slice(0, 12)
@@ -616,7 +620,7 @@ test('node pagination keeps the detail return position and adjusts to filters an
     await page.getByText('20 / page', { exact: true }).click()
     await expectPage('gpu-1', 12)
     await page.waitForURL((url) => url.searchParams.get('pageSize') === '20' && !url.searchParams.has('page'))
-    await page.reload()
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await expectPage('gpu-1', 12)
   })
 })
@@ -635,8 +639,9 @@ test('node rankings open the same node UID as the current table after a node is 
           coreTotal: 100, coreUsed: 0, coreAllocationPercent: 0, memoryTotal: 1024 },
       ]) })
     })
-    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'domcontentloaded' })
     const row = page.locator('.node-table').getByRole('link', { name, exact: true })
+    await row.waitFor()
     assert.equal(await row.getAttribute('href'), `${basePath}nodes/${uid}?nodeName=${name}`)
     const rows = page.locator('.node-table tbody tr')
     assert.equal(await rows.filter({ has: page.getByRole('link', { name, exact: true }) }).getByText('--', { exact: true }).count(), 2)
@@ -673,7 +678,7 @@ test('Ascend node rates and capacity come from one inventory snapshot, with per-
         trendQueries.push(Object.fromEntries(parsed.searchParams))
       }
     })
-    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'domcontentloaded' })
     const row = page.locator('.node-table tbody tr').first()
     await row.getByText('29.69%', { exact: true }).waitFor()
     await row.getByText('0%', { exact: true }).waitFor()
@@ -705,11 +710,11 @@ test('node detail distinguishes a removed node from an incomplete inventory or a
       [200, { uid: 'removed-uid', name: 'old-server-node' }, 'error'],
     ]) {
       response = { status, json }
-      await page.goto(`${target}${basePath}nodes/removed-uid`)
+      await page.goto(`${target}${basePath}nodes/removed-uid`, { waitUntil: 'domcontentloaded' })
       await page.getByTestId(`detail-page-${state}`).waitFor()
     }
     await page.route('**/api/v1/nodes', (route) => route.fulfill({ json: { list: [] } }))
-    await page.goto(`${target}${basePath}nodes`)
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'domcontentloaded' })
     await page.getByTestId('stateful-table-error').waitFor()
     assert.equal(await page.getByTestId('stateful-table-empty').count(), 0, 'An older roster cannot confirm there are no nodes')
   })
@@ -720,29 +725,29 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
   await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 800 } }, async(page) => {
 
     const nodesByUid = {
-      'node-h100': {
-        uid: 'node-h100', name: 'nvidia-h100-001', ip: '192.0.2.50', isReady: true, isSchedulable: true,
+      'node-h100': makeNode({
+        uid: 'node-h100', name: 'nvidia-h100-001', ip: '192.0.2.50',
         providers: ['NVIDIA'], type: ['NVIDIA-H100-SXM5-80GB'], cardCnt: 2,
         coreTotal: 200, memoryTotal: 163840, coreAllocationPercent: 0, memoryAllocationPercent: 0,
         inventoryCoverage: coverageFixture('device', 2),
-      },
-      'node-ascend': {
-        uid: 'node-ascend', name: 'ascend-910b3-000', ip: '192.0.2.51', isReady: true, isSchedulable: true,
+      }),
+      'node-ascend': makeNode({
+        uid: 'node-ascend', name: 'ascend-910b3-000', ip: '192.0.2.51',
         providers: ['Ascend'], type: ['Ascend910B3'], cardCnt: 8,
         coreTotal: 800, memoryTotal: 524288, coreAllocationPercent: 9.375, memoryAllocationPercent: 9.375,
         inventoryCoverage: coverageFixture('device', 8),
-      },
-      'node-mixed': {
-        uid: 'node-mixed', name: 'mixed-node-000', ip: '192.0.2.52', isReady: true, isSchedulable: true,
+      }),
+      'node-mixed': makeNode({
+        uid: 'node-mixed', name: 'mixed-node-000', ip: '192.0.2.52',
         providers: ['Ascend', 'NVIDIA'], type: ['Ascend910B3', 'NVIDIA-A100'], cardCnt: 4,
         coreTotal: 400, memoryTotal: 262144, coreAllocationPercent: 10, memoryAllocationPercent: 10,
         inventoryCoverage: coverageFixture('device', 4),
-      },
-      'node-incomplete': {
-        uid: 'node-incomplete', name: 'ascend-910c-000', ip: '192.0.2.53', isReady: true, isSchedulable: true,
+      }),
+      'node-incomplete': makeNode({
+        uid: 'node-incomplete', name: 'ascend-910c-000', ip: '192.0.2.53',
         providers: ['Ascend'], type: ['Ascend910C'],
         inventoryCoverage: { entity: 'device', observed: 0, complete: false },
-      },
+      }),
     }
 
     const h100Devices = [
@@ -804,12 +809,7 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
     })
     await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { code: 0, list: listDevices, total: listDevices.length } }))
     await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({
-      json: {
-        nodes: inventoryNodes,
-        devices: inventoryDevices,
-        nodeCoverage: coverageFixture('node', inventoryNodes.length),
-        deviceCoverage: coverageFixture('device', inventoryDevices.length),
-      },
+      json: makePhysicalInventory(inventoryNodes, inventoryDevices),
     }))
 
     const readNodeWording = async() => ({
@@ -818,16 +818,17 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
     })
 
     // 1. P1-07: confirmed unhealthy idle H100 displays Abnormal / 异常 alongside idle text, while omitted physical health stays unknown.
+    await page.goto(`${target}${basePath}nodes/node-h100`, { waitUntil: 'domcontentloaded' })
+    await page.locator('section.node-allocation[aria-busy="false"]').waitFor()
     for (const [locale, expectedBadge, sectionName, idleText] of [
       ['en', 'Abnormal', 'Device allocation', 'No allocations'],
       ['zh-CN', '异常', '设备分配', '暂无分配'],
     ]) {
+      await page.setViewportSize({ width: 1280, height: 800 })
       if (locale === 'zh-CN') {
         await page.getByRole('button', { name: '中文', exact: true }).click()
         await page.locator('html[lang="zh-CN"]').waitFor()
       }
-      await page.setViewportSize({ width: 1280, height: 800 })
-      await page.goto(`${target}${basePath}nodes/node-h100`, { waitUntil: 'networkidle' })
       const section = page.getByRole('region', { name: sectionName, exact: true })
       const badCard = section.locator('article[data-device-id="GPU-bad-h100"]')
       const missingCard = section.locator('article[data-device-id="GPU-missing-health"]')
@@ -871,25 +872,30 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
         en: { memoryTitle: 'Schedulable Accelerator Memory', trendTitles: ['Accelerator Compute Trend', 'Accelerator Memory Trend'] },
       }],
     ]
-    for (const [uid, expected] of wordingExpectations) {
-      await page.goto(`${target}${basePath}nodes/${uid}`, { waitUntil: 'networkidle' })
-      await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
-      assert.deepEqual(await readNodeWording(), expected.zh, `ZH wording mismatch for ${uid}`)
+    let currentLang = 'zh'
+    const switchLang = async(next) => {
+      if (currentLang === next) return
+      await page.getByRole('button', { name: next === 'zh' ? '中文' : 'English', exact: true }).click()
+      await page.locator(`html[lang="${next === 'zh' ? 'zh-CN' : 'en'}"]`).waitFor()
+      currentLang = next
     }
-    await page.getByRole('button', { name: 'English', exact: true }).click()
-    await page.locator('html[lang="en"]').waitFor()
     for (const [uid, expected] of wordingExpectations) {
-      await page.goto(`${target}${basePath}nodes/${uid}`, { waitUntil: 'networkidle' })
+      await page.goto(`${target}${basePath}nodes/${uid}`, { waitUntil: 'domcontentloaded' })
       await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
-      assert.deepEqual(await readNodeWording(), expected.en, `EN wording mismatch for ${uid}`)
+      assert.deepEqual(await readNodeWording(), expected[currentLang], `${currentLang.toUpperCase()} wording mismatch for ${uid}`)
+      const otherLang = currentLang === 'zh' ? 'en' : 'zh'
+      await switchLang(otherLang)
+      assert.deepEqual(await readNodeWording(), expected[otherLang], `${otherLang.toUpperCase()} wording mismatch for ${uid}`)
     }
+    await switchLang('en')
 
     // 3. P1-10: EN Not configured badge in accelerators list does not clip horizontally or vertically at width 150.
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
+    const row = page.locator('.accelerator-table tbody tr', { has: page.getByRole('link', { name: 'ascend-910-unconf-0', exact: true }) })
+    await row.waitFor()
     for (const [width, height] of [[1440, 900], [1280, 800], [720, 800]]) {
       await page.setViewportSize({ width, height })
-      await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
-      const row = page.locator('.accelerator-table tbody tr', { has: page.getByRole('link', { name: 'ascend-910-unconf-0', exact: true }) })
-      await row.waitFor()
       const badgeGeometry = await row.evaluate((tr) => {
         const tag = tr.querySelector('.unconfigured-tag')
         const cell = tag?.closest('td')

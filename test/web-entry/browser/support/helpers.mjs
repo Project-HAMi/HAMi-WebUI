@@ -186,6 +186,36 @@ export async function selectTrendRange(page, value) {
   await page.locator('.t-select-option:visible').getByText(label, { exact: true }).click()
 }
 
+export function createGate() {
+  const { promise, resolve } = Promise.withResolvers()
+  return { promise, release: resolve }
+}
+
+export const waitForSidebar = (page) => page.locator('.page-aside').evaluate(async(element) => {
+  await Promise.all(element.getAnimations().map((animation) => animation.finished))
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+})
+
+export async function assertNoHorizontalOverflow(page, message = 'Page overflows horizontally') {
+  const dimensions = await page.evaluate(() => ({
+    document: document.documentElement.scrollWidth,
+    viewport: window.innerWidth,
+  }))
+  assert.ok(dimensions.document <= dimensions.viewport, `${message}: ${JSON.stringify(dimensions)}`)
+}
+
+export async function waitForChartGeometry(scope) {
+  await waitUntil(async() => scope.locator('canvas').evaluateAll((canvases) =>
+    canvases
+      .filter((canvas) => canvas.getClientRects().length)
+      .every((canvas) => {
+        const bounds = canvas.getBoundingClientRect()
+        const body = canvas.closest('.metric-chart__body')?.getBoundingClientRect()
+        return !body || (Math.abs(bounds.width - body.width) < 1 && Math.abs(bounds.height - body.height) < 1)
+      }),
+  ), 'Chart canvas did not fit its container size')
+}
+
 export async function waitForChartPaint(scope) {
   let previous
   await waitUntil(async() => {
@@ -225,7 +255,14 @@ export async function assertRefreshAnimation(page, button, originalIcon) {
     const style = getComputedStyle(element)
     return [style.animationName, style.animationDuration, style.animationTimingFunction, style.animationIterationCount]
   })
-  const [name, ...timing] = await animation()
+  const wasReduced = await page.evaluate(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  if (wasReduced) {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+  }
+  const [name, ...timing] = await waitUntil(async() => {
+    const current = await animation()
+    return /^refresh-button-spin/.test(current[0]) ? current : false
+  }, 'Normal motion must play the refresh rotation')
   assert.match(name, /^refresh-button-spin/)
   assert.deepEqual(timing, ['0.9s', 'linear', 'infinite'])
   await page.emulateMedia({ reducedMotion: 'reduce' })
@@ -233,15 +270,22 @@ export async function assertRefreshAnimation(page, button, originalIcon) {
   assert.equal(await button.getAttribute('aria-busy'), 'true', 'Reduced motion must retain the busy indication')
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await waitUntil(async() => (await animation())[0] === name, 'Normal motion must restore the shared rotation')
+  if (wasReduced) {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+  }
 }
 
-export const waitForCanvasSettled = (canvas, message = 'Canvas animation did not settle') =>
-  waitUntil(async() => canvas.evaluate(async(el) => {
-    if (!el.width || !el.height) return false
-    const frame = el.toDataURL()
-    await new Promise((resolve) => setTimeout(resolve, 140))
-    return frame === el.toDataURL()
-  }), message)
+export async function waitForCanvasSettled(canvas, message = 'Canvas animation did not settle', timeout = 8_000) {
+  let previous = ''
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    const frame = await canvas.evaluate((el) => (el.width && el.height ? el.toDataURL() : ''))
+    if (frame && frame === previous) return
+    previous = frame
+    await delay(90)
+  }
+  throw new Error(message)
+}
 
 export const findDonutSlicePoint = (canvas, rgb) => canvas.evaluate((el, [tr, tg, tb]) => {
   const ctx = el.getContext('2d')

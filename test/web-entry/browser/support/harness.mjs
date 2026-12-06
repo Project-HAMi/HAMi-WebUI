@@ -167,7 +167,7 @@ export function createBrowserSuite({ proxyTimeout = '5s' } = {}) {
   async function withPage(optionsOrFn, maybeFn) {
     const options = typeof optionsOrFn === 'function' ? undefined : optionsOrFn
     const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn
-    const page = await browser.newPage(options)
+    const page = await browser.newPage({ reducedMotion: 'reduce', ...options })
     try {
       return await fn(page)
     } finally {

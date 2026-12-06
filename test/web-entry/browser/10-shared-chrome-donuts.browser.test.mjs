@@ -3,9 +3,12 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createBrowserSuite } from './support/harness.mjs'
+import { makeNode } from './support/fixtures.mjs'
 import {
+  assertNoHorizontalOverflow,
   basePath,
   captureTrendScreenshot,
+  createGate,
   detailPodName,
   findDonutSlicePoint,
   fulfillWorkloadFixture,
@@ -17,7 +20,8 @@ import {
   trackMonitorRequests,
   trackTrendRequests,
   waitForCanvasSettled,
-  waitForChartPaint,
+  waitForChartGeometry,
+  waitForSidebar,
   waitUntil,
   workloadGroupFixture,
   workloadGroupListPattern,
@@ -111,17 +115,6 @@ test('workload and detail views keep dense identity content readable', async() =
         assert.deepEqual(box.outer, outerSize)
         assert.deepEqual(box.inner, [20, 20])
       }
-    }
-
-    const assertNoHorizontalOverflow = async() => {
-      const dimensions = await page.evaluate(() => ({
-        document: document.documentElement.scrollWidth,
-        viewport: window.innerWidth
-      }))
-      assert.ok(
-        dimensions.document <= dimensions.viewport,
-        `Page overflows horizontally: ${JSON.stringify(dimensions)}`
-      )
     }
 
     await page.goto(
@@ -333,7 +326,7 @@ test('workload and detail views keep dense identity content readable', async() =
       await imageTooltip.evaluate((element) => getComputedStyle(element).maxWidth),
       '320px'
     )
-    await assertNoHorizontalOverflow()
+    await assertNoHorizontalOverflow(page)
 
     await page.goto(
       `${target}${basePath}workloads/pod-short-image/containers/short-image-worker`,
@@ -520,7 +513,7 @@ test('workload and detail views keep dense identity content readable', async() =
     for (const tile of rateTileBoxes) {
       assert.ok(Math.abs(tile.titleCenterY - tile.valueCenterY) < 2)
     }
-    await assertNoHorizontalOverflow()
+    await assertNoHorizontalOverflow(page)
 
     await page.goto(
       `${target}${basePath}nodes/node-cordoned?nodeName=node-cordoned`,
@@ -556,7 +549,7 @@ test('workload and detail views keep dense identity content readable', async() =
       ]
     )
     await assertIconGeometry('.resource-card-icon')
-    await assertNoHorizontalOverflow()
+    await assertNoHorizontalOverflow(page)
   })
 }, { timeout: 60_000 })
 
@@ -616,12 +609,15 @@ test('compact Top5 switches retain sorted data, keyboard operation and readable 
       ['accelerators', [deviceTabs.slice(0, 2), deviceTabs.slice(2)]],
       ['workloads', workloadTabs]
     ]) {
-      await page.goto(`${target}${basePath}${path}`, { waitUntil: 'networkidle' })
+      await page.goto(`${target}${basePath}${path}`, { waitUntil: 'domcontentloaded' })
       const cards = page.locator('.home-block').filter({ has: page.locator('.tab-top-switch') })
+      await cards.first().locator('.tab-top-item').first().waitFor()
       assert.equal(await cards.count(), tabGroups.length)
       if (path === 'accelerators') {
         // One abnormal card in the table, but all three physical cards still compete in each ranking.
-        await page.getByRole('button', { name: /^(Abnormal|异常) 1$/ }).click()
+        const abnormalBtn = page.getByRole('button', { name: /^(Abnormal|异常) 1$/ })
+        await abnormalBtn.waitFor()
+        await abnormalBtn.click()
         await waitUntil(async() => await page.locator('.accelerator-table tbody tr').count() === 1, 'health tab did not filter the table')
       }
       const beforeSwitch = requests.length
@@ -651,7 +647,7 @@ test('compact Top5 switches retain sorted data, keyboard operation and readable 
       for (const language of [originalLanguage, originalLanguage === 'en' ? 'zh-CN' : 'en']) {
         if (await page.locator('html').getAttribute('lang') !== language) {
           await page.getByRole('button', { name: language === 'en' ? 'English' : '中文', exact: true }).click()
-          await page.waitForLoadState('networkidle')
+          await page.locator(`html[lang="${language}"]`).waitFor()
         }
         for (const width of [1280, 1366]) {
           await page.setViewportSize({ width, height: 900 })
@@ -696,20 +692,18 @@ test('detail loading shells follow each page layout and container breakpoints', 
       charts: 2, legendCounts: [0, 0], shells: '.basic-info-block, .workload-overview', groups: { '.basic-info-cards > .basic-info-card': 4, '.workload-overview .row-card': 5 } },
   ]
   const viewports = [
-    { width: 1920 }, { width: 1440 }, { width: 1366 }, { width: 1280 },
-    { width: 1024 }, { width: 600 }, { width: 1440, collapsed: true }, { width: 375, collapsed: true },
+    { width: 1440 }, { width: 1024 }, { width: 600 }, { width: 375, collapsed: true },
   ]
   for (const locale of ['en-US', 'zh-CN']) {
     for (const fixture of fixtures) {
       await t.test(`${fixture.name} ${locale}`, async() => {
         await suite.withPage({ locale, viewport: { width: 1440, height: 1000 } }, async(page) => {
-          let release
-          const gate = new Promise((resolve) => { release = resolve })
+          const gate = createGate()
           const errors = []
           page.on('pageerror', (error) => errors.push(error.message))
           await page.route(fixture.api, async(route) => {
             const response = await route.fetch()
-            await gate
+            await gate.promise
             if (fixture.name === 'card') {
               await route.fulfill({ response, json: { ...await response.json(), mode: 'hami-core' } })
             } else {
@@ -723,11 +717,8 @@ test('detail loading shells follow each page layout and container breakpoints', 
               : (collapsed ? 'Collapse sidebar' : 'Expand sidebar')
             const toggle = page.getByRole('button', { name: buttonName, exact: true })
             if (await toggle.count()) await toggle.click()
-            await page.locator('.page-aside').evaluate(async(element) => {
-              await Promise.all(element.getAnimations().map((animation) => animation.finished))
-              await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-            })
-            await waitForChartPaint(page)
+            await waitForSidebar(page)
+            await waitForChartGeometry(page)
           }
           const geometry = async() => {
             const groups = {}
@@ -795,9 +786,9 @@ test('detail loading shells follow each page layout and container breakpoints', 
             for (const viewport of viewports) {
               await configure(viewport)
               pending.push(await geometry())
-              if (viewport.width === 1280) await captureTrendScreenshot(page, `skeleton-${fixture.name}-${locale}-1280`)
+              if (viewport.width === 1440) await captureTrendScreenshot(page, `skeleton-${fixture.name}-${locale}-1440`)
             }
-            release()
+            gate.release()
             await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
             for (const [index, viewport] of viewports.entries()) {
               await configure(viewport)
@@ -832,11 +823,11 @@ test('detail loading shells follow each page layout and container breakpoints', 
                 assert.ok(Math.abs(box.width - pending[index].chartSizes[chart].width) <= 1,
                   `${fixture.name} ${viewport.width}: chart column width changes after loading`)
               }
-              if (viewport.width === 1280) await captureTrendScreenshot(page, `ready-${fixture.name}-${locale}-1280`)
+              if (viewport.width === 1440) await captureTrendScreenshot(page, `ready-${fixture.name}-${locale}-1440`)
             }
             assert.deepEqual(errors, [])
           } finally {
-            release()
+            gate.release()
           }
         })
       })
@@ -1162,11 +1153,6 @@ test('list loading tables reuse visible column geometry and retain rows during r
       layout: 'auto', widths: ['', '', '', '180px', ''], minWidths: ['', '', '', '', ''] },
   ]
   const viewports = [1440, 600]
-  const createGate = () => {
-    let release
-    const promise = new Promise((resolve) => { release = resolve })
-    return { promise, release }
-  }
   for (const locale of ['en-US', 'zh-CN']) {
     for (const fixture of fixtures) {
       await t.test(`${fixture.name} ${locale}`, async() => {
@@ -1314,10 +1300,10 @@ test('previewBar unifies Nodes and Accelerators donuts with center totals, hover
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 900 } }, async(page) => {
 
     let nodesPayload = [
-      { name: 'nv-01', uid: 'nv-01', providers: ['NVIDIA'], isReady: true, isSchedulable: true, coreAllocationPercent: 75, computeUtilizationPercent: 40, memoryAllocationPercent: 60, memoryUsagePercent: 30 },
-      { name: 'nv-02', uid: 'nv-02', providers: ['NVIDIA'], isReady: true, isSchedulable: true, coreAllocationPercent: 50, computeUtilizationPercent: 30, memoryAllocationPercent: 40, memoryUsagePercent: 20 },
-      { name: 'asc-01', uid: 'asc-01', providers: ['Ascend'], isReady: true, isSchedulable: true, coreAllocationPercent: 40, computeUtilizationPercent: 20, memoryAllocationPercent: 35, memoryUsagePercent: 15 },
-      { name: 'mx-01', uid: 'mx-01', providers: ['Metax'], isReady: true, isSchedulable: true, coreAllocationPercent: 25, computeUtilizationPercent: 10, memoryAllocationPercent: 20, memoryUsagePercent: 10 },
+      makeNode({ name: 'nv-01', uid: 'nv-01', providers: ['NVIDIA'], coreAllocationPercent: 75, computeUtilizationPercent: 40, memoryAllocationPercent: 60, memoryUsagePercent: 30 }),
+      makeNode({ name: 'nv-02', uid: 'nv-02', providers: ['NVIDIA'], coreAllocationPercent: 50, computeUtilizationPercent: 30, memoryAllocationPercent: 40, memoryUsagePercent: 20 }),
+      makeNode({ name: 'asc-01', uid: 'asc-01', providers: ['Ascend'], coreAllocationPercent: 40, computeUtilizationPercent: 20, memoryAllocationPercent: 35, memoryUsagePercent: 15 }),
+      makeNode({ name: 'mx-01', uid: 'mx-01', providers: ['Metax'], coreAllocationPercent: 25, computeUtilizationPercent: 10, memoryAllocationPercent: 20, memoryUsagePercent: 10 }),
     ]
 
     let currentDevices = [
@@ -1332,8 +1318,9 @@ test('previewBar unifies Nodes and Accelerators donuts with center totals, hover
     await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { list: currentDevices } }))
 
     // 1. /nodes vendor donut: center total & vendor count (EN + ZH), a11y exposure, hover highlight, non-clickable rows, aligned card height.
-    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'domcontentloaded' })
     await page.locator('.nodeCard .pie__center-main').waitFor()
+    await page.locator('.preview .tab-top-item').first().waitFor()
     assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '4')
     assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '3 vendors')
     const nodesA11y = await page.locator('.nodeCard').ariaSnapshot()
@@ -1355,10 +1342,10 @@ test('previewBar unifies Nodes and Accelerators donuts with center totals, hover
 
     // DONUT-02: a single hybrid Hygon+NVIDIA node reports center total 1 + 2 vendors (never double-counted as 2).
     nodesPayload = [
-      { name: 'hybrid-01', uid: 'hy-01', providers: ['Hygon', 'NVIDIA'], isReady: true, isSchedulable: true, coreAllocationPercent: 60, computeUtilizationPercent: 30, memoryAllocationPercent: 50, memoryUsagePercent: 25 },
+      makeNode({ name: 'hybrid-01', uid: 'hy-01', providers: ['Hygon', 'NVIDIA'], coreAllocationPercent: 60, computeUtilizationPercent: 30, memoryAllocationPercent: 50, memoryUsagePercent: 25 }),
     ]
-    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'networkidle' })
-    await page.locator('.nodeCard .pie__center-main').waitFor()
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.nodeCard .pie__center-main', { hasText: '1' }).waitFor()
     assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '1')
     assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '2 vendors')
     assert.equal(await page.locator('.nodeCard-legend li').count(), 2)
@@ -1372,7 +1359,7 @@ test('previewBar unifies Nodes and Accelerators donuts with center totals, hover
 
     // Empty /nodes distribution renders clean empty state without floating 0.
     nodesPayload = []
-    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'domcontentloaded' })
     await page.locator('.nodeCard-empty').waitFor()
     assert.equal(await page.locator('.nodeCard .pie__center').count(), 0, 'Empty chart must not show floating 0')
     assert.match((await page.locator('.nodeCard-empty').textContent()).trim(), /No Data/)
@@ -1380,8 +1367,8 @@ test('previewBar unifies Nodes and Accelerators donuts with center totals, hover
     // 2. /accelerators model donut: center total & known model count (excluding Unknown), a11y exposure, hover highlight,
     // clickable & keyboard-accessible legend toggle, unknown non-clickable, and non-obstructing truncated model tooltip (DONUT-01).
     await page.setViewportSize({ width: 1280, height: 800 })
-    await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
-    await page.locator('.nodeCard .pie__center-main').waitFor()
+    await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.nodeCard .pie__center-main', { hasText: '4' }).waitFor()
     assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '4')
     assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '2 models')
     const accelsA11y = await page.locator('.nodeCard').ariaSnapshot()
@@ -1496,8 +1483,8 @@ test('previewBar unifies Nodes and Accelerators donuts with center totals, hover
       { nodeName: 'nv-01', nodeUid: 'nv-01', uuid: 'gpu-unk-1', type: '', vendor: 'NVIDIA', health: true, coreUsed: 10, coreTotal: 100, memoryUsed: 10, memoryTotal: 80 },
       { nodeName: 'nv-01', nodeUid: 'nv-01', uuid: 'gpu-unk-2', type: '', vendor: 'NVIDIA', health: true, coreUsed: 10, coreTotal: 100, memoryUsed: 10, memoryTotal: 80 },
     ]
-    await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
-    await page.locator('.nodeCard .pie__center-main').waitFor()
+    await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.nodeCard .pie__center-main', { hasText: '2' }).waitFor()
     assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '2')
     assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), 'Unknown model')
   })

@@ -5,10 +5,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { donutSliceColors } from '../../../packages/web/src/metrics/vendor-colors.mjs'
 
 import { createBrowserSuite } from './support/harness.mjs'
+import { makePhysicalInventory } from './support/fixtures.mjs'
 import {
   basePath,
   captureTrendScreenshot,
-  coverageFixture,
+  createGate,
   deepRoute,
   findDonutSlicePoint,
   measureDonutOuterRadii,
@@ -16,7 +17,8 @@ import {
   trackMonitorRequests,
   trackTrendRequests,
   waitForCanvasSettled,
-  waitForChartPaint,
+  waitForChartGeometry,
+  waitForSidebar,
   waitUntil,
   workloadGroupFixture,
   workloadGroupListPattern,
@@ -28,18 +30,19 @@ const suite = createBrowserSuite()
 test('overview links GPU sections to the default accelerator list and model rows to a filtered list', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US' }, async(page) => {
-    await page.goto(target + deepRoute)
+    await page.goto(target + deepRoute, { waitUntil: 'domcontentloaded' })
     for (const [section, label] of [
       ['.home-gpu-metrics', 'View all GPU resources'],
       ['.model-summary', 'View all GPUs across models'],
     ]) {
       const header = page.locator(section + ' .home-block-header')
       const all = header.getByRole('link', { name: label, exact: true })
+      await all.waitFor()
       assert.equal(await all.innerText(), 'All')
       assert.equal(await all.getAttribute('href'), basePath + 'accelerators')
       await all.click()
       await page.waitForURL(url => url.pathname + url.search === basePath + 'accelerators')
-      await page.goBack()
+      await page.goBack({ waitUntil: 'domcontentloaded' })
     }
     for (const [resource, suffix, label] of [
       ['nodes', 'nodes', 'View all nodes'],
@@ -48,11 +51,12 @@ test('overview links GPU sections to the default accelerator list and model rows
     ]) {
       await page.locator(`[role="tab"][id$="-${resource}"]`).click()
       const all = page.getByRole('tabpanel').getByRole('link', { name: label, exact: true })
+      await all.waitFor()
       assert.equal(await all.innerText(), 'All')
       assert.equal(await all.getAttribute('href'), basePath + suffix)
       await all.click()
       await page.waitForURL(url => url.pathname + url.search === basePath + suffix)
-      await page.goBack()
+      await page.goBack({ waitUntil: 'domcontentloaded' })
     }
     const model = page.locator('.model-distribution').getByRole('link', { name: 'NVIDIA', exact: true })
     await model.click()
@@ -70,19 +74,19 @@ test('overview details fetch verified device links on demand and keep missing re
       node: node.name, provider: 'NVIDIA', deviceId: `gpu-${i}`, model: 'A100', healthy: i > 0,
       utilizationRatio: 0, memoryUsageRatio: i === 0 ? null : 0.5
     }))
-    await page.route('**/api/v1/overview/inventory', route => route.fulfill({ json: {
-      nodes: [node], devices, nodeCoverage: coverageFixture('node', 1), deviceCoverage: coverageFixture('device', 8)
-    } }))
+    await page.route('**/api/v1/overview/inventory', route => route.fulfill({ json: makePhysicalInventory([node], devices) }))
     await page.route('**/api/v1/devices', route => {
       lists++
       return route.fulfill({ json: { list: devices.map(d => ({
         nodeName: node.name, nodeUid: node.uid, uuid: d.deviceId, vendor: d.provider
       })) } })
     })
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
     const distribution = page.locator('.gpu-distribution')
     const compute = distribution.locator('.metric-cell').first()
     const memory = distribution.locator('.metric-cell').nth(1)
+    await compute.locator('.dot-chart button').first().waitFor()
+    await memory.getByText(/1 GPU without data/).waitFor()
     assert.equal(await compute.locator('.dot-chart button').count(), 1)
     assert.match(await compute.innerText(), /8 GPUs/)
     assert.match(await memory.innerText(), /1 GPU without data/)
@@ -129,9 +133,7 @@ test('overview retains keyboard focus when a refresh removes a reading or an inc
       healthy: false, utilizationRatio: i === 0 ? 0.25 : 0.75, memoryUsageRatio: 0.42,
     }))
     const inventoryPath = '**/api/v1/overview/inventory'
-    await page.route(inventoryPath, route => route.fulfill({ json: {
-      nodes, devices, nodeCoverage: coverageFixture('node', 2), deviceCoverage: coverageFixture('device', 2),
-    } }))
+    await page.route(inventoryPath, route => route.fulfill({ json: makePhysicalInventory(nodes, devices) }))
     async function refresh() {
       await Promise.all([
         page.waitForResponse(inventoryPath),
@@ -139,7 +141,7 @@ test('overview retains keyboard focus when a refresh removes a reading or an inc
       ])
     }
     const focused = locator => locator.evaluate(el => el === document.activeElement)
-    await page.goto(target + deepRoute)
+    await page.goto(target + deepRoute, { waitUntil: 'domcontentloaded' })
     const compute = page.locator('.metric-cell').first()
     const reading = percent => compute.getByRole('button', { name: new RegExp(percent + '%') })
     const details = page.locator('.device-list')
@@ -180,14 +182,11 @@ test('overview issue status opens details only for unhealthy devices or unready 
     const healthy = header.locator('.issues-healthy')
     const dialog = page.getByRole('dialog')
     const inventoryPath = '**/api/v1/overview/inventory'
-    const initialResponse = Promise.withResolvers()
+    const initialResponse = createGate()
     const node = { name: 'worker', uid: 'worker-uid', ready: true, schedulable: true }
     const gpu = { node: node.name, provider: 'NVIDIA', deviceId: 'gpu-1', model: 'A100', healthy: true }
-    const snapshot = (nodes, devices, nodeComplete = true, deviceComplete = true) => ({
-      nodes, devices,
-      nodeCoverage: { ...coverageFixture('node', nodes.length), complete: nodeComplete },
-      deviceCoverage: { ...coverageFixture('device', devices.length), complete: deviceComplete },
-    })
+    const snapshot = (nodes, devices, nodeComplete = true, deviceComplete = true) =>
+      makePhysicalInventory(nodes, devices, { nodeComplete, deviceComplete })
     let reply = null
     let legacyReads = 0
     let pendingLookup
@@ -203,7 +202,6 @@ test('overview issue status opens details only for unhealthy devices or unready 
     async function nextSnapshot(next) {
       reply = next
       await Promise.all([page.waitForResponse(inventoryPath), page.clock.fastForward(30_000)])
-      await page.waitForLoadState('networkidle')
     }
     async function checkStatic(text) {
       await header.getByText(text, { exact: true }).waitFor()
@@ -221,7 +219,7 @@ test('overview issue status opens details only for unhealthy devices or unready 
       assert.ok(await isFocused(healthy))
       await healthy.press('Enter')
       await healthy.click()
-      await page.waitForLoadState('networkidle')
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
       assert.equal(await dialog.count(), 0)
       assert.equal(legacyReads, priorReads, 'Checking healthy status must not fetch device details')
     }
@@ -230,9 +228,8 @@ test('overview issue status opens details only for unhealthy devices or unready 
       await page.clock.install({ time: new Date('2026-10-07T12:00:00Z') })
       await page.goto(target + deepRoute, { waitUntil: 'domcontentloaded' })
       await checkStatic('Loading status')
-      initialResponse.resolve()
+      initialResponse.release()
       await checkStatic('Status unavailable')
-      await page.waitForLoadState('networkidle')
 
       // Coverage gaps are not evidence of a node or device fault.
       for (const [nodeComplete, deviceComplete] of [
@@ -259,6 +256,7 @@ test('overview issue status opens details only for unhealthy devices or unready 
       await nextSnapshot(snapshot([{ ...node, ready: false, schedulable: false }], [
         { ...gpu, healthy: false }, { ...gpu, deviceId: 'gpu-2', healthy: false },
       ], true, false))
+      await trigger.getByText('1 node with issues', { exact: true }).waitFor()
       assert.equal(legacyReads, 0)
       assert.ok(await isFocused(trigger), 'Transfer focus from the healthy indicator to the incident trigger')
       const main = page.locator('.content-body')
@@ -281,13 +279,14 @@ test('overview issue status opens details only for unhealthy devices or unready 
       await dialog.locator('.issue-disclosure').click()
       const deviceLink = dialog.getByRole('link', { name: gpu.deviceId, exact: true })
       await deviceLink.waitFor()
-      pendingLookup = Promise.withResolvers()
+      pendingLookup = createGate()
       const refreshing = page.waitForRequest('**/api/v1/devices')
+      const lookupDone = page.waitForResponse('**/api/v1/devices')
       await page.clock.fastForward(30_000)
       await refreshing
       assert.ok(await deviceLink.isVisible(), 'A pending lookup must preserve the link for the same device')
-      pendingLookup.resolve()
-      await page.waitForLoadState('networkidle')
+      pendingLookup.release()
+      await lookupDone
 
       // Poll while the dialog is still open; recovery closes the obsolete details.
       await nextSnapshot(snapshot([node], [gpu]))
@@ -300,63 +299,112 @@ test('overview issue status opens details only for unhealthy devices or unready 
       assert.equal(await page.getByRole('link', { name: 'Temporarily Unschedulable: 1', exact: true }).count(), 1,
         'Paused scheduling remains in the node summary, without becoming an incident')
       await nextSnapshot(snapshot([], []))
+      await healthy.waitFor({ state: 'detached' })
       assert.ok(await header.evaluate(el => el.contains(document.activeElement)), 'Retain focus at the title when the trigger disappears')
 
       reply = snapshot([node], [gpu])
       await page.context().addCookies([{ name: 'language', value: 'zh', url: target }])
-      await page.reload({ waitUntil: 'networkidle' })
+      await page.reload({ waitUntil: 'domcontentloaded' })
       await checkHealthy('未发现节点与设备异常')
     } finally {
-      pendingLookup?.resolve()
-      initialResponse.resolve()
+      pendingLookup?.release()
+      initialResponse.release()
     }
   })
 })
 
-test('overview workload count matches the workload list total', async() => {
+test('overview workload count aligns to /api/v1/workloads summary and matches the workload list total', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-    const containerQueries = []
+    const workloadQueries = []
+    let containerRequests = 0
     let legacyContainerRequests = 0
     let reply = 'empty'
+    const row = workloadGroupFixture({ uid: 'dep-1', name: 'worker' })
     const respond = (route) => {
       if (reply === 'failed') return route.fulfill({ status: 500, json: { code: 500, message: 'injected failure' } })
       if (reply === 'empty') return route.fulfill({ json: { code: 0, items: [], total: 0, statusCounts: {} } })
       if (reply === 'no total') return route.fulfill({ json: { code: 0, items: [row] } })
+      if (reply === 'bare') {
+        return route.fulfill({
+          json: {
+            items: [workloadGroupFixture({ uid: 'dep-vllm', name: 'vllm-prod' })],
+            total: 3,
+            statusCounts: { all: 3, success: 1, abnormal: 1, pending: 1, waiting: 0, closed: 0 },
+            namespaceCounts: { prod: 3 },
+            nodeCounts: { 'node-1': 3 },
+            deviceCounts: { 'gpu-1': 3 },
+          },
+        })
+      }
       // One row on the page, while the list counts 68 across all pages.
       return route.fulfill({
         json: { code: 0, items: [row], total: 68, statusCounts: { all: 68, pending: 6, success: 60, abnormal: 2 } },
       })
     }
+    await page.route(workloadListPattern, (route) => {
+      containerRequests += 1
+      return route.continue()
+    })
     await page.route('**/api/vgpu/v1/containers**', (route) => {
       legacyContainerRequests += 1
       const items = Array.from({ length: 62 }, (_, index) => ({ name: `worker-${index}`, podUid: `pod-${index}`, namespace: 'default' }))
       return route.fulfill({ json: { code: 0, items, total: items.length } })
     })
-    const row = workloadGroupFixture({ uid: 'dep-1', name: 'worker' })
     await page.route(workloadGroupListPattern, (route) => {
       const url = new URL(route.request().url())
       if (!url.searchParams.get('sort')) {
-        containerQueries.push(Object.fromEntries(url.searchParams))
+        workloadQueries.push(Object.fromEntries(url.searchParams))
       }
       return respond(route)
     })
     const workloadTab = page.locator('[role="tab"][id$="-workloads"]')
-    const cardCount = () => workloadTab.locator('.resource-tab__count').innerText()
+    const cardCount = async() => {
+      const count = workloadTab.locator('.resource-tab__count')
+      await count.waitFor()
+      return (await count.innerText()).trim()
+    }
+    const waitOverviewWorkloadSummary = () => page.waitForResponse((response) => {
+      const parsed = new URL(response.url())
+      return workloadGroupListPattern.test(parsed.pathname) && !parsed.searchParams.get('sort')
+    })
 
-    await page.goto(`${target}${basePath}overview`, { waitUntil: 'domcontentloaded' })
+    await Promise.all([
+      waitOverviewWorkloadSummary(),
+      page.goto(`${target}${basePath}overview`, { waitUntil: 'domcontentloaded' }),
+    ])
     assert.equal(await cardCount(), '0', 'An empty list is a real zero')
 
     reply = 'no total'
-    await page.reload({ waitUntil: 'domcontentloaded' })
+    await Promise.all([
+      waitOverviewWorkloadSummary(),
+      page.reload({ waitUntil: 'domcontentloaded' }),
+    ])
     assert.equal(await cardCount(), '—', 'A reply without a total must not read as a number')
 
-    reply = 'counted'
-    containerQueries.length = 0
+    reply = 'bare'
+    containerRequests = 0
     legacyContainerRequests = 0
-    await page.reload({ waitUntil: 'domcontentloaded' })
+    await Promise.all([
+      waitOverviewWorkloadSummary(),
+      page.reload({ waitUntil: 'domcontentloaded' }),
+    ])
+    await page.locator('.home-inventory').waitFor()
+    assert.equal(await cardCount(), '3', 'Overview Workloads tab must render bare /api/v1/workloads total')
+    assert.equal(containerRequests, 0, 'Overview must not query /api/v1/containers for workload count')
+    assert.equal(legacyContainerRequests, 0, 'Overview must not query /api/vgpu/v1/containers for workload count')
+
+    reply = 'counted'
+    workloadQueries.length = 0
+    containerRequests = 0
+    legacyContainerRequests = 0
+    await Promise.all([
+      waitOverviewWorkloadSummary(),
+      page.reload({ waitUntil: 'domcontentloaded' }),
+    ])
     assert.equal(await cardCount(), '68')
-    assert.deepEqual(containerQueries, [{ page: '1', page_size: '1' }])
+    assert.deepEqual(workloadQueries, [{ page: '1', page_size: '1' }])
+    assert.equal(containerRequests, 0, 'The overview must not read /api/v1/containers')
     assert.equal(legacyContainerRequests, 0, 'The overview must not read the legacy container endpoint')
 
     await workloadTab.click()
@@ -370,7 +418,10 @@ test('overview workload count matches the workload list total', async() => {
     assert.match(await listTotal.textContent(), /\b68\b/, 'The list behind the card counts the same total')
 
     reply = 'failed'
-    await page.goBack({ waitUntil: 'domcontentloaded' })
+    await Promise.all([
+      waitOverviewWorkloadSummary(),
+      page.goBack({ waitUntil: 'domcontentloaded' }),
+    ])
     await page.waitForURL((url) => url.pathname.endsWith('/overview'))
     assert.equal(await cardCount(), '—', 'A failed total must not read as a number')
   })
@@ -381,11 +432,10 @@ test('overview loading regions keep page containers while data arrives', { timeo
   for (const locale of ['en-US', 'zh-CN']) {
     await t.test(locale, async() => {
       await suite.withPage({ locale, viewport: { width: 1280, height: 1000 } }, async(page) => {
-        let release
-        const gate = new Promise((resolve) => { release = resolve })
+        const gate = createGate()
         await page.route(/\/api\/v1\/(?:overview\/inventory|workloads)(?:\?|$)/, async(route) => {
           const response = await route.fetch()
-          await gate
+          await gate.promise
           await route.fulfill({ response })
         })
         const measure = () => page.evaluate(() => {
@@ -404,20 +454,18 @@ test('overview loading regions keep page containers while data arrives', { timeo
           const pending = []
           for (const width of [1280, 1366, 1440, 1920, 600]) {
             await page.setViewportSize({ width, height: 1000 })
-            await waitForChartPaint(page)
-            await delay(50)
+            await waitForChartGeometry(page)
             pending.push({ width, ...await measure() })
             if (width === 1280) await captureTrendScreenshot(page, `skeleton-overview-${locale}-1280`)
           }
-          release()
+          gate.release()
           await page.locator('.model-distribution').getByRole('link', { name: 'NVIDIA', exact: true }).waitFor()
           assert.ok(await modelCard.evaluate(card => card.isConnected), 'The model card container must survive its loading state')
           await page.locator('.gpu-distribution .distribution-group').first().waitFor()
           const ready = []
           for (const width of [1280, 1366, 1440, 1920, 600]) {
             await page.setViewportSize({ width, height: 1000 })
-            await waitForChartPaint(page)
-            await delay(50)
+            await waitForChartGeometry(page)
             ready.push({ width, ...await measure() })
             if (width === 1280) await captureTrendScreenshot(page, `ready-overview-${locale}-1280`)
           }
@@ -427,7 +475,7 @@ test('overview loading regions keep page containers while data arrives', { timeo
             assert.equal(state.resources, pending[index].resources, 'Resource tabs must reserve their height while loading')
           }
         } finally {
-          release()
+          gate.release()
         }
       })
     })
@@ -451,24 +499,39 @@ test('overview gauges share the initial trend time and advance together on a vis
       inventoryReads.slice().sort(), Array.from({ length: count }, () => snapshotInventoryReads).flat().sort(),
       'Each live snapshot must read compact inventory once and the workload group total once',
     )
+    const waitForTrendsResponse = () => page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/api/v1/telemetry/trends'))
+    const waitForInventoryResponses = () => Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/api/v1/overview/inventory')),
+      page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/api/v1/workloads')),
+    ])
 
     await page.clock.install({ time: new Date('2026-10-07T12:00:00Z') })
-    await page.goto(target + deepRoute, { waitUntil: 'networkidle' })
+    await Promise.all([
+      waitForInventoryResponses(),
+      waitForTrendsResponse(),
+      page.goto(target + deepRoute, { waitUntil: 'domcontentloaded' }),
+    ])
+    await page.locator('.home-bottom-trend-row .echarts canvas').first().waitFor()
     assertInventoryRounds(1)
     await waitUntil(() => trendRequests.length === 1, 'Missing initial overview telemetry trends')
     const firstEnd = trendRequests[0].range.end
     assert.equal(trendRequests[0].scope, 'cluster')
     assert.ok(Number.isFinite(Date.parse(firstEnd)))
-    await page.clock.fastForward(30_000)
+    await Promise.all([
+      waitForInventoryResponses(),
+      page.clock.fastForward(30_000),
+    ])
     await waitUntil(() => inventoryReads.length === 4, 'Missing 30s live inventory refresh')
-    await page.waitForLoadState('networkidle')
     assertInventoryRounds(2)
-    await page.getByRole('button', { name: 'Refresh trends', exact: true }).click()
+    await Promise.all([
+      waitForInventoryResponses(),
+      waitForTrendsResponse(),
+      page.getByRole('button', { name: 'Refresh trends', exact: true }).click(),
+    ])
     await waitUntil(() => trendRequests.length === 2, 'Missing manual overview trends refresh')
     await waitUntil(() => inventoryReads.length === 6, 'Missing manual inventory refresh')
     const manualEnd = trendRequests[1].range.end
     assert.ok(Date.parse(manualEnd) > Date.parse(firstEnd))
-    await page.waitForLoadState('networkidle')
     assertInventoryRounds(3)
 
     await selectTrendRange(page, 'custom')
@@ -478,47 +541,18 @@ test('overview gauges share the initial trend time and advance together on a vis
     await start.fill('2026-10-03 10:12:34')
     await end.click()
     await end.fill('2026-10-06 11:23:45')
-    await end.press('Enter')
-    await page.waitForLoadState('networkidle')
-    await page.getByRole('button', { name: 'Refresh trends', exact: true }).click()
-    await page.waitForLoadState('networkidle')
+    await Promise.all([
+      waitForTrendsResponse(),
+      end.press('Enter'),
+    ])
+    await Promise.all([
+      waitForTrendsResponse(),
+      page.getByRole('button', { name: 'Refresh trends', exact: true }).click(),
+    ])
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     assert.equal(trendRequests.at(-1).range.end, '2026-10-06T11:23:45Z')
     assertInventoryRounds(3)
     assert.deepEqual(legacyMonitorRequests, [], 'Overview must not emit legacy monitor queries')
-  })
-})
-
-test('overview workload count aligns to aggregated /api/v1/workloads summary', async() => {
-  const target = await suite.getTarget()
-  await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-    let sawWorkloadGroupsCall = false
-    let sawContainersCall = false
-
-    await page.route(workloadGroupListPattern, (route) => {
-      sawWorkloadGroupsCall = true
-      return route.fulfill({
-        json: {
-          items: [workloadGroupFixture({ uid: 'dep-vllm', name: 'vllm-prod' })],
-          total: 3,
-          statusCounts: { all: 3, success: 1, abnormal: 1, pending: 1, waiting: 0, closed: 0 },
-          namespaceCounts: { prod: 3 },
-          nodeCounts: { 'node-1': 3 },
-          deviceCounts: { 'gpu-1': 3 },
-        },
-      })
-    })
-    await page.route(workloadListPattern, (route) => {
-      sawContainersCall = true
-      return route.continue()
-    })
-
-    await page.goto(`${target}${basePath}overview`, { waitUntil: 'networkidle' })
-    await waitUntil(() => sawWorkloadGroupsCall, 'Overview did not fetch /api/v1/workloads')
-    assert.equal(sawContainersCall, false, 'Overview should not query legacy container list for workload count')
-    await page.locator('.home-inventory').waitFor()
-    const workloadsTab = page.locator('.home-inventory [role="tab"]', { hasText: /Workloads/i })
-    await workloadsTab.waitFor()
-    await waitUntil(async() => (await workloadsTab.locator('.resource-tab__count').textContent())?.trim() === '3', 'Overview Workloads tab did not render total 3')
   })
 })
 
@@ -539,36 +573,16 @@ test('overview model distribution donut scales across 1, 3, and 8 models with dr
           memoryUsageRatio: 0.5,
         }))
       )
-      return {
-        nodes: [node],
-        devices,
-        nodeCoverage: coverageFixture('node', 1),
-        deviceCoverage: {
-          entity: 'device',
-          observed: devices.length,
-          ...(complete ? { total: devices.length } : {}),
-          complete,
-        },
-      }
+      return makePhysicalInventory([node], devices, { deviceComplete: complete })
     }
 
     let currentInventory = buildInventory([['NVIDIA-A100-SXM4-80GB', 'NVIDIA', 8]])
     await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({ json: currentInventory }))
 
-    const waitForSidebar = () => page.locator('.page-aside').evaluate(async(element) => {
-      await Promise.all(element.getAnimations().map((animation) => animation.finished))
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    })
-
     const waitForDonutSettled = async() => {
       const canvas = page.locator('.model-dist__canvas canvas').first()
       await canvas.waitFor()
-      await waitUntil(async() => canvas.evaluate(async(el) => {
-        if (!el.width || !el.height) return false
-        const frame = el.toDataURL()
-        await new Promise((resolve) => setTimeout(resolve, 120))
-        return frame === el.toDataURL()
-      }), 'Overview model donut animation did not settle')
+      await waitForCanvasSettled(canvas, 'Overview model donut animation did not settle')
       return canvas
     }
 
@@ -618,7 +632,7 @@ test('overview model distribution donut scales across 1, 3, and 8 models with dr
     }
 
     // 1. Single-model cluster: clean ring, centered total & singular model label, exact link & title.
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
     await waitForDonutSettled()
     assert.equal((await page.locator('.model-dist__center-main').textContent()).trim(), '8')
     assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '1 model')
@@ -636,7 +650,8 @@ test('overview model distribution donut scales across 1, 3, and 8 models with dr
       ['Ascend910B3', 'Ascend', 4],
       ['MXC500', 'Metax', 2],
     ])
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.model-dist__center-main', { hasText: '14' }).waitFor()
     await waitForDonutSettled()
     assert.equal((await page.locator('.model-dist__center-main').textContent()).trim(), '14')
     assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '3 models')
@@ -658,7 +673,8 @@ test('overview model distribution donut scales across 1, 3, and 8 models with dr
     // Navigate back and click painted slice pixel for first model matching vendor-colors.mjs,
     // then verify /accelerators legend uses the exact same vendor colors.
     await page.mouse.move(4, 4)
-    await page.goBack({ waitUntil: 'networkidle' })
+    await page.goBack({ waitUntil: 'domcontentloaded' })
+    await page.locator('.model-dist__center-main', { hasText: '14' }).waitFor()
     const backCanvas = await waitForDonutSettled()
     const overviewThreeColors = await page.locator('.model-dist__row').evaluateAll((rows) =>
       Object.fromEntries(rows.map((row) => [
@@ -718,7 +734,8 @@ test('overview model distribution donut scales across 1, 3, and 8 models with dr
       ['DCU-K100_AI', 'HCU', 2],
       ['', 'NVIDIA', 2],
     ], false)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.model-dist__center-main', { hasText: '32' }).waitFor()
     await waitForDonutSettled()
     assert.equal((await page.locator('.model-dist__center-main').textContent()).trim(), '32')
     assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '7 models')
@@ -784,7 +801,7 @@ test('overview model distribution donut scales across 1, 3, and 8 models with dr
           await page.getByRole('button', { name: lang === 'zh' ? '展开侧栏' : 'Expand sidebar', exact: true }).click()
         }
         await page.setViewportSize({ width, height })
-        await waitForSidebar()
+        await waitForSidebar(page)
         const m = await measureModelCard()
         assert.equal(m.distOverflowX, false, `${label}: model distribution overflowed horizontally: ${JSON.stringify(m)}`)
         assert.equal(m.listOverflowX, false, `${label}: model list overflowed horizontally: ${JSON.stringify(m)}`)
@@ -803,15 +820,16 @@ test('overview model distribution donut scales across 1, 3, and 8 models with dr
       // Restore expanded sidebar before switching language.
       if (await page.locator('.sidebar.is-collapsed').count() > 0) {
         await page.getByRole('button', { name: lang === 'zh' ? '展开侧栏' : 'Expand sidebar', exact: true }).click()
-        await waitForSidebar()
+        await waitForSidebar(page)
       }
     }
 
     // 4. Single-model cluster at 390x900 expanded sidebar keeps model name readable (> 50px, never crushed to 0px).
     currentInventory = buildInventory([['Ascend310P', 'Ascend', 8]])
     await page.setViewportSize({ width: 390, height: 900 })
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
-    await waitForSidebar()
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.model-dist__name', { hasText: 'Ascend310P' }).waitFor()
+    await waitForSidebar(page)
     const narrowSingle = await page.evaluate(() => {
       const name = document.querySelector('.model-dist__name')
       const metrics = document.querySelector('.model-dist__metrics')
@@ -830,7 +848,8 @@ test('overview model distribution donut scales across 1, 3, and 8 models with dr
     // 5. All-unknown inventory shows localized unknown label instead of "1 model".
     currentInventory = buildInventory([['', 'NVIDIA', 4]])
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.model-dist__center-main', { hasText: '4' }).waitFor()
     assert.equal((await page.locator('.model-dist__center-main').textContent()).trim(), '4')
     assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '未知型号')
     await page.getByRole('button', { name: 'English', exact: true }).click()

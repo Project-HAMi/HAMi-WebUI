@@ -3,6 +3,7 @@ import { test } from 'node:test'
 
 import { createBrowserSuite } from './support/harness.mjs'
 import {
+  assertNoHorizontalOverflow,
   basePath,
   captureTrendScreenshot,
   listFixture,
@@ -11,6 +12,7 @@ import {
   physicalFixture,
   readWorkloadQuery,
   routePhysicalFixture,
+  waitForSidebar,
   waitUntil,
   workloadGroupFixture,
   workloadGroupListPattern,
@@ -113,33 +115,41 @@ test('list searches distinguish empty, unmatched and failed results and recover 
 test('list no-match recovery fits common screen widths in both languages', { timeout: 90_000 }, async() => {
   const target = await suite.getTarget()
   for (const locale of ['en-US', 'zh-CN']) {
-    for (const config of listSearchCases) {
-      await suite.withPage({ locale, viewport: { width: 1366, height: 900 } }, async(page) => {
-        if (config.endpoint === 'devices') await routePhysicalFixture(page, [])
-        await page.route(config.endpoint === 'workloads' ? workloadGroupListPattern : `**/api/v1/${config.endpoint}`, (route) => route.fulfill({ json: config.local ? listFixture(config.endpoint === 'devices' ? 'gpus' : config.endpoint, []) : { items: [], total: 0 } }))
+    await suite.withPage({ locale, viewport: { width: 1366, height: 900 } }, async(page) => {
+      await routePhysicalFixture(page, [])
+      await page.route('**/api/v1/nodes', (route) => route.fulfill({ json: listFixture('nodes', []) }))
+      await page.route('**/api/v1/devices', (route) => route.fulfill({ json: listFixture('gpus', []) }))
+      await page.route(workloadGroupListPattern, (route) => route.fulfill({ json: { items: [], total: 0 } }))
+      const clearLabel = locale === 'en-US' ? 'Clear filters' : '清除筛选'
+      for (const config of listSearchCases) {
+        await page.setViewportSize({ width: 1366, height: 900 })
         await page.goto(`${target}${basePath}${config.route}`, { waitUntil: 'domcontentloaded' })
         await page.getByTestId('stateful-table-empty').waitFor()
         const search = page.locator('.table-toolbar input:not([readonly])').last()
         await search.fill('no-match')
         await search.press('Enter')
-        const clearLabel = locale === 'en-US' ? 'Clear filters' : '清除筛选'
         const action = page.getByRole('button', { name: clearLabel, exact: true })
         await action.waitFor()
         for (const width of [1280, 1366, 1440, 1920]) {
           await page.setViewportSize({ width, height: 900 })
           for (const collapsed of [false, true]) {
-            if (collapsed) await page.getByRole('button', { name: locale === 'en-US' ? 'Collapse sidebar' : '收起侧栏', exact: true }).click()
+            if (collapsed) {
+              await page.getByRole('button', { name: locale === 'en-US' ? 'Collapse sidebar' : '收起侧栏', exact: true }).click()
+              await waitForSidebar(page)
+            }
             await action.scrollIntoViewIfNeeded()
-            const dimensions = await page.evaluate(() => ({ document: document.documentElement.scrollWidth, viewport: window.innerWidth }))
-            assert.ok(dimensions.document <= dimensions.viewport, `${config.route} ${locale} ${width}: ${JSON.stringify(dimensions)}`)
+            await assertNoHorizontalOverflow(page, `${config.route} ${locale} ${width}`)
             const bounds = await action.boundingBox()
             assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width, 'Recovery button is clipped')
             if (!collapsed && (width === 1366 || width === 1920)) await captureTrendScreenshot(page, `p5-${config.route}-${locale}-${width}`)
-            if (collapsed) await page.getByRole('button', { name: locale === 'en-US' ? 'Expand sidebar' : '展开侧栏', exact: true }).click()
+            if (collapsed) {
+              await page.getByRole('button', { name: locale === 'en-US' ? 'Expand sidebar' : '展开侧栏', exact: true }).click()
+              await waitForSidebar(page)
+            }
           }
         }
-      })
-    }
+      }
+    })
   }
 })
 

@@ -3,13 +3,15 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createBrowserSuite } from './support/harness.mjs'
+import { makeContainerRecord, makePhysicalInventory } from './support/fixtures.mjs'
 import {
   basePath,
-  coverageFixture,
+  createGate,
   deepRoute,
   fulfillWorkloadFixture,
   localSearchRows,
   routePhysicalFixture,
+  waitForSidebar,
   waitUntil,
   workloadListPattern,
 } from './support/helpers.mjs'
@@ -74,9 +76,7 @@ test('GPU resource cards stay compact across panel widths and languages', async(
     })
     const toggleSidebar = async(name) => {
       await page.getByRole('button', { name, exact: true }).click()
-      await page.locator('.page-aside').evaluate(async(element) => {
-        await Promise.all(element.getAnimations().map((animation) => animation.finished))
-      })
+      await waitForSidebar(page)
     }
     const assertLayout = async(context) => {
       const layout = await inspectLayout()
@@ -131,7 +131,7 @@ test('GPU resource cards stay compact across panel widths and languages', async(
           `${context}: resource card rows are vertically misaligned`)
       }
     }
-    await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'domcontentloaded' })
     await page.locator('.resource-card-footer-metric').filter({ hasText: '512.3 GiB' }).waitFor()
     assert.equal(
       (await page.locator('.resource-card-footer-reading').nth(2).textContent()).trim().replace(/\s+/g, ' '),
@@ -151,7 +151,7 @@ test('GPU resource cards stay compact across panel widths and languages', async(
       for (const mode of ['hami-core', 'mig']) {
         deviceMode = mode
         longValues = true
-        await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'networkidle' })
+        await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'domcontentloaded' })
         await page.locator('.resource-card-footer-metric').filter({ hasText: '2048.8 GiB' }).waitFor()
         assert.equal(
           (await page.locator('.resource-card-footer-reading').nth(2).textContent()).trim().replace(/\s+/g, ' '),
@@ -169,11 +169,13 @@ test('GPU resource cards stay compact across panel widths and languages', async(
         }
         await toggleSidebar(language === 'en' ? 'Expand sidebar' : '展开侧栏')
       }
-      deviceMode = 'hami-core'
-      longValues = false
-      await page.setViewportSize({ width: 1366, height: 900 })
-      await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'networkidle' })
-      await page.locator('.resource-card-footer-metric').filter({ hasText: '512.3 GiB' }).waitFor()
+      if (language === 'en') {
+        deviceMode = 'hami-core'
+        longValues = false
+        await page.setViewportSize({ width: 1366, height: 900 })
+        await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'domcontentloaded' })
+        await page.locator('.resource-card-footer-metric').filter({ hasText: '512.3 GiB' }).waitFor()
+      }
     }
   })
 }, { timeout: 60_000 })
@@ -211,7 +213,7 @@ test('device holders omit duplicate shared counts while keeping allocation distr
     await page.route('**/api/v1/containers/*/*', (route) => route.fulfill({ json: workload() }))
     for (const scenario of cases) {
       current = scenario
-      await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'networkidle' })
+      await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'domcontentloaded' })
       const split = page.locator('.device-split-block .device-split[aria-busy="false"]')
       await split.waitFor()
       assert.equal(await split.locator('.split-meter').count(), scenario.mode === 'hami-core' && !scenario.empty ? 2 : 0, `${scenario.name}: shared allocation distribution is missing or idle bars remain`)
@@ -248,7 +250,7 @@ test('device holders omit duplicate shared counts while keeping allocation distr
       }
     }
     current = cases[0]
-    await page.goto(`${target}${basePath}workloads/pod-split/containers/worker`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/pod-split/containers/worker`, { waitUntil: 'domcontentloaded' })
     const workloadSplit = page.locator('.workload-split .device-split[aria-busy="false"]')
     await workloadSplit.waitFor()
     assert.match(await workloadSplit.locator('.device-split__summary').textContent(), /Shared by 1 of 10/)
@@ -302,21 +304,20 @@ test('accelerators restore page and node filters from the URL when the data arri
   await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } }, async(page) => {
     const gpus = Array.from({ length: 25 }, (_, index) => ({ uuid: `GPU-${String(index).padStart(2, '0')}`, nodeName: 'gpu-node-a', nodeUid: 'node-a', vendor: 'NVIDIA', type: 'NVIDIA-A100-SXM4-80GB', health: true }))
     await routePhysicalFixture(page, gpus)
-    let release
-    const gate = new Promise((resolve) => { release = resolve })
+    const gate = createGate()
     await page.route('**/api/v1/devices', async(route) => {
-      await gate
+      await gate.promise
       return route.fulfill({ json: { list: gpus } })
     })
     await page.route('**/api/v1/nodes', async(route) => {
-      await gate
+      await gate.promise
       return route.fulfill({ json: { list: localSearchRows.nodes } })
     })
     const query = 'type=NVIDIA-A100-SXM4-80GB&nodeName=gpu-node-a&page=3'
     await page.goto(`${target}${basePath}accelerators?${query}`, { waitUntil: 'domcontentloaded' })
     await page.waitForTimeout(500)
     assert.equal(new URL(page.url()).search, `?${query}`, 'Loading must not rewrite the restored filters or page')
-    release()
+    gate.release()
     const rows = page.locator('.accelerator-table tbody tr')
     await waitUntil(async() => await rows.count() === 5, 'Page 3 of 25 rows must show the last 5 rows')
     assert.match(await rows.first().textContent(), /GPU-20/)
@@ -343,17 +344,16 @@ test('overview, default management, health tabs and model legend share one physi
     ]
     let currentDevices = devices
     let complete = true
-    await page.route('**/api/v1/overview/inventory', r => r.fulfill({ json: { nodes: [node], devices: currentDevices,
-      nodeCoverage: coverageFixture('node', 1), deviceCoverage: { ...coverageFixture('device', currentDevices.length), complete } } }))
+    await page.route('**/api/v1/overview/inventory', r => r.fulfill({ json: makePhysicalInventory([node], currentDevices, { deviceComplete: complete }) }))
     await page.route(/\/api\/(?:vgpu\/)?v1\/(?:gpus|devices)$/, r => r.fulfill({ json: { list } }))
     const tabs = page.getByRole('group', { name: 'GPU Status', exact: true })
     const rows = page.locator('.accelerator-table tbody tr')
-    await page.goto(target + deepRoute)
+    await page.goto(target + deepRoute, { waitUntil: 'domcontentloaded' })
     await page.locator('[role="tab"][id$="-gpus"]').click()
     await page.getByRole('tabpanel').getByRole('link', { name: 'Abnormal: 1', exact: true }).click()
     await rows.getByRole('link', { name: 'gpu-failed', exact: true }).waitFor()
     assert.equal(await rows.count(), 1)
-    await page.reload()
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await tabs.getByRole('button', { name: 'Abnormal 1', pressed: true }).waitFor()
     await tabs.getByRole('button', { name: 'Normal 1', exact: true }).click()
     await rows.getByRole('link', { name: 'gpu-ok' }).waitFor()
@@ -362,24 +362,24 @@ test('overview, default management, health tabs and model legend share one physi
     assert.equal(await rows.getByRole('link').count(), 0)
     await tabs.getByRole('button', { name: 'All 3' }).click()
     await waitUntil(async() => await rows.count() === 3, 'All physical devices remain available')
-    await page.goto(target + basePath + 'accelerators')
+    await page.goto(target + basePath + 'accelerators', { waitUntil: 'domcontentloaded' })
     await tabs.getByRole('button', { name: 'All 3', pressed: true }).waitFor()
     assert.equal(await rows.count(), 3)
     assert.equal(await rows.getByText('ascend-module').count(), 0)
     assert.equal(await page.locator('.nodeCard-legend .legend-count').innerText(), '3 (100%)')
     assert.equal(await page.locator('.accelerator-table thead th').count(), 8)
     await page.route(/\/api\/(?:vgpu\/)?v1\/(?:gpus|devices)$/, r => r.fulfill({ status: 503, json: {} }))
-    await page.goto(target + basePath + 'accelerators?health=healthy')
+    await page.goto(target + basePath + 'accelerators?health=healthy', { waitUntil: 'domcontentloaded' })
     await tabs.getByRole('button', { name: 'Normal 1', pressed: true }).waitFor()
     await rows.getByText('gpu-ok', { exact: true }).waitFor()
     assert.equal(await rows.getByRole('link').count(), 0)
     complete = false
     currentDevices = [devices[0]]
-    await page.reload()
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await tabs.getByRole('button', { name: 'All 1', exact: true }).waitFor()
     await rows.getByText('gpu-ok', { exact: true }).waitFor()
     currentDevices = []
-    await page.reload()
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByTestId('stateful-table-error').waitFor()
     assert.equal(await tabs.getByRole('button', { name: 'All 0', exact: true }).count(), 0)
   })
@@ -396,8 +396,7 @@ test('device details distinguish missing physical health from a failed card and 
       { deviceId: 'normal', node: node.name, provider: 'NVIDIA', healthy: true },
       { deviceId: 'old-node', node: node.name, provider: 'NVIDIA', healthy: true },
     ]
-    await page.route('**/api/v1/overview/inventory', r => r.fulfill({ json: { nodes: [node], devices,
-      nodeCoverage: coverageFixture('node', 1), deviceCoverage: { entity: 'device', observed: devices.length, complete: false } } }))
+    await page.route('**/api/v1/overview/inventory', r => r.fulfill({ json: makePhysicalInventory([node], devices, { deviceComplete: false }) }))
     await page.route('**/api/v1/device?**', r => {
       const uuid = new URL(r.request().url()).searchParams.get('id')
       const fields = uuid === 'module' ? { type: 'Ascend910C', vendor: 'Ascend', health: true }
@@ -406,11 +405,11 @@ test('device details distinguish missing physical health from a failed card and 
     })
     const status = page.locator('.layout-header-title-run-state-label')
     for (const [id, expected] of [['missing', 'Unknown'], ['failed', 'Abnormal'], ['normal', 'Normal'], ['module', 'Normal'], ['old-node', 'Unknown'], ['unmatched', 'Unknown']]) {
-      await page.goto(target + basePath + 'accelerators/' + id)
+      await page.goto(target + basePath + 'accelerators/' + id, { waitUntil: 'domcontentloaded' })
       await status.filter({ hasText: new RegExp('^' + expected + '$') }).waitFor()
     }
     await page.route('**/api/v1/overview/inventory', r => r.fulfill({ status: 503, json: {} }))
-    await page.goto(target + basePath + 'accelerators/failed')
+    await page.goto(target + basePath + 'accelerators/failed', { waitUntil: 'domcontentloaded' })
     await status.filter({ hasText: /^Unknown$/ }).waitFor()
   })
 })
@@ -423,14 +422,13 @@ test('accelerator detail preserves nodeUid across duplicate-ID navigation and sc
     const seenTrends = []
     const telemetryIdA = Buffer.from('DCU\0node-a\0DCU-3').toString('base64url')
     const telemetryIdB = Buffer.from('DCU\0node-b\0DCU-3').toString('base64url')
-    let releaseNodeA
-    const gateNodeA = new Promise((resolve) => { releaseNodeA = resolve })
+    const gateNodeA = createGate()
 
     await page.route('**/api/v1/device?**', async(route) => {
       const params = new URL(route.request().url()).searchParams
       const nodeUid = params.get('node_uid') || ''
       seenDevices.push({ id: params.get('id'), nodeUid })
-      if (nodeUid === 'node-a') await gateNodeA
+      if (nodeUid === 'node-a') await gateNodeA.promise
       return route.fulfill({ json: {
         uuid: 'DCU-3',
         type: 'DCU',
@@ -484,14 +482,14 @@ test('accelerator detail preserves nodeUid across duplicate-ID navigation and sc
       })
       await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
       await page.locator('.device-facts').getByText('worker-b', { exact: true }).waitFor()
-      releaseNodeA()
+      gateNodeA.release()
       await delay(100)
       await page.locator('.device-facts').getByText('worker-b', { exact: true }).waitFor()
       await waitUntil(() => seenContainers.some((item) => item.nodeUid === 'node-b'), 'Containers query did not scope to node-b')
       await waitUntil(() => seenTrends.some((item) => item.deviceId === telemetryIdB && item.nodeUid === 'node-b'), 'Trends query did not use node-b telemetryDeviceId')
       assert.ok(!seenTrends.some((item) => item.deviceId === telemetryIdA), 'Stale node-a trends query ran under node-b route')
     } finally {
-      releaseNodeA()
+      gateNodeA.release()
     }
   })
 })
@@ -535,44 +533,39 @@ test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precisio
     }
 
     const containersByDevice = {
-      'k100-0': [{
+      'k100-0': [makeContainerRecord({
         name: 'worker-0', appName: 'hcu-share', podUid: 'pod-hcu-1', namespace: 'lab-team-a',
-        nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', status: 'success', type: 'HCU',
-        deviceIds: ['k100-0'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+        nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', type: 'HCU', deviceIds: ['k100-0'], allocatedCores: 25,
         devices: [{ id: 'k100-0', type: 'HCU', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: '' }],
         owner: { apiVersion: 'v1', kind: 'Pod', name: 'hcu-share', uid: 'pod-hcu-1' },
-      }],
+      })],
       'c500-unknown': [],
-      'k100-partial-mem': [{
+      'k100-partial-mem': [makeContainerRecord({
         name: 'worker-0', appName: 'hcu-partial', podUid: 'pod-hcu-partial', namespace: 'lab-team-a',
-        nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', status: 'success', type: 'HCU',
-        deviceIds: ['k100-partial-mem'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+        nodeName: 'hygon-k100-000', nodeUid: 'node-hygon', type: 'HCU', deviceIds: ['k100-partial-mem'], allocatedCores: 25,
         devices: [{ id: 'k100-partial-mem', type: 'HCU', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: '' }],
         owner: { apiVersion: 'v1', kind: 'Pod', name: 'hcu-partial', uid: 'pod-hcu-partial' },
-      }],
+      })],
       'ascend-unconf': [],
       'gpu-shared': [
-        {
+        makeContainerRecord({
           name: 'vllm', appName: 'llm-serve-7f8c-abc12', podUid: 'pod-llm-1', namespace: 'lab-team-a',
-          nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', status: 'success', type: 'NVIDIA',
-          deviceIds: ['gpu-shared'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+          nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', type: 'NVIDIA', deviceIds: ['gpu-shared'], allocatedCores: 25,
           devices: [{ id: 'gpu-shared', type: 'NVIDIA', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft' }],
           owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'llm-serve', uid: 'dep-llm' },
-        },
-        {
+        }),
+        makeContainerRecord({
           name: 'vllm', appName: 'llm-serve-7f8c-def34', podUid: 'pod-llm-2', namespace: 'lab-team-a',
-          nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', status: 'success', type: 'NVIDIA',
-          deviceIds: ['gpu-shared'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+          nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', type: 'NVIDIA', deviceIds: ['gpu-shared'], allocatedCores: 25,
           devices: [{ id: 'gpu-shared', type: 'NVIDIA', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft' }],
           owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'llm-serve', uid: 'dep-llm' },
-        },
-        {
+        }),
+        makeContainerRecord({
           name: 'main', appName: 'solo-app-0', podUid: 'pod-solo-1', namespace: 'lab-team-a',
-          nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', status: 'success', type: 'NVIDIA',
-          deviceIds: ['gpu-shared'], allocatedDevices: 1, allocatedCores: 25, allocatedMem: 8192,
+          nodeName: 'nvidia-a100-000', nodeUid: 'node-nvidia', type: 'NVIDIA', deviceIds: ['gpu-shared'], allocatedCores: 25,
           devices: [{ id: 'gpu-shared', type: 'NVIDIA', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft' }],
           owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'solo-app', uid: 'dep-solo' },
-        },
+        }),
       ],
     }
 
@@ -591,7 +584,7 @@ test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precisio
       nodes.map((node) => node.textContent.trim().replace(/\s+/g, ' ')))
 
     // 1. P1-06 + P2-01: unknown-mode K100 loads & displays holders without a split diagram, and preserves 0.25 compute precision without -- (--).
-    await page.goto(`${target}${basePath}accelerators/k100-0?nodeUid=node-hygon`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}accelerators/k100-0?nodeUid=node-hygon`, { waitUntil: 'domcontentloaded' })
     const k100Split = page.locator('.device-split-block .device-split[aria-busy="false"]')
     await k100Split.waitFor()
     assert.ok(containerQueries.some((q) => q.deviceId === 'k100-0' && q.nodeUid === 'node-hygon'), 'Unknown-mode device must still load holders')
@@ -602,7 +595,7 @@ test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precisio
     assert.deepEqual(await readMetrics(), ['0.25 (25%)', '0.25 (25%)', '8 GiB (12.5%)', '--'])
 
     // 2. P1-06 + P2-01: allocated > 0 with empty attribution reports unknown attribution honestly and preserves nothingCounted note without -- (--).
-    await page.goto(`${target}${basePath}accelerators/c500-unknown?nodeUid=node-metax`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}accelerators/c500-unknown?nodeUid=node-metax`, { waitUntil: 'domcontentloaded' })
     const c500Split = page.locator('.device-split-block .device-split[aria-busy="false"]')
     await c500Split.waitFor()
     assert.match(await c500Split.locator('.device-split__summary').textContent(), /8 GiB of 64 GiB allocated/)
@@ -614,14 +607,14 @@ test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precisio
     assert.match(await page.locator('.resource-card-sr-only').textContent(), /2 allocations have an unknown compute share/)
 
     // 2b. Equal holder count with higher device memoryUsed still marks incomplete and reports 16 GiB (not 8 GiB).
-    await page.goto(`${target}${basePath}accelerators/k100-partial-mem?nodeUid=node-hygon`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}accelerators/k100-partial-mem?nodeUid=node-hygon`, { waitUntil: 'domcontentloaded' })
     const partialSplit = page.locator('.device-split-block .device-split[aria-busy="false"]')
     await partialSplit.waitFor()
     assert.match(await partialSplit.locator('.device-split__summary').textContent(), /16 GiB of 64 GiB allocated/)
     assert.match(await partialSplit.locator('.device-split__item.is-warning').textContent(), /Showing visible app containers only/)
 
     // 3. P1-08: unconfigured Ascend910 never fabricates 32 GiB unallocated and adds no fault banner.
-    await page.goto(`${target}${basePath}accelerators/ascend-unconf?nodeUid=node-ascend-legacy`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}accelerators/ascend-unconf?nodeUid=node-ascend-legacy`, { waitUntil: 'domcontentloaded' })
     const unconfSplit = page.locator('.device-split-block .device-split[aria-busy="false"]')
     await unconfSplit.waitFor()
     assert.equal(await unconfSplit.locator('.split-strip, .split-strip__rest').count(), 0)
@@ -637,14 +630,14 @@ test('PR-UX-A fixes unknown-mode occupancy, unconfigured split, compute precisio
     assert.match(await unconfSplit.textContent(), /设备未配置，可分配容量未知/)
     assert.doesNotMatch(await unconfSplit.textContent(), /未分配 32 GiB|已分配 0 GiB \/ 32 GiB/)
 
-    await page.goto(`${target}${basePath}accelerators/c500-unknown?nodeUid=node-metax`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}accelerators/c500-unknown?nodeUid=node-metax`, { waitUntil: 'domcontentloaded' })
     await c500Split.waitFor()
     assert.equal((await c500Split.locator('.device-split__empty').textContent()).trim(), '检测到 2 个分配记录，但暂无法确认具体占用工作负载。')
 
     // 4. PR #400 #14: shared-controller holders keep the workload group link and display pod / container secondary text with clean narrow wrapping.
     await page.getByRole('button', { name: 'English', exact: true }).click()
     await page.locator('html[lang="en"]').waitFor()
-    await page.goto(`${target}${basePath}accelerators/gpu-shared?nodeUid=node-nvidia`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}accelerators/gpu-shared?nodeUid=node-nvidia`, { waitUntil: 'domcontentloaded' })
     const sharedSplit = page.locator('.device-split-block .device-split[aria-busy="false"]')
     await sharedSplit.waitFor()
     const rows = sharedSplit.locator('.split-row')

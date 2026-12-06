@@ -4,9 +4,21 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 import { createBrowserSuite } from './support/harness.mjs'
 import {
+  makeCard,
+  makeContainer,
+  makeContainerRecord,
+  makeNode,
+  makePod,
+  makeRedirectWorkloadDetail,
+  makeWorkloadDetail,
+  makeWorkloadListResponse,
+} from './support/fixtures.mjs'
+import {
   basePath,
+  createGate,
   fulfillWorkloadFixture,
   mockLocalSearchLists,
+  waitForSidebar,
   waitUntil,
   workloadGroupFixture,
   workloadGroupListPattern,
@@ -24,88 +36,79 @@ test('workload group detail renders topology, spec-complete pod inspector withou
       return route.continue()
     })
 
-    const detailPayload = {
+    const fullGpuUuid = 'GPU-12345678-1234-1234-1234-1234567890ab'
+    const detailPayload = makeRedirectWorkloadDetail({
+      uid: 'ptj-1',
+      name: 'qwen-train',
+      namespace: 'ml-prod',
+      createTime: '',
       summary: {
-        owner: { apiVersion: 'kubeflow.org/v1', kind: 'PyTorchJob', name: 'qwen-train', uid: 'ptj-1' },
-        namespace: 'ml-prod',
         status: 'degraded',
-        pods: 2,
-        readyPods: 1,
-        pendingPods: 0,
-        abnormalPods: 1,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-        nodes: [{ uid: 'n1', name: 'gpu-node-1' }],
         representativePodUid: 'pod-abn',
         representativeContainer: 'log-sidecar',
-        createTime: '',
       },
-      redirectUid: 'ptj-1',
       groups: [
         { key: 'role:worker', kind: 'role', name: 'worker', newest: false, podUids: ['pod-ok', 'pod-abn'], pendingPods: 0, abnormalPods: 1 },
       ],
       pods: [
-        {
+        makePod({
           podUid: 'pod-ok',
           name: 'qwen-train-worker-0',
           namespace: 'ml-prod',
           nodeName: 'gpu-node-1',
           nodeUid: 'n1',
-          ready: true,
-          pending: false,
-          status: 'success',
           representativeContainer: 'trainer',
           createTime: '2026-04-01T08:00:00Z',
-          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
           containers: [
-            {
-              name: 'init-weights', kind: 'init', status: 'closed', allocationState: 'released', detailSupported: false,
-              allocatedMem: 0, devices: [],
-            },
-            {
-              name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true,
-              allocatedMem: 8192, allocatedCores: 50, allocatedCoresKnown: true,
-              devices: [{ id: 'GPU-12345678-1234-1234-1234-1234567890ab', allocatedMem: 8192, allocatedCores: 50 }],
-            },
-            {
-              name: 'metrics-agent', kind: 'sidecar', status: 'success', allocationState: 'unrequested', detailSupported: false,
-              allocatedMem: 0, devices: [],
-            },
+            makeContainer({ name: 'init-weights', kind: 'init', status: 'closed', allocationState: 'released', allocatedMem: 0, devices: [] }),
+            makeContainer({
+              name: 'trainer',
+              allocatedMem: 8192,
+              allocatedCores: 50,
+              devices: [{ id: fullGpuUuid, allocatedMem: 8192, allocatedCores: 50 }],
+            }),
+            makeContainer({ name: 'metrics-agent', kind: 'sidecar', allocationState: 'unrequested', allocatedMem: 0, devices: [] }),
           ],
-        },
-        {
+        }),
+        makePod({
           podUid: 'pod-abn',
           name: 'qwen-train-worker-1',
           namespace: 'ml-prod',
           nodeName: 'gpu-node-1',
           nodeUid: 'n1',
           ready: false,
-          pending: false,
           status: 'error',
           statusDetail: { reason: 'CrashLoopBackOff' },
           representativeContainer: 'log-sidecar',
           createTime: '',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
           containers: [
-            {
-              name: 'log-sidecar', kind: 'sidecar', status: 'error', statusDetail: { reason: 'CrashLoopBackOff' },
-              allocationState: 'unrequested', detailSupported: false, devices: [],
-            },
+            makeContainer({
+              name: 'log-sidecar',
+              kind: 'sidecar',
+              status: 'error',
+              statusDetail: { reason: 'CrashLoopBackOff' },
+              allocationState: 'unrequested',
+              devices: [],
+            }),
           ],
-        },
+        }),
       ],
       cards: [
-        {
-          deviceId: 'GPU-12345678-1234-1234-1234-1234567890ab', nodeUid: 'n1', nodeName: 'gpu-node-1', vendor: 'NVIDIA', model: 'A100-80GB',
-          mode: 'hami-core', memoryMib: '8192', memoryTotalMib: '81920', cardMemoryMib: '16384',
+        makeCard({
+          deviceId: fullGpuUuid,
+          nodeUid: 'n1',
+          nodeName: 'gpu-node-1',
+          memoryMib: '8192',
+          cardMemoryMib: '16384',
           podUids: ['pod-ok'],
-        },
+        }),
       ],
-    }
+    })
 
     await page.route('**/api/v1/workloads/old-rs-uid*', (route) => route.fulfill({ json: detailPayload }))
     await page.route('**/api/v1/workloads/ptj-1*', (route) => route.fulfill({ json: { ...detailPayload, redirectUid: '' } }))
 
-    await page.goto(`${target}${basePath}workloads/old-rs-uid`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/old-rs-uid`, { waitUntil: 'domcontentloaded' })
     await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
     await page.locator('.topology-canvas').waitFor()
     // Inspector stays hidden until a node is selected.
@@ -144,7 +147,6 @@ test('workload group detail renders topology, spec-complete pod inspector withou
     await delay(50)
     const gpuCard = page.locator('.gpu-card', { hasText: 'A100-80GB' })
     const gpuCardId = gpuCard.locator('.gpu-card__id .ellipsis-text')
-    const fullGpuUuid = 'GPU-12345678-1234-1234-1234-1234567890ab'
     assert.equal((await gpuCardId.textContent()).trim(), fullGpuUuid)
     assert.equal((await gpuCardId.textContent()).includes('…'), false)
     assert.equal(await gpuCardId.evaluate((el) => el.scrollWidth <= el.clientWidth), true, '40-char GPU UUID must fit without overflow at 1440x900')
@@ -172,7 +174,7 @@ test('workload group detail renders topology, spec-complete pod inspector withou
     assert.equal(trendCalls, 0, 'Workload detail inspector must not fire telemetry trend requests')
 
     // Navigating to a workload with ?deviceId=&nodeUid= (e.g. from DeviceSplit peer link) auto-selects that GPU card and can still close cleanly.
-    await page.goto(`${target}${basePath}workloads/ptj-1?deviceId=${fullGpuUuid}&nodeUid=n1`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/ptj-1?deviceId=${fullGpuUuid}&nodeUid=n1`, { waitUntil: 'domcontentloaded' })
     await inspector.locator('.inspector-section--split').waitFor()
     assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
     await inspector.getByRole('button', { name: 'Close details', exact: true }).click()
@@ -190,222 +192,132 @@ test('workload group detail renders topology, spec-complete pod inspector withou
 test('workload detail enforces pending phase peak, excludes non-running restarts, and distinguishes cardMemoryComplete from co-tenancy', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
+    const reqContainer = (name, kind, resources) => makeContainer({
+      name,
+      kind,
+      status: 'pending',
+      allocationState: 'requested_unobserved',
+      request: { resources },
+    })
+    const gpuSidecar = reqContainer('gpu-sidecar', 'sidecar', [{ kind: 'count', value: '1' }, { kind: 'memory', value: '2048', unit: 'MiB' }])
+    const initPrep = reqContainer('init-prep', 'init', [{ kind: 'count', value: '1' }, { kind: 'memory', value: '8192', unit: 'MiB' }])
+    const unrequestedTrainer = makeContainer({ name: 'trainer', status: 'pending', allocationState: 'unrequested' })
 
-    const pendingInitPeakPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'pending-init-peak', uid: 'pending-init-peak' },
-        namespace: 'training', status: 'pending', pods: 2, readyPods: 0, pendingPods: 2, abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [], createTime: '',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-sc-first', 'pod-init-first'], pendingPods: 2, abnormalPods: 0 }],
+    const pendingInitPeakPayload = makeWorkloadDetail({
+      uid: 'pending-init-peak',
+      namespace: 'training',
+      status: 'pending',
+      createTime: '',
       pods: [
-        {
-          podUid: 'pod-sc-first', name: 'pending-sc-first', namespace: 'training',
-          ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [
-            {
-              name: 'gpu-sidecar', kind: 'sidecar', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '2048', unit: 'MiB' }] },
-            },
-            {
-              name: 'init-prep', kind: 'init', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '8192', unit: 'MiB' }] },
-            },
-            {
-              name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'unrequested', detailSupported: false,
-            },
-          ],
-        },
-        {
-          podUid: 'pod-init-first', name: 'pending-init-first', namespace: 'training',
-          ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [
-            {
-              name: 'init-prep', kind: 'init', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '8192', unit: 'MiB' }] },
-            },
-            {
-              name: 'gpu-sidecar', kind: 'sidecar', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '2048', unit: 'MiB' }] },
-            },
-            {
-              name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'unrequested', detailSupported: false,
-            },
-          ],
-        },
+        makePod({ podUid: 'pod-sc-first', name: 'pending-sc-first', namespace: 'training', status: 'pending', representativeContainer: 'trainer', createTime: '', containers: [gpuSidecar, initPrep, unrequestedTrainer] }),
+        makePod({ podUid: 'pod-init-first', name: 'pending-init-first', namespace: 'training', status: 'pending', representativeContainer: 'trainer', createTime: '', containers: [initPrep, gpuSidecar, unrequestedTrainer] }),
       ],
-      cards: [],
-    }
+    })
 
-    const pendingRawPeakPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'pending-raw-peak', uid: 'pending-raw-peak' },
-        namespace: 'training', status: 'pending', pods: 3, readyPods: 0, pendingPods: 3, abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [], createTime: '',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-raw-peak', 'pod-raw-qty', 'pod-raw-sum'], pendingPods: 3, abnormalPods: 0 }],
+    const pendingRawPeakPayload = makeWorkloadDetail({
+      uid: 'pending-raw-peak',
+      namespace: 'training',
+      status: 'pending',
+      createTime: '',
       pods: [
-        {
-          podUid: 'pod-raw-peak', name: 'pending-raw-peak-0', namespace: 'training',
-          ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        makePod({
+          podUid: 'pod-raw-peak', name: 'pending-raw-peak-0', namespace: 'training', status: 'pending', representativeContainer: 'trainer', createTime: '',
           containers: [
-            {
-              name: 'init-prep', kind: 'init', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'raw', name: 'amd.com/gpu', value: '8' }] },
-            },
-            {
-              name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'raw', name: 'amd.com/gpu', value: '1' }] },
-            },
+            reqContainer('init-prep', 'init', [{ kind: 'raw', name: 'amd.com/gpu', value: '8' }]),
+            reqContainer('trainer', 'regular', [{ kind: 'raw', name: 'amd.com/gpu', value: '1' }]),
           ],
-        },
-        {
-          podUid: 'pod-raw-qty', name: 'pending-raw-qty', namespace: 'training',
-          ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        }),
+        makePod({
+          podUid: 'pod-raw-qty', name: 'pending-raw-qty', namespace: 'training', status: 'pending', representativeContainer: 'trainer', createTime: '',
           containers: [
-            {
-              name: 'init-prep', kind: 'init', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'raw', name: 'example.com/gpu-memory', value: '1Gi' }] },
-            },
-            {
-              name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'raw', name: 'example.com/gpu-memory', value: '8Gi' }] },
-            },
+            reqContainer('init-prep', 'init', [{ kind: 'raw', name: 'example.com/gpu-memory', value: '1Gi' }]),
+            reqContainer('trainer', 'regular', [{ kind: 'raw', name: 'example.com/gpu-memory', value: '8Gi' }]),
           ],
-        },
-        {
-          podUid: 'pod-raw-sum', name: 'pending-raw-sum', namespace: 'training',
-          ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        }),
+        makePod({
+          podUid: 'pod-raw-sum', name: 'pending-raw-sum', namespace: 'training', status: 'pending', representativeContainer: 'trainer', createTime: '',
           containers: [
-            {
-              name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'raw', name: 'example.com/gpu-memory', value: '2Gi' }] },
-            },
-            {
-              name: 'helper', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-              request: { resources: [{ kind: 'raw', name: 'example.com/gpu-memory', value: '8Gi' }] },
-            },
+            reqContainer('trainer', 'regular', [{ kind: 'raw', name: 'example.com/gpu-memory', value: '2Gi' }]),
+            reqContainer('helper', 'regular', [{ kind: 'raw', name: 'example.com/gpu-memory', value: '8Gi' }]),
           ],
-        },
+        }),
       ],
-      cards: [],
-    }
+    })
 
-    const closedJobPayload = {
-      summary: {
-        owner: { apiVersion: 'batch/v1', kind: 'Job', name: 'closed-job-restarted', uid: 'closed-job-restarted' },
-        namespace: 'batch', status: 'closed', pods: 1, readyPods: 0, pendingPods: 0, abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [{ uid: 'n1', name: 'gpu-node-1' }], createTime: '2026-12-03T10:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-closed-0'], pendingPods: 0, abnormalPods: 0 }],
-      pods: [{
+    const closedJobPayload = makeWorkloadDetail({
+      uid: 'closed-job-restarted',
+      kind: 'Job',
+      namespace: 'batch',
+      status: 'closed',
+      createTime: '2026-12-03T10:00:00Z',
+      pods: [makePod({
         podUid: 'pod-closed-0', name: 'closed-job-restarted-0', namespace: 'batch', nodeName: 'gpu-node-1', nodeUid: 'n1',
-        ready: false, pending: false, status: 'closed', representativeContainer: 'runner', createTime: '2026-12-03T10:00:00Z',
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        containers: [{
-          name: 'runner', kind: 'regular', status: 'closed', allocationState: 'released', detailSupported: false, devices: [],
+        ready: false, status: 'closed', createTime: '2026-12-03T10:00:00Z',
+        containers: [makeContainer({
+          name: 'runner', status: 'closed', allocationState: 'released', devices: [],
           statusDetail: { containerState: 'Terminated', reason: 'Completed', restartCount: 2, lastTerminationReason: 'Error', lastExitCode: 1 },
-        }],
-      }],
-      cards: [],
-    }
+        })],
+      })],
+    })
 
-    const nonRunningRestartPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'non-running-restarts', uid: 'non-running-restarts' },
-        namespace: 'lab', status: 'waiting', pods: 3, readyPods: 0, pendingPods: 0, abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [{ uid: 'n1', name: 'gpu-node-1' }], createTime: '2026-12-03T10:30:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-wait-0', 'pod-term-0', 'pod-ctr-wait'], pendingPods: 0, abnormalPods: 0 }],
+    const nonRunningRestartPayload = makeWorkloadDetail({
+      uid: 'non-running-restarts',
+      namespace: 'lab',
+      status: 'waiting',
+      createTime: '2026-12-03T10:30:00Z',
       pods: [
-        {
+        makePod({
           podUid: 'pod-wait-0', name: 'non-running-wait-0', namespace: 'lab', nodeName: 'gpu-node-1', nodeUid: 'n1',
-          ready: false, pending: false, status: 'waiting', representativeContainer: 'worker', createTime: '2026-12-03T10:30:00Z',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [{
-            name: 'worker', kind: 'regular', status: 'waiting', allocationState: 'unrequested', detailSupported: false, devices: [],
-            statusDetail: { containerState: 'Waiting', reason: 'PodInitializing', restartCount: 2 },
-          }],
-        },
-        {
+          ready: false, status: 'waiting', createTime: '2026-12-03T10:30:00Z',
+          containers: [makeContainer({ status: 'waiting', allocationState: 'unrequested', devices: [], statusDetail: { containerState: 'Waiting', reason: 'PodInitializing', restartCount: 2 } })],
+        }),
+        makePod({
           podUid: 'pod-term-0', name: 'non-running-term-0', namespace: 'lab', nodeName: 'gpu-node-1', nodeUid: 'n1',
-          ready: false, pending: false, status: 'terminating', representativeContainer: 'worker', createTime: '2026-12-03T10:31:00Z',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [{
-            name: 'worker', kind: 'regular', status: 'terminating', allocationState: 'unrequested', detailSupported: false, devices: [],
-            statusDetail: { containerState: 'Running', restartCount: 3 },
-          }],
-        },
-        {
+          ready: false, status: 'terminating', createTime: '2026-12-03T10:31:00Z',
+          containers: [makeContainer({ status: 'terminating', allocationState: 'unrequested', devices: [], statusDetail: { containerState: 'Running', restartCount: 3 } })],
+        }),
+        makePod({
           podUid: 'pod-ctr-wait', name: 'non-running-ctr-wait', namespace: 'lab', nodeName: 'gpu-node-1', nodeUid: 'n1',
-          ready: false, pending: false, status: 'success', representativeContainer: 'worker', createTime: '2026-12-03T10:32:00Z',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [{
-            name: 'worker', kind: 'regular', status: 'waiting', allocationState: 'unrequested', detailSupported: false, devices: [],
-            statusDetail: { containerState: 'Waiting', reason: 'CreateContainerConfigError', restartCount: 1 },
-          }],
-        },
+          ready: false, status: 'success', createTime: '2026-12-03T10:32:00Z',
+          containers: [makeContainer({ status: 'waiting', allocationState: 'unrequested', devices: [], statusDetail: { containerState: 'Waiting', reason: 'CreateContainerConfigError', restartCount: 1 } })],
+        }),
       ],
-      cards: [],
-    }
+    })
 
-    const incompleteFreePayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'incomplete-free', uid: 'incomplete-free' },
-        namespace: 'lab', status: 'success', pods: 1, readyPods: 1, pendingPods: 0, abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 20, coresKnown: true, memoryMib: '16384' },
-        nodes: [{ uid: 'n1', name: 'gpu-node-1' }], createTime: '2026-12-03T11:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-inc-0'], pendingPods: 0, abnormalPods: 0 }],
-      pods: [{
+    const makeCoTenancyPayload = (uid, cardMemoryComplete) => makeWorkloadDetail({
+      uid,
+      namespace: 'lab',
+      createTime: '2026-12-03T11:00:00Z',
+      pods: [makePod({
         podUid: 'pod-inc-0', name: 'incomplete-free-0', namespace: 'lab', nodeName: 'gpu-node-1', nodeUid: 'n1',
-        ready: true, pending: false, status: 'success', representativeContainer: 'worker', createTime: '2026-12-03T11:00:00Z',
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 20, coresKnown: true, memoryMib: '16384' },
-        containers: [{
-          name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: false,
-          allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true,
-          devices: [{ id: 'GPU-inc-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
-        }],
-      }],
-      cards: [{
-        deviceId: 'GPU-inc-0', nodeUid: 'n1', nodeName: 'gpu-node-1', vendor: 'NVIDIA', model: 'A100-80GB',
-        mode: 'hami-core', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '32768',
-        cardMemoryComplete: false, otherWorkloadCount: 0, otherWorkloadCountComplete: false, podUids: ['pod-inc-0'],
-      }],
-    }
+        createTime: '2026-12-03T11:00:00Z',
+        containers: [makeContainer({ deviceId: 'GPU-inc-0', detailSupported: false, allocatedMem: 16384, allocatedCores: 20 })],
+      })],
+      cards: [makeCard({
+        deviceId: 'GPU-inc-0', nodeUid: 'n1', nodeName: 'gpu-node-1',
+        memoryMib: '16384', cardMemoryMib: '32768',
+        cardMemoryComplete, otherWorkloadCount: 0, otherWorkloadCountComplete: false, podUids: ['pod-inc-0'],
+      })],
+    })
 
-    const rbacCoTenancyPayload = {
-      ...incompleteFreePayload,
-      summary: {
-        ...incompleteFreePayload.summary,
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'rbac-cotenancy', uid: 'rbac-cotenancy' },
-      },
-      cards: [{
-        deviceId: 'GPU-inc-0', nodeUid: 'n1', nodeName: 'gpu-node-1', vendor: 'NVIDIA', model: 'A100-80GB',
-        mode: 'hami-core', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '32768',
-        cardMemoryComplete: true, otherWorkloadCount: 0, otherWorkloadCountComplete: false, podUids: ['pod-inc-0'],
-      }],
+    const payloads = {
+      'pending-init-peak': pendingInitPeakPayload,
+      'pending-raw-peak': pendingRawPeakPayload,
+      'closed-job-restarted': closedJobPayload,
+      'non-running-restarts': nonRunningRestartPayload,
+      'incomplete-free': makeCoTenancyPayload('incomplete-free', false),
+      'rbac-cotenancy': makeCoTenancyPayload('rbac-cotenancy', true),
     }
-
-    await page.route('**/api/v1/workloads/pending-init-peak*', (route) => route.fulfill({ json: pendingInitPeakPayload }))
-    await page.route('**/api/v1/workloads/pending-raw-peak*', (route) => route.fulfill({ json: pendingRawPeakPayload }))
-    await page.route('**/api/v1/workloads/closed-job-restarted*', (route) => route.fulfill({ json: closedJobPayload }))
-    await page.route('**/api/v1/workloads/non-running-restarts*', (route) => route.fulfill({ json: nonRunningRestartPayload }))
-    await page.route('**/api/v1/workloads/incomplete-free*', (route) => route.fulfill({ json: incompleteFreePayload }))
-    await page.route('**/api/v1/workloads/rbac-cotenancy*', (route) => route.fulfill({ json: rbacCoTenancyPayload }))
+    await page.route('**/api/v1/workloads/*', (route) => {
+      const uid = new URL(route.request().url()).pathname.split('/').at(-1)
+      return payloads[uid] ? route.fulfill({ json: payloads[uid] }) : route.continue()
+    })
 
     // 1. Declaration-order phase peak: [sidecar, init, regular] => 2 cards, 10 GiB vs [init, sidecar, regular] => 1 card, 8 GiB, and raw per-resource peak.
-    await page.goto(`${target}${basePath}workloads/pending-init-peak`, { waitUntil: 'networkidle' })
-    const scFirstText = await page.locator('.topology-pod', { hasText: 'pending-sc-first' }).locator('.topology-pod__resource').textContent()
+    await page.goto(`${target}${basePath}workloads/pending-init-peak`, { waitUntil: 'domcontentloaded' })
+    const scFirstPod = page.locator('.topology-pod', { hasText: 'pending-sc-first' })
+    await scFirstPod.waitFor()
+    const scFirstText = await scFirstPod.locator('.topology-pod__resource').textContent()
     assert.match(scFirstText, /2 cards/)
     assert.match(scFirstText, /10 GiB/)
     const initFirstText = await page.locator('.topology-pod', { hasText: 'pending-init-first' }).locator('.topology-pod__resource').textContent()
@@ -418,8 +330,10 @@ test('workload detail enforces pending phase peak, excludes non-running restarts
     assert.match(alertChipsText, /3 cards/)
     assert.match(alertChipsText, /18 GiB/)
 
-    await page.goto(`${target}${basePath}workloads/pending-raw-peak`, { waitUntil: 'networkidle' })
-    const rawPodText = await page.locator('.topology-pod', { hasText: 'pending-raw-peak-0' }).locator('.topology-pod__resource').textContent()
+    await page.goto(`${target}${basePath}workloads/pending-raw-peak`, { waitUntil: 'domcontentloaded' })
+    const rawPod = page.locator('.topology-pod', { hasText: 'pending-raw-peak-0' })
+    await rawPod.waitFor()
+    const rawPodText = await rawPod.locator('.topology-pod__resource').textContent()
     assert.match(rawPodText, /amd\.com\/gpu: 8/)
     assert.doesNotMatch(rawPodText, /amd\.com\/gpu: [19]\b/)
     const rawQtyText = await page.locator('.topology-pod', { hasText: 'pending-raw-qty' }).locator('.topology-pod__resource').textContent()
@@ -432,7 +346,8 @@ test('workload detail enforces pending phase peak, excludes non-running restarts
     assert.match(await inspector.locator('.inspector-issue').textContent(), /3 members pending/)
 
     // 2. Closed Job/Pod and Waiting/Terminating/non-running restarted Pods suppress running-restarted recovery strips.
-    await page.goto(`${target}${basePath}workloads/closed-job-restarted`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/closed-job-restarted`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-pod', { hasText: 'closed-job-restarted-0' }).waitFor()
     await page.locator('.topology-root').click()
     await inspector.waitFor()
     assert.equal(await inspector.locator('.inspector-recovery-strip').count(), 0)
@@ -442,7 +357,8 @@ test('workload detail enforces pending phase peak, excludes non-running restarts
     assert.equal(await inspector.locator('.inspector-recovery-strip').count(), 0)
     assert.doesNotMatch(await inspector.textContent(), /Running container restarted/)
 
-    await page.goto(`${target}${basePath}workloads/non-running-restarts`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/non-running-restarts`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-pod', { hasText: 'non-running-wait-0' }).waitFor()
     await page.locator('.topology-root').click()
     await inspector.waitFor()
     assert.equal(await inspector.locator('.inspector-recovery-strip').count(), 0)
@@ -454,7 +370,7 @@ test('workload detail enforces pending phase peak, excludes non-running restarts
 
     // 3. cardMemoryComplete === false && otherWorkloadCountComplete === false shows 'Other / unattributed', '≥32 GiB / 80 GiB', 'Free ≤ 48 GiB', and GpuCard '≥';
     //    cardMemoryComplete === true && otherWorkloadCountComplete === false shows 'Other / unattributed', '32 GiB / 80 GiB', exact 'Free 48 GiB', and GpuCard without '≥'.
-    await page.goto(`${target}${basePath}workloads/incomplete-free`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/incomplete-free`, { waitUntil: 'domcontentloaded' })
     const incGpuCard = page.locator('.gpu-card', { hasText: 'GPU-inc-0' })
     await incGpuCard.waitFor()
     assert.equal((await incGpuCard.locator('.gpu-card__whole').textContent()).trim(), '≥32 GiB / 80 GiB')
@@ -468,7 +384,7 @@ test('workload detail enforces pending phase peak, excludes non-running restarts
     const freeItem = inspector.locator('.inspector-legend__item', { hasText: 'Free' })
     assert.match(await freeItem.textContent(), /≤ 48 GiB/)
 
-    await page.goto(`${target}${basePath}workloads/rbac-cotenancy`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/rbac-cotenancy`, { waitUntil: 'domcontentloaded' })
     const exactGpuCard = page.locator('.gpu-card', { hasText: 'GPU-inc-0' })
     await exactGpuCard.waitFor()
     assert.equal((await exactGpuCard.locator('.gpu-card__whole').textContent()).trim(), '32 GiB / 80 GiB')
@@ -492,144 +408,88 @@ test('workload detail enforces pending phase peak, excludes non-running restarts
 test('workload detail surfaces allocation shape, co-tenancy promotion, missing capacity, silent sidecar OOM restarts, and requested_unobserved requests', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-
     const migProfiles = [
       { name: '1g.10gb', memoryMb: 10240, sliceCount: 1, core: 14, placements: [0, 1, 2, 3, 4, 5, 6].map((start) => ({ start, size: 1 })) },
       { name: '3g.40gb', memoryMb: 40960, sliceCount: 4, core: 42, placements: [{ start: 0, size: 4 }, { start: 4, size: 4 }] },
     ]
     const eightMixedIds = Array.from({ length: 8 }, (_, idx) => `GPU-mix-${idx}`)
-    const mixedPayload = {
-      summary: {
-        owner: { apiVersion: 'v1', kind: 'Pod', name: 'eight-mixed', uid: 'eight-mixed' },
-        namespace: 'training',
-        status: 'success',
-        pods: 1,
-        readyPods: 1,
-        pendingPods: 0,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 8, vgpuCount: 8, computeCores: 714, coresKnown: true, memoryMib: '583680' },
-        nodes: [{ uid: 'n-mix', name: 'node-mix' }],
-        createTime: '2026-12-03T12:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['eight-mixed'] }],
-      pods: [{
+    const mixedPayload = makeWorkloadDetail({
+      uid: 'eight-mixed',
+      kind: 'Pod',
+      namespace: 'training',
+      createTime: '2026-12-03T12:00:00Z',
+      pods: [makePod({
         podUid: 'eight-mixed', name: 'eight-mixed', namespace: 'training', nodeName: 'node-mix', nodeUid: 'n-mix',
-        ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
         createTime: '2026-12-03T12:00:00Z',
-        allocated: { hasAllocation: true, cardCount: 8, vgpuCount: 8, computeCores: 714, coresKnown: true, memoryMib: '583680' },
-        containers: [{
-          name: 'trainer', kind: 'regular', status: 'success', image: 'nvcr.io/nvidia/pytorch:24.09',
-          allocationState: 'allocated', detailSupported: true, allocatedMem: 583680, allocatedCores: 714, allocatedCoresKnown: true,
+        containers: [makeContainer({
+          name: 'trainer', image: 'nvcr.io/nvidia/pytorch:24.09', allocatedMem: 583680, allocatedCores: 714,
           devices: eightMixedIds.map((id, idx) => (idx === 7
             ? { id, type: 'A100-80GB', allocationShape: 'mig', template: '1g.10gb', migStart: 0, migSize: 1, allocatedMem: 10240, allocatedCores: 14, allocatedCoresKnown: true }
             : { id, type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 81920, allocatedCores: 100, allocatedCoresKnown: true }
           )),
-        }],
-      }],
-      cards: eightMixedIds.map((deviceId, idx) => ({
-        deviceId, nodeUid: 'n-mix', nodeName: 'node-mix', vendor: 'NVIDIA', model: 'A100-80GB',
+        })],
+      })],
+      cards: eightMixedIds.map((deviceId, idx) => makeCard({
+        deviceId, nodeUid: 'n-mix', nodeName: 'node-mix',
         mode: idx === 7 ? 'mig' : 'hami-core',
-        memoryMib: idx === 7 ? '10240' : '81920', memoryTotalMib: '81920', cardMemoryMib: idx === 7 ? '10240' : '81920',
+        memoryMib: idx === 7 ? '10240' : '81920',
         otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['eight-mixed'],
       })),
-    }
+    })
 
-    const guardsPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'StatefulSet', name: 'guards-sts', uid: 'guards-sts' },
-        namespace: 'lab',
-        status: 'success',
-        pods: 5,
-        readyPods: 5,
-        pendingPods: 0,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 2, vgpuCount: 2, computeCores: 150, coresKnown: true, memoryMib: '81920' },
-        nodes: [
-          { uid: 'n-ascend', name: 'ascend-node-1' },
-          { uid: 'n-hygon', name: 'hygon-node-1' },
-          { uid: 'n-cpu', name: 'cpu-node-1' },
-        ],
-        createTime: '2026-12-03T15:00:00Z',
-      },
-      groups: [{
-        key: 'all', kind: 'all', name: '',
-        // Place restarted pod at index 4 (> GROUP_POD_LIMIT=4) to verify collapsed-group auto-expand!
-        podUids: ['g-0', 'g-1', 'g-2', 'g-3', 'g-restarted'],
-      }],
+    const guardsPayload = makeWorkloadDetail({
+      uid: 'guards-sts',
+      kind: 'StatefulSet',
+      namespace: 'lab',
+      createTime: '2026-12-03T15:00:00Z',
+      // Place restarted pod at index 4 (> GROUP_POD_LIMIT=4) to verify collapsed-group auto-expand!
+      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['g-0', 'g-1', 'g-2', 'g-3', 'g-restarted'] }],
       pods: [
-        {
-          podUid: 'g-0', name: 'guards-sts-0', namespace: 'lab', nodeName: 'ascend-node-1', nodeUid: 'n-ascend',
-          ready: true, pending: false, status: 'success', representativeContainer: 'train',
-          createTime: '2026-12-03T15:00:00Z',
-          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 100, coresKnown: true, memoryMib: '65536' },
-          containers: [{
-            name: 'train', kind: 'regular', status: 'success', image: 'mindspore:2.3',
-            allocationState: 'allocated', detailSupported: true, allocatedMem: 65536, allocatedCores: 100, allocatedCoresKnown: true,
+        makePod({
+          podUid: 'g-0', name: 'guards-sts-0', namespace: 'lab', nodeName: 'ascend-node-1', nodeUid: 'n-ascend', createTime: '2026-12-03T15:00:00Z',
+          containers: [makeContainer({
+            name: 'train', image: 'mindspore:2.3', allocatedMem: 65536, allocatedCores: 100,
             devices: [{ id: 'NPU-1', type: 'Ascend 910B2', allocationShape: 'whole', allocatedMem: 65536, allocatedCores: 100, allocatedCoresKnown: true }],
-          }],
-        },
-        {
-          podUid: 'g-1', name: 'guards-sts-1', namespace: 'lab', nodeName: 'hygon-node-1', nodeUid: 'n-hygon',
-          ready: true, pending: false, status: 'success', representativeContainer: 'worker',
-          createTime: '2026-12-03T15:01:00Z',
-          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
-          containers: [{
-            name: 'worker', kind: 'regular', status: 'success', image: 'dcu:1.0',
-            allocationState: 'allocated', detailSupported: true, allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true,
+          })],
+        }),
+        makePod({
+          podUid: 'g-1', name: 'guards-sts-1', namespace: 'lab', nodeName: 'hygon-node-1', nodeUid: 'n-hygon', createTime: '2026-12-03T15:01:00Z',
+          containers: [makeContainer({
+            name: 'worker', image: 'dcu:1.0', allocatedMem: 16384, allocatedCores: 50,
             devices: [{ id: 'DCU-0', type: 'DCU', allocationShape: '', allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true }],
-          }],
-        },
-        ...['g-2', 'g-3'].map((uid, i) => ({
-          podUid: uid, name: `guards-sts-${i + 2}`, namespace: 'lab', nodeName: 'cpu-node-1', nodeUid: 'n-cpu',
-          ready: true, pending: false, status: 'success', representativeContainer: 'leader',
-          createTime: '2026-12-03T15:02:00Z',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [{ name: 'leader', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [] }],
+          })],
+        }),
+        ...['g-2', 'g-3'].map((uid, i) => makePod({
+          podUid: uid, name: `guards-sts-${i + 2}`, namespace: 'lab', nodeName: 'cpu-node-1', nodeUid: 'n-cpu', createTime: '2026-12-03T15:02:00Z',
+          containers: [makeContainer({ name: 'leader', allocationState: 'unrequested', devices: [] })],
         })),
-        {
+        makePod({
           podUid: 'g-restarted', name: 'guards-sts-4', namespace: 'lab', nodeName: 'cpu-node-1', nodeUid: 'n-cpu',
-          ready: true, pending: false, status: 'success', statusDetail: null,
-          representativeContainer: 'leader', createTime: '2026-12-03T15:03:00Z',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+          statusDetail: null, createTime: '2026-12-03T15:03:00Z',
           containers: [
-            { name: 'leader', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [] },
-            {
-              name: 'envoy', kind: 'sidecar', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [],
+            makeContainer({ name: 'leader', allocationState: 'unrequested', devices: [] }),
+            makeContainer({
+              name: 'envoy', kind: 'sidecar', allocationState: 'unrequested', devices: [],
               statusDetail: { containerState: 'Running', ready: true, restartCount: 3, lastTerminationReason: 'OOMKilled', lastExitCode: 137 },
-            },
+            }),
           ],
-        },
+        }),
       ],
       cards: [
-        {
-          deviceId: 'NPU-1', nodeUid: 'n-ascend', nodeName: 'ascend-node-1', vendor: 'Ascend', model: 'Ascend 910B2',
-          mode: 'template', memoryMib: '65536', memoryTotalMib: '65536', cardMemoryMib: '65536',
-          otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['g-0'],
-        },
-        {
-          deviceId: 'DCU-0', nodeUid: 'n-hygon', nodeName: 'hygon-node-1', vendor: 'Hygon', model: 'DCU',
-          mode: '', memoryMib: '16384', memoryTotalMib: '0', cardMemoryMib: '16384',
-          otherWorkloadCount: 0, otherWorkloadCountComplete: false, podUids: ['g-1'],
-        },
+        makeCard({ deviceId: 'NPU-1', nodeUid: 'n-ascend', nodeName: 'ascend-node-1', vendor: 'Ascend', model: 'Ascend 910B2', mode: 'template', memoryMib: '65536', memoryTotalMib: '65536', otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['g-0'] }),
+        makeCard({ deviceId: 'DCU-0', nodeUid: 'n-hygon', nodeName: 'hygon-node-1', vendor: 'Hygon', model: 'DCU', mode: '', memoryMib: '16384', memoryTotalMib: '0', otherWorkloadCount: 0, otherWorkloadCountComplete: false, podUids: ['g-1'] }),
       ],
-    }
+    })
 
-    const mtPayload = {
-      summary: {
-        owner: { apiVersion: 'v1', kind: 'Pod', name: 'mt-slice-gap', uid: 'mt-slice-gap' },
-        namespace: 'mthreads-lab', status: 'success', pods: 1, readyPods: 1, pendingPods: 0, abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [{ uid: 'n-mt', name: 'mthreads-node-1' }], createTime: '2026-12-03T14:20:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['mt-slice-gap'] }],
-      pods: [{
-        podUid: 'mt-slice-gap', name: 'mt-slice-gap', namespace: 'mthreads-lab', nodeName: 'mthreads-node-1', nodeUid: 'n-mt',
-        ready: true, pending: false, status: 'success', representativeContainer: 'musa-worker',
-        createTime: '2026-12-03T14:20:00Z',
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        containers: [{
-          name: 'musa-worker', kind: 'regular', status: 'success', image: 'torch-musa:2.2',
-          allocationState: 'requested_unobserved', detailSupported: false, devices: [],
+    const mtPayload = makeWorkloadDetail({
+      uid: 'mt-slice-gap',
+      kind: 'Pod',
+      namespace: 'mthreads-lab',
+      createTime: '2026-12-03T14:20:00Z',
+      pods: [makePod({
+        podUid: 'mt-slice-gap', name: 'mt-slice-gap', namespace: 'mthreads-lab', nodeName: 'mthreads-node-1', nodeUid: 'n-mt', createTime: '2026-12-03T14:20:00Z',
+        containers: [makeContainer({
+          name: 'musa-worker', image: 'torch-musa:2.2', allocationState: 'requested_unobserved', devices: [],
           request: {
             resources: [
               { kind: 'count', value: '1' },
@@ -637,142 +497,78 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
               { kind: 'raw', name: 'mthreads.com/vgpu', value: '1' },
             ],
           },
-        }],
-      }],
-      cards: [],
-    }
+        })],
+      })],
+    })
 
     // 4. Edge-case payload: over-allocation card, verify co-tenancy clickable, >4 own pods on one card,
     //    truncated split resetting on card switch, CrashLoopBackOff OOMKilled cgroup note, and split GPU/CPU English spacing.
-    const edgePods = Array.from({ length: 5 }, (_, i) => ({
+    const crashOomDetail = {
+      containerState: 'Waiting', reason: 'CrashLoopBackOff', restartCount: 4,
+      lastTerminationReason: 'OOMKilled', lastExitCode: 137,
+    }
+    const edgePods = Array.from({ length: 5 }, (_, i) => makePod({
       podUid: `e-${i}`, name: `edge-dep-${i}`, namespace: 'lab', nodeName: 'gpu-node-a', nodeUid: 'n-edge-a',
-      ready: i !== 0, pending: false, status: i === 0 ? 'error' : 'success',
-      representativeContainer: 'app', createTime: '2026-12-03T16:00:00Z',
-      ...(i === 0 ? {
-        statusDetail: {
-          containerState: 'Waiting', reason: 'CrashLoopBackOff', restartCount: 4,
-          lastTerminationReason: 'OOMKilled', lastExitCode: 137,
-        },
-      } : {}),
-      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 20, coresKnown: true, memoryMib: '16384' },
-      containers: [{
-        name: 'app', kind: 'regular', status: i === 0 ? 'error' : 'success', image: 'vllm:1.0',
-        ...(i === 0 ? {
-          statusDetail: {
-            containerState: 'Waiting', reason: 'CrashLoopBackOff', restartCount: 4,
-            lastTerminationReason: 'OOMKilled', lastExitCode: 137,
-          },
-        } : {}),
-        allocationState: 'allocated', detailSupported: false, allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true,
-        devices: [{ id: 'GPU-over-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
-      }],
+      ready: i !== 0, status: i === 0 ? 'error' : 'success', createTime: '2026-12-03T16:00:00Z',
+      ...(i === 0 ? { statusDetail: crashOomDetail } : {}),
+      containers: [makeContainer({
+        name: 'app', status: i === 0 ? 'error' : 'success', image: 'vllm:1.0', detailSupported: false,
+        deviceId: 'GPU-over-0', allocatedMem: 16384, allocatedCores: 20,
+        ...(i === 0 ? { statusDetail: crashOomDetail } : {}),
+      })],
     }))
-    const edgePayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'edge-dep', uid: 'edge-dep' },
-        namespace: 'lab', status: 'degraded', pods: 7, readyPods: 6, pendingPods: 0, abnormalPods: 1,
-        allocated: { hasAllocation: true, cardCount: 2, vgpuCount: 6, computeCores: 120, coresKnown: true, memoryMib: '98304' },
-        nodes: [
-          { uid: 'n-edge-a', name: 'gpu-node-a' },
-          { uid: 'n-edge-cpu', name: 'cpu-node-b' },
-          { uid: 'n-edge-cpu-2', name: 'cpu-node-c' },
-        ],
-        createTime: '2026-12-03T16:00:00Z',
-      },
-      groups: [{
-        key: 'all', kind: 'all', name: '',
-        podUids: [...edgePods.map((p) => p.podUid), 'e-cpu', 'e-cpu-2'],
-        pendingPods: 0, abnormalPods: 1,
-      }],
+    const edgePayload = makeWorkloadDetail({
+      uid: 'edge-dep',
+      namespace: 'lab',
+      status: 'degraded',
+      createTime: '2026-12-03T16:00:00Z',
+      allocated: { hasAllocation: true, cardCount: 2, vgpuCount: 6, computeCores: 120, coresKnown: true, memoryMib: '98304' },
       pods: [
         ...edgePods,
-        {
-          podUid: 'e-cpu', name: 'edge-dep-cpu', namespace: 'lab', nodeName: 'cpu-node-b', nodeUid: 'n-edge-cpu',
-          ready: true, pending: false, status: 'success', representativeContainer: 'router',
-          createTime: '2026-12-03T16:00:00Z',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [{ name: 'router', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [] }],
-        },
-        {
-          podUid: 'e-cpu-2', name: 'edge-dep-cpu-2', namespace: 'lab', nodeName: 'cpu-node-c', nodeUid: 'n-edge-cpu-2',
-          ready: true, pending: false, status: 'success', representativeContainer: 'router',
-          createTime: '2026-12-03T16:00:00Z',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [{ name: 'router', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false, devices: [] }],
-        },
+        makePod({ podUid: 'e-cpu', name: 'edge-dep-cpu', namespace: 'lab', nodeName: 'cpu-node-b', nodeUid: 'n-edge-cpu', createTime: '2026-12-03T16:00:00Z', containers: [makeContainer({ name: 'router', allocationState: 'unrequested', devices: [] })] }),
+        makePod({ podUid: 'e-cpu-2', name: 'edge-dep-cpu-2', namespace: 'lab', nodeName: 'cpu-node-c', nodeUid: 'n-edge-cpu-2', createTime: '2026-12-03T16:00:00Z', containers: [makeContainer({ name: 'router', allocationState: 'unrequested', devices: [] })] }),
       ],
       cards: [
-        {
-          deviceId: 'GPU-over-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', model: 'A100-80GB',
-          mode: 'hami-core', memoryMib: '81920', memoryTotalMib: '81920', cardMemoryMib: '98304',
-          otherWorkloadCount: 1, otherWorkloadCountComplete: true, podUids: edgePods.map((p) => p.podUid),
-        },
-        {
-          deviceId: 'GPU-verify-1', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', model: 'A100-80GB',
-          mode: 'hami-core', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '32768',
-          otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['e-0'],
-        },
+        makeCard({ deviceId: 'GPU-over-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', memoryMib: '81920', cardMemoryMib: '98304', otherWorkloadCount: 1, otherWorkloadCountComplete: true, podUids: edgePods.map((p) => p.podUid) }),
+        makeCard({ deviceId: 'GPU-verify-1', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', memoryMib: '16384', cardMemoryMib: '32768', otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['e-0'] }),
       ],
-    }
+    })
 
-    const bareNoDetailPayload = {
-      summary: {
-        owner: { apiVersion: 'v1', kind: 'Pod', name: 'bare-no-detail', uid: 'bare-no-detail' },
-        namespace: 'lab', status: 'success', pods: 1, readyPods: 1, pendingPods: 0, abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
-        nodes: [{ uid: 'n-edge-a', name: 'gpu-node-a' }], createTime: '2026-12-03T16:10:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['bare-no-detail'] }],
-      pods: [{
-        podUid: 'bare-no-detail', name: 'bare-no-detail', namespace: 'lab', nodeName: 'gpu-node-a', nodeUid: 'n-edge-a',
-        ready: true, pending: false, status: 'success', representativeContainer: 'worker',
-        createTime: '2026-12-03T16:10:00Z',
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
-        containers: [{
-          name: 'worker', kind: 'regular', status: 'success', image: 'cuda:12',
-          allocationState: 'allocated', detailSupported: false, allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true,
-          devices: [{ id: 'GPU-over-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true }],
-        }],
-      }],
-      cards: [{
-        deviceId: 'GPU-over-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', model: 'A100-80GB',
-        mode: 'hami-core', memoryMib: '16384', memoryTotalMib: '81920', cardMemoryMib: '16384',
-        otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['bare-no-detail'],
-      }],
-    }
+    const bareNoDetailPayload = makeWorkloadDetail({
+      uid: 'bare-no-detail',
+      kind: 'Pod',
+      namespace: 'lab',
+      createTime: '2026-12-03T16:10:00Z',
+      pods: [makePod({
+        podUid: 'bare-no-detail', name: 'bare-no-detail', namespace: 'lab', nodeName: 'gpu-node-a', nodeUid: 'n-edge-a', createTime: '2026-12-03T16:10:00Z',
+        containers: [makeContainer({ image: 'cuda:12', detailSupported: false, deviceId: 'GPU-over-0', allocatedMem: 16384, allocatedCores: 50 })],
+      })],
+      cards: [makeCard({ deviceId: 'GPU-over-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', memoryMib: '16384', otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['bare-no-detail'] })],
+    })
 
-    const singleSharedPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'shared-single-gpu', uid: 'shared-single-gpu' },
-        namespace: 'lab', status: 'success', pods: 2, readyPods: 2, pendingPods: 0, abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 2, computeCores: 60, coresKnown: true, memoryMib: '32768' },
-        nodes: [{ uid: 'n-edge-a', name: 'gpu-node-a' }], createTime: '2026-12-03T16:20:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['ss-0', 'ss-1'] }],
-      pods: [0, 1].map((i) => ({
-        podUid: `ss-${i}`, name: `shared-single-gpu-${i}`, namespace: 'lab', nodeName: 'gpu-node-a', nodeUid: 'n-edge-a',
-        ready: true, pending: false, status: 'success', representativeContainer: 'worker',
-        createTime: '2026-12-03T16:20:00Z',
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 30, coresKnown: true, memoryMib: '16384' },
-        containers: [{
-          name: 'worker', kind: 'regular', status: 'success',
-          allocationState: 'allocated', detailSupported: false, allocatedMem: 16384, allocatedCores: 30, allocatedCoresKnown: true,
-          devices: [{ id: 'GPU-shared-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 30, allocatedCoresKnown: true }],
-        }],
+    const singleSharedPayload = makeWorkloadDetail({
+      uid: 'shared-single-gpu',
+      namespace: 'lab',
+      createTime: '2026-12-03T16:20:00Z',
+      pods: [0, 1].map((i) => makePod({
+        podUid: `ss-${i}`, name: `shared-single-gpu-${i}`, namespace: 'lab', nodeName: 'gpu-node-a', nodeUid: 'n-edge-a', createTime: '2026-12-03T16:20:00Z',
+        containers: [makeContainer({ detailSupported: false, deviceId: 'GPU-shared-0', allocatedMem: 16384, allocatedCores: 30 })],
       })),
-      cards: [{
-        deviceId: 'GPU-shared-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', vendor: 'NVIDIA', model: 'A100-80GB',
-        mode: 'hami-core', memoryMib: '32768', memoryTotalMib: '81920', cardMemoryMib: '32768',
-        otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['ss-0', 'ss-1'],
-      }],
-    }
+      cards: [makeCard({ deviceId: 'GPU-shared-0', nodeUid: 'n-edge-a', nodeName: 'gpu-node-a', memoryMib: '32768', otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['ss-0', 'ss-1'] })],
+    })
 
-    await page.route('**/api/v1/workloads/eight-mixed*', (route) => route.fulfill({ json: mixedPayload }))
-    await page.route('**/api/v1/workloads/guards-sts*', (route) => route.fulfill({ json: guardsPayload }))
-    await page.route('**/api/v1/workloads/mt-slice-gap*', (route) => route.fulfill({ json: mtPayload }))
-    await page.route('**/api/v1/workloads/edge-dep*', (route) => route.fulfill({ json: edgePayload }))
-    await page.route('**/api/v1/workloads/bare-no-detail*', (route) => route.fulfill({ json: bareNoDetailPayload }))
-    await page.route('**/api/v1/workloads/shared-single-gpu*', (route) => route.fulfill({ json: singleSharedPayload }))
+    const detailByUid = {
+      'eight-mixed': mixedPayload,
+      'guards-sts': guardsPayload,
+      'mt-slice-gap': mtPayload,
+      'edge-dep': edgePayload,
+      'bare-no-detail': bareNoDetailPayload,
+      'shared-single-gpu': singleSharedPayload,
+    }
+    await page.route('**/api/v1/workloads/*', (route) => {
+      const uid = new URL(route.request().url()).pathname.split('/').at(-1)
+      return detailByUid[uid] ? route.fulfill({ json: detailByUid[uid] }) : route.continue()
+    })
     await page.route('**/api/v1/device?*', (route) => {
       const id = new URL(route.request().url()).searchParams.get('id')
       if (id === 'GPU-mix-7') {
@@ -808,56 +604,43 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
       const devId = new URL(route.request().url()).searchParams.get('device_id')
       if (devId === 'GPU-mix-7') {
         return fulfillWorkloadFixture(route, {
-          items: [{
+          items: [makeContainerRecord({
             name: 'trainer', appName: 'eight-mixed', podUid: 'eight-mixed', namespace: 'training',
-            nodeName: 'node-mix', nodeUid: 'n-mix', status: 'success', vendor: 'NVIDIA', type: 'A100-80GB',
-            deviceIds: ['GPU-mix-7'], allocatedDevices: 1, allocatedCores: 14, allocatedCoresKnown: true, allocatedMem: 10240,
+            nodeName: 'node-mix', nodeUid: 'n-mix', vendor: 'NVIDIA', type: 'A100-80GB',
+            deviceIds: ['GPU-mix-7'], allocatedCores: 14, allocatedMem: 10240,
             owner: mixedPayload.summary.owner,
             devices: [{ id: 'GPU-mix-7', allocationShape: 'mig', template: '1g.10gb', migStart: 0, migSize: 1, allocatedMem: 10240, allocatedCores: 14, allocatedCoresKnown: true }],
-          }],
+          })],
         })
       }
       if (devId === 'NPU-1') {
         return fulfillWorkloadFixture(route, {
-          items: [{
+          items: [makeContainerRecord({
             name: 'train', appName: 'guards-sts-0', podUid: 'g-0', namespace: 'lab',
-            nodeName: 'ascend-node-1', nodeUid: 'n-ascend', status: 'success', vendor: 'Ascend', type: 'Ascend 910B2',
-            deviceIds: ['NPU-1'], allocatedDevices: 1, allocatedCores: 100, allocatedCoresKnown: true, allocatedMem: 65536,
+            nodeName: 'ascend-node-1', nodeUid: 'n-ascend', vendor: 'Ascend', type: 'Ascend 910B2',
+            deviceIds: ['NPU-1'], allocatedCores: 100, allocatedMem: 65536,
             owner: guardsPayload.summary.owner,
             devices: [{ id: 'NPU-1', allocationShape: 'whole', allocatedMem: 65536, allocatedCores: 100, allocatedCoresKnown: true }],
-          }],
+          })],
         })
       }
-      if (devId === 'GPU-over-0') {
-        return route.fulfill({
-          json: {
-            items: [{
-              name: 'app', appName: 'edge-dep-0', podUid: 'e-0', namespace: 'lab',
-              nodeName: 'gpu-node-a', nodeUid: 'n-edge-a', status: 'error', vendor: 'NVIDIA', type: 'A100-80GB',
-              deviceIds: ['GPU-over-0'], allocatedDevices: 1, allocatedCores: 20, allocatedCoresKnown: true, allocatedMem: 16384,
-              owner: edgePayload.summary.owner,
-              devices: [{ id: 'GPU-over-0', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
-            }],
-            total: 120,
-          },
+      if (devId === 'GPU-over-0' || devId === 'GPU-verify-1') {
+        const item = makeContainerRecord({
+          name: 'app', appName: 'edge-dep-0', podUid: 'e-0', namespace: 'lab',
+          nodeName: 'gpu-node-a', nodeUid: 'n-edge-a', status: 'error', vendor: 'NVIDIA', type: 'A100-80GB',
+          deviceIds: [devId], allocatedCores: 20, allocatedMem: 16384,
+          owner: edgePayload.summary.owner,
+          devices: [{ id: devId, allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
         })
-      }
-      if (devId === 'GPU-verify-1') {
-        return fulfillWorkloadFixture(route, {
-          items: [{
-            name: 'app', appName: 'edge-dep-0', podUid: 'e-0', namespace: 'lab',
-            nodeName: 'gpu-node-a', nodeUid: 'n-edge-a', status: 'error', vendor: 'NVIDIA', type: 'A100-80GB',
-            deviceIds: ['GPU-verify-1'], allocatedDevices: 1, allocatedCores: 20, allocatedCoresKnown: true, allocatedMem: 16384,
-            owner: edgePayload.summary.owner,
-            devices: [{ id: 'GPU-verify-1', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 20, allocatedCoresKnown: true }],
-          }],
-        })
+        return devId === 'GPU-over-0'
+          ? route.fulfill({ json: { items: [item], total: 120 } })
+          : fulfillWorkloadFixture(route, { items: [item] })
       }
       return route.continue()
     })
 
     // 1. Topology cards stay free of mode/co-tenancy text clutter; Card Inspector uses clean UUID header + aligned facts strip + DeviceSplit.
-    await page.goto(`${target}${basePath}workloads/eight-mixed`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/eight-mixed`, { waitUntil: 'domcontentloaded' })
     await page.locator('.gpu-card', { hasText: 'GPU-mix-7' }).waitFor()
     assert.equal(await page.locator('.topology-node-box__summary').count(), 0, 'Node boxes must not render verbose mode/co-tenancy headers')
     assert.equal(await page.locator('.gpu-card__allocation').count(), 0, 'GPU cards must not render redundant mode/co-tenancy text')
@@ -881,7 +664,7 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
 
     // 2. Ascend ModeTemplate + ShapeWhole, Hygon unknown capacity guard, and silent Running sidecar OOM
     //    with collapsed-group auto-expand + Members table Restarts jump.
-    await page.goto(`${target}${basePath}workloads/guards-sts`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/guards-sts`, { waitUntil: 'domcontentloaded' })
     const npuCard = page.locator('.gpu-card', { hasText: 'NPU-1' })
     const dcuCard = page.locator('.gpu-card', { hasText: 'DCU-0' })
     await npuCard.waitFor()
@@ -938,8 +721,8 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
     await page.locator('.topology-pod.is-selected', { hasText: 'guards-sts-4' }).waitFor()
 
     // 3. Bare Running Pod requested_unobserved surfaces its declared resource request pill (including memory_percentage + raw).
-    await page.goto(`${target}${basePath}workloads/mt-slice-gap`, { waitUntil: 'networkidle' })
-    await page.locator('.topology-root').click()
+    await page.goto(`${target}${basePath}workloads/mt-slice-gap`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-root', { hasText: 'mt-slice-gap' }).click()
     const mtRow = inspector.locator('.inspector-row', { hasText: 'musa-worker' })
     await mtRow.waitFor()
     const mtPill = mtRow.locator('.task-gpu-cell.task-gpu-cell--requested')
@@ -955,7 +738,7 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
 
     // 4. Over-allocation card warning, clickable co-tenancy verify segment, >2 own pods (+3), truncated reset on card switch,
     //    CrashLoopBackOff OOMKilled cgroup note, and structured node table.
-    await page.goto(`${target}${basePath}workloads/edge-dep`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/edge-dep`, { waitUntil: 'domcontentloaded' })
     const overCard = page.locator('.gpu-card', { hasText: 'GPU-over-0' })
     await overCard.waitFor()
     assert.match(await overCard.locator('.gpu-card__whole.is-warning').textContent(), /Card reserved 96 GiB \/ 80 GiB/)
@@ -989,8 +772,8 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
     assert.match(await inspector.locator('.inspector-abnormal-strip').textContent(), /host memory or \/dev\/shm cgroup kill, not CUDA VRAM exhaustion/)
 
     // 5. Single-container bare Pod with detailSupported=false still shows unified allocated decimal compute/memory pill.
-    await page.goto(`${target}${basePath}workloads/bare-no-detail`, { waitUntil: 'networkidle' })
-    await page.locator('.topology-root').click()
+    await page.goto(`${target}${basePath}workloads/bare-no-detail`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-root', { hasText: 'bare-no-detail' }).click()
     const bareRow = inspector.locator('.inspector-row', { hasText: 'worker' })
     await bareRow.waitFor()
     const barePill = bareRow.locator('.task-gpu-cell:not(.task-gpu-cell--requested)')
@@ -1005,8 +788,8 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
     )
 
     // 5b. Two members sharing one GPU surface structured sharing status in Node placement table in EN & ZH.
-    await page.goto(`${target}${basePath}workloads/shared-single-gpu`, { waitUntil: 'networkidle' })
-    await page.locator('.topology-root').click()
+    await page.goto(`${target}${basePath}workloads/shared-single-gpu`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-root', { hasText: 'shared-single-gpu' }).click()
     await inspector.locator('.inspector-panel--nodes').waitFor()
     assert.match(await inspector.locator('.inspector-panel--nodes').textContent(), /gpu-node-a.*2 sharing/)
 
@@ -1015,8 +798,8 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
     await page.locator('html[lang="zh-CN"]').waitFor()
     await inspector.locator('.inspector-panel--nodes').waitFor()
     assert.match(await inspector.locator('.inspector-panel--nodes').textContent(), /gpu-node-a.*2 成员共用/)
-    await page.goto(`${target}${basePath}workloads/guards-sts`, { waitUntil: 'networkidle' })
-    await page.locator('.topology-root').click()
+    await page.goto(`${target}${basePath}workloads/guards-sts`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-root', { hasText: 'guards-sts' }).click()
     await inspector.locator('.inspector-overview').waitFor()
     const zhOverview = await inspector.locator('.inspector-overview').textContent()
     assert.match(zhOverview, /Ascend 910B2/)
@@ -1032,7 +815,7 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
     assert.equal((await inspector.locator('.inspector-head__actions a').textContent()).trim(), '查看 NPU 详情')
     assert.equal((await inspector.locator('.inspector-section--split .inspector-section__title').textContent()).trim(), '这张卡的切分与共享')
 
-    await page.goto(`${target}${basePath}workloads/edge-dep`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/edge-dep`, { waitUntil: 'domcontentloaded' })
     await page.locator('.gpu-card', { hasText: 'GPU-over-0' }).click()
     await inspector.locator('.inspector-facts').waitFor()
     const zhHamiFacts = await inspector.locator('.inspector-facts').textContent()
@@ -1043,183 +826,62 @@ test('workload detail surfaces allocation shape, co-tenancy promotion, missing c
 test('workload detail unifies decimal resource pills and unready running Pod cues', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-
-    const unreadyPillPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'unready-pill-dep', uid: 'unready-pill-dep' },
-        namespace: 'serving',
-        status: 'success',
-        statusDetail: { podReady: 'False' },
-        pods: 2,
-        readyPods: 1,
-        pendingPods: 1,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
-        nodes: [{ uid: 'n-up', name: 'gpu-node-up' }],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      groups: [{
-        key: 'rs-a',
-        kind: 'replicaset',
-        name: 'unready-pill-dep-rs',
-        podUids: ['pod-unready-run', 'pod-pending-dec'],
-      }],
+    const unreadyPillPayload = makeWorkloadDetail({
+      uid: 'unready-pill-dep',
+      namespace: 'serving',
+      status: 'success',
+      summary: { readyPods: 1, statusDetail: { podReady: 'False' } },
+      groups: [{ key: 'rs-a', kind: 'replicaset', name: 'unready-pill-dep-rs', podUids: ['pod-unready-run', 'pod-pending-dec'] }],
       pods: [
-        {
-          podUid: 'pod-unready-run',
-          name: 'unready-pill-dep-0',
-          namespace: 'serving',
-          nodeName: 'gpu-node-up',
-          nodeUid: 'n-up',
-          ready: false,
-          pending: false,
-          status: 'success',
-          statusDetail: { podReady: 'False' },
-          representativeContainer: 'server',
-          createTime: '2026-12-05T10:00:00Z',
-          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+        makePod({
+          podUid: 'pod-unready-run', name: 'unready-pill-dep-0', namespace: 'serving', nodeName: 'gpu-node-up', nodeUid: 'n-up',
+          ready: false, status: 'success', statusDetail: { podReady: 'False' },
           containers: [
-            {
-              name: 'server',
-              kind: 'regular',
-              status: 'success',
-              statusDetail: { podReady: 'False' },
-              image: 'registry.example.com/vllm:latest',
-              allocationState: 'allocated',
-              detailSupported: true,
-              allocatedMem: 16384,
-              allocatedCores: 50,
-              allocatedCoresKnown: true,
-              devices: [{ id: 'GPU-up-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true }],
-            },
-            {
-              name: 'sidecar-pending',
-              kind: 'sidecar',
-              status: 'pending',
-              allocationState: 'requested_unobserved',
-              detailSupported: false,
-              request: {
-                resources: [
-                  { kind: 'count', value: '1' },
-                  { kind: 'core', value: '25', unit: '%' },
-                  { kind: 'memory', value: '4096', unit: 'MiB' },
-                ],
-              },
-            },
+            makeContainer({
+              name: 'server', statusDetail: { podReady: 'False' }, image: 'registry.example.com/vllm:latest',
+              deviceId: 'GPU-up-0', allocatedMem: 16384, allocatedCores: 50,
+            }),
+            makeContainer({
+              name: 'sidecar-pending', kind: 'sidecar', status: 'pending', allocationState: 'requested_unobserved',
+              request: { resources: [{ kind: 'count', value: '1' }, { kind: 'core', value: '25', unit: '%' }, { kind: 'memory', value: '4096', unit: 'MiB' }] },
+            }),
           ],
-        },
-        {
-          podUid: 'pod-pending-dec',
-          name: 'unready-pill-dep-1',
-          namespace: 'serving',
-          ready: false,
-          pending: true,
-          status: 'pending',
-          representativeContainer: 'server',
-          createTime: '2026-12-05T10:01:00Z',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [
-            {
-              name: 'server',
-              kind: 'regular',
-              status: 'pending',
-              allocationState: 'requested_unobserved',
-              detailSupported: false,
-              request: {
-                resources: [
-                  { kind: 'count', value: '1' },
-                  { kind: 'core', value: '40', unit: '%' },
-                  { kind: 'memory', value: '8192', unit: 'MiB' },
-                ],
-              },
-            },
-          ],
-        },
+        }),
+        makePod({
+          podUid: 'pod-pending-dec', name: 'unready-pill-dep-1', namespace: 'serving', status: 'pending', createTime: '2026-12-05T10:01:00Z',
+          containers: [makeContainer({
+            name: 'server', status: 'pending', allocationState: 'requested_unobserved',
+            request: { resources: [{ kind: 'count', value: '1' }, { kind: 'core', value: '40', unit: '%' }, { kind: 'memory', value: '8192', unit: 'MiB' }] },
+          })],
+        }),
       ],
-      cards: [{
-        deviceId: 'GPU-up-0',
-        nodeUid: 'n-up',
-        nodeName: 'gpu-node-up',
-        vendor: 'NVIDIA',
-        model: 'A100-80GB',
-        mode: 'hami-core',
-        memoryMib: '16384',
-        memoryTotalMib: '81920',
-        cardMemoryMib: '16384',
-        cardMemoryComplete: true,
-        otherWorkloadCount: 0,
-        otherWorkloadCountComplete: true,
-        podUids: ['pod-unready-run'],
-      }],
-    }
+      cards: [makeCard({
+        deviceId: 'GPU-up-0', nodeUid: 'n-up', nodeName: 'gpu-node-up', memoryMib: '16384',
+        cardMemoryComplete: true, otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['pod-unready-run'],
+      })],
+    })
 
-    const unknownReadyPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'unknown-ready-dep', uid: 'unknown-ready-dep' },
-        namespace: 'serving',
-        status: 'success',
-        statusDetail: { podReady: 'Unknown' },
-        pods: 1,
-        readyPods: 0,
-        pendingPods: 0,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
-        nodes: [{ uid: 'n-up', name: 'gpu-node-up' }],
-        createTime: '2026-12-05T10:02:00Z',
-      },
-      groups: [{
-        key: 'all',
-        kind: 'all',
-        name: '',
-        podUids: ['pod-unknown-ready'],
-      }],
-      pods: [{
-        podUid: 'pod-unknown-ready',
-        name: 'unknown-ready-dep-0',
-        namespace: 'serving',
-        nodeName: 'gpu-node-up',
-        nodeUid: 'n-up',
-        ready: false,
-        pending: false,
-        status: 'success',
-        statusDetail: { podReady: 'Unknown' },
-        representativeContainer: 'server',
-        createTime: '2026-12-05T10:02:00Z',
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
-        containers: [{
-          name: 'server',
-          kind: 'regular',
-          status: 'success',
-          statusDetail: { podReady: 'Unknown' },
-          allocationState: 'allocated',
-          detailSupported: true,
-          allocatedMem: 16384,
-          allocatedCores: 50,
-          allocatedCoresKnown: true,
-          devices: [{ id: 'GPU-up-0', type: 'A100-80GB', allocationShape: 'soft', allocatedMem: 16384, allocatedCores: 50, allocatedCoresKnown: true }],
-        }],
-      }],
-      cards: [{
-        deviceId: 'GPU-up-0',
-        nodeUid: 'n-up',
-        nodeName: 'gpu-node-up',
-        vendor: 'NVIDIA',
-        model: 'A100-80GB',
-        mode: 'hami-core',
-        memoryMib: '16384',
-        memoryTotalMib: '81920',
-        cardMemoryMib: '16384',
-        cardMemoryComplete: true,
-        otherWorkloadCount: 0,
-        otherWorkloadCountComplete: true,
-        podUids: ['pod-unknown-ready'],
-      }],
-    }
+    const unknownReadyPayload = makeWorkloadDetail({
+      uid: 'unknown-ready-dep',
+      namespace: 'serving',
+      status: 'success',
+      createTime: '2026-12-05T10:02:00Z',
+      summary: { statusDetail: { podReady: 'Unknown' } },
+      pods: [makePod({
+        podUid: 'pod-unknown-ready', name: 'unknown-ready-dep-0', namespace: 'serving', nodeName: 'gpu-node-up', nodeUid: 'n-up',
+        ready: false, status: 'success', statusDetail: { podReady: 'Unknown' }, createTime: '2026-12-05T10:02:00Z',
+        containers: [makeContainer({ name: 'server', statusDetail: { podReady: 'Unknown' }, deviceId: 'GPU-up-0', allocatedMem: 16384, allocatedCores: 50 })],
+      })],
+      cards: [makeCard({
+        deviceId: 'GPU-up-0', nodeUid: 'n-up', nodeName: 'gpu-node-up', memoryMib: '16384',
+        cardMemoryComplete: true, otherWorkloadCount: 0, otherWorkloadCountComplete: true, podUids: ['pod-unknown-ready'],
+      })],
+    })
 
     await page.route('**/api/v1/workloads/unready-pill-dep*', (route) => route.fulfill({ json: unreadyPillPayload }))
     await page.route('**/api/v1/workloads/unknown-ready-dep*', (route) => route.fulfill({ json: unknownReadyPayload }))
 
-    await page.goto(`${target}${basePath}workloads/unready-pill-dep`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/unready-pill-dep`, { waitUntil: 'domcontentloaded' })
 
     // 1. Header WorkloadGroupStatus keeps Running + non-green icon + 1/2 + group-scoped readiness ? help tooltip.
     const headerGroupStatus = page.locator('.workload-group-status')
@@ -1322,7 +984,7 @@ test('workload detail unifies decimal resource pills and unready running Pod cue
     await zhHeaderTip.waitFor({ state: 'visible' })
 
     // 8. Unknown podReadiness surfaces scoped readinessUnknown on header ? help (group) and Topology pod cue (pod).
-    await page.goto(`${target}${basePath}workloads/unknown-ready-dep`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/unknown-ready-dep`, { waitUntil: 'domcontentloaded' })
     const unknownPod = page.locator('.topology-pod', { hasText: 'unknown-ready-dep-0' })
     await unknownPod.waitFor()
     assert.equal((await unknownPod.locator('.topology-pod__sub.is-unready').textContent()).trim(), '未就绪')
@@ -1340,7 +1002,6 @@ test('workload detail unifies decimal resource pills and unready running Pod cue
 test('pending group forwards scheduling feedback and creation wait across list, detail, members, and inspector', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-
     const createdAt = '2026-12-05T10:00:00Z'
     await page.clock.setFixedTime(new Date('2026-12-05T10:25:00Z'))
     const schedulingSummary = {
@@ -1351,71 +1012,33 @@ test('pending group forwards scheduling feedback and creation wait across list, 
       schedulerName: 'hami-scheduler',
       reasonCodes: ['CardInsufficientMemory'],
     }
-    const pendingSummary = {
-      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'pending-sched-dep', uid: 'pending-sched-dep' },
+    const pendingDetailPayload = makeWorkloadDetail({
+      uid: 'pending-sched-dep',
       namespace: 'training',
       status: 'pending',
-      pods: 1,
-      readyPods: 0,
-      pendingPods: 1,
-      abnormalPods: 0,
-      allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-      nodes: [],
       createTime: createdAt,
-      scheduling: schedulingSummary,
-    }
-    const pendingDetailPayload = {
-      summary: pendingSummary,
-      groups: [{
-        key: 'rs-0',
-        kind: 'replicaset',
-        name: 'pending-sched-dep-rs',
-        podUids: ['pod-pend-sched'],
-      }],
-      pods: [{
-        podUid: 'pod-pend-sched',
-        name: 'pending-sched-dep-0',
-        namespace: 'training',
-        ready: false,
-        pending: true,
-        status: 'pending',
-        representativeContainer: 'trainer',
-        createTime: createdAt,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      summary: { scheduling: schedulingSummary },
+      groups: [{ key: 'rs-0', kind: 'replicaset', name: 'pending-sched-dep-rs', podUids: ['pod-pend-sched'] }],
+      pods: [makePod({
+        podUid: 'pod-pend-sched', name: 'pending-sched-dep-0', namespace: 'training', status: 'pending', createTime: createdAt,
         scheduling: schedulingSummary,
-        containers: [{
-          name: 'trainer',
-          kind: 'regular',
-          status: 'pending',
-          allocationState: 'requested_unobserved',
-          detailSupported: false,
-          request: {
-            resources: [
-              { kind: 'count', value: '1' },
-              { kind: 'memory', value: '32768', unit: 'MiB' },
-            ],
-          },
-        }],
-      }],
-      cards: [],
-    }
+        containers: [makeContainer({
+          name: 'trainer', status: 'pending', allocationState: 'requested_unobserved',
+          request: { resources: [{ kind: 'count', value: '1' }, { kind: 'memory', value: '32768', unit: 'MiB' }] },
+        })],
+      })],
+    })
 
     await page.route(workloadGroupListPattern, (route) => route.fulfill({
-      json: {
-        items: [pendingSummary],
-        total: 1,
-        statusCounts: { all: 1, pending: 1, waiting: 0, success: 0, abnormal: 0, closed: 0 },
-        namespaceCounts: { training: 1 },
-        nodeCounts: {},
-        deviceCounts: {},
+      json: makeWorkloadListResponse([pendingDetailPayload.summary], {
         namespaceAllocations: [],
         clusterCapacity: { memoryMib: '81920', computeCores: 100 },
-      },
+      }),
     }))
     await page.route('**/api/v1/workloads/pending-sched-dep*', (route) => route.fulfill({ json: pendingDetailPayload }))
 
     // 1. /workloads Group list forwards WorkloadGroupSummary.scheduling & createTime into ? help tooltip.
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     const listRow = page.locator('.workload-table tbody tr', { hasText: 'pending-sched-dep' })
     await listRow.waitFor()
     await listRow.getByRole('button', { name: 'View workload status details' }).focus()
@@ -1428,7 +1051,7 @@ test('pending group forwards scheduling feedback and creation wait across list, 
     assert.doesNotMatch(listTipText, /No scheduling feedback is available yet/)
 
     // 2. WorkloadDetail header forwards summary.scheduling & createTime into ? help tooltip.
-    await page.goto(`${target}${basePath}workloads/pending-sched-dep`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/pending-sched-dep`, { waitUntil: 'domcontentloaded' })
     const headerStatus = page.locator('.workload-group-status')
     await headerStatus.waitFor()
     await headerStatus.getByRole('button', { name: 'View workload status details' }).focus()
@@ -1479,298 +1102,170 @@ test('pending group forwards scheduling feedback and creation wait across list, 
 
 test('PR 2 compact topology distinguishes 40/41 unready from 41/41 all ready and preserves narrow pod suffixes', async() => {
   const target = await suite.getTarget()
-  const makeCompactPods = (readyCount, total = 41) => Array.from({ length: total }, (_, idx) => ({
+  const makeCompactPods = (readyCount, total = 41) => Array.from({ length: total }, (_, idx) => makePod({
     podUid: `compact-pod-${idx}`,
     name: `compact-worker-${idx}`,
     namespace: 'prod',
-    nodeName: 'node-1',
-    nodeUid: 'n1',
     ready: idx < readyCount,
-    pending: false,
-    status: 'success',
-    representativeContainer: 'worker',
-    allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 10, coresKnown: true, memoryMib: '1024' },
-    containers: [{ name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 1024 }] }],
+    containers: [makeContainer({ allocatedMem: 1024, allocatedCores: 10, devices: [{ id: 'GPU-0', allocatedMem: 1024 }] })],
   }))
   const compactPayload = (readyCount) => {
     const pods = makeCompactPods(readyCount, 41)
-    return {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'StatefulSet', name: 'compact-train', uid: `compact-${readyCount}` },
-        namespace: 'prod',
-        status: readyCount === 41 ? 'success' : 'waiting',
-        pods: 41,
-        readyPods: readyCount,
-        pendingPods: 0,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 41, computeCores: 410, coresKnown: true, memoryMib: '41984' },
-        nodes: [{ uid: 'n1', name: 'node-1' }],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: pods.map((p) => p.podUid), pendingPods: 0, abnormalPods: 0 }],
+    return makeWorkloadDetail({
+      uid: `compact-${readyCount}`,
+      name: 'compact-train',
+      kind: 'StatefulSet',
+      namespace: 'prod',
+      status: readyCount === 41 ? 'success' : 'waiting',
       pods,
-      cards: [{
-        deviceId: 'GPU-0', nodeUid: 'n1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'A100-80GB',
-        mode: 'hami-core', memoryMib: '41984', memoryTotalMib: '81920', cardMemoryMib: '41984',
-        podUids: pods.map((p) => p.podUid),
-      }],
-    }
+      cards: [makeCard({ deviceId: 'GPU-0', memoryMib: '41984', podUids: pods.map((p) => p.podUid) })],
+    })
   }
   const nodeLostPods = [
     ...makeCompactPods(39, 39),
-    {
-      podUid: 'compact-pod-39',
-      name: 'compact-worker-39',
-      namespace: 'prod',
-      nodeName: 'node-lost',
-      nodeUid: 'n2',
-      ready: true,
-      pending: false,
-      status: 'unknown',
-      representativeContainer: 'worker',
-      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 10, coresKnown: true, memoryMib: '1024' },
-      containers: [{ name: 'worker', kind: 'regular', status: 'unknown', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-1', allocatedMem: 1024 }] }],
-    },
-    {
-      podUid: 'compact-pod-40',
-      name: 'compact-worker-40',
-      namespace: 'prod',
-      nodeName: 'node-1',
-      nodeUid: 'n1',
-      ready: false,
-      pending: false,
-      status: 'success',
-      representativeContainer: 'worker',
-      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 10, coresKnown: true, memoryMib: '1024' },
-      containers: [{ name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 1024 }] }],
-    },
+    makePod({
+      podUid: 'compact-pod-39', name: 'compact-worker-39', namespace: 'prod', nodeName: 'node-lost', nodeUid: 'n2',
+      ready: true, status: 'unknown',
+      containers: [makeContainer({ status: 'unknown', allocatedMem: 1024, allocatedCores: 10, devices: [{ id: 'GPU-1', allocatedMem: 1024 }] })],
+    }),
+    makePod({
+      podUid: 'compact-pod-40', name: 'compact-worker-40', namespace: 'prod', ready: false,
+      containers: [makeContainer({ allocatedMem: 1024, allocatedCores: 10, devices: [{ id: 'GPU-0', allocatedMem: 1024 }] })],
+    }),
   ]
-  const nodeLostCompactPayload = {
-    summary: {
-      owner: { apiVersion: 'apps/v1', kind: 'StatefulSet', name: 'compact-nodelost', uid: 'compact-nodelost' },
-      namespace: 'prod',
-      status: 'degraded',
-      pods: 41,
-      readyPods: 40,
-      pendingPods: 0,
-      abnormalPods: 1,
-      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 41, computeCores: 410, coresKnown: true, memoryMib: '41984' },
-      nodes: [{ uid: 'n1', name: 'node-1' }, { uid: 'n2', name: 'node-lost' }],
-      createTime: '2026-12-05T10:00:00Z',
-    },
-    groups: [{ key: 'all', kind: 'all', name: '', podUids: nodeLostPods.map((p) => p.podUid), pendingPods: 0, abnormalPods: 1 }],
+  const nodeLostCompactPayload = makeWorkloadDetail({
+    uid: 'compact-nodelost',
+    kind: 'StatefulSet',
+    namespace: 'prod',
+    status: 'degraded',
     pods: nodeLostPods,
-    cards: [{
-      deviceId: 'GPU-0', nodeUid: 'n1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'A100-80GB',
-      mode: 'hami-core', memoryMib: '40960', memoryTotalMib: '81920', cardMemoryMib: '40960',
-      podUids: nodeLostPods.filter((p) => p.nodeUid === 'n1').map((p) => p.podUid),
-    }],
-  }
+    cards: [makeCard({ deviceId: 'GPU-0', memoryMib: '40960', podUids: nodeLostPods.filter((p) => p.nodeUid === 'n1').map((p) => p.podUid) })],
+  })
   const suffixPodA = 'my-very-long-inference-deployment-7f8d9c4b6-b6jp5'
   const suffixPodB = 'my-very-long-inference-deployment-7f8d9c4b6-lzqdf'
-  const narrowSuffixPayload = {
-    summary: {
-      owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'kserve-infer', uid: 'kserve-infer' },
-      namespace: 'serving',
-      status: 'success',
-      pods: 2,
-      readyPods: 2,
-      pendingPods: 0,
-      abnormalPods: 0,
-      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 2, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-      nodes: [{ uid: 'n1', name: 'node-1' }],
-      createTime: '2026-12-05T10:00:00Z',
-    },
+  const narrowSuffixPayload = makeWorkloadDetail({
+    uid: 'kserve-infer',
+    namespace: 'serving',
     groups: [{ key: 'rs', kind: 'replicaset', name: 'kserve-infer-7f8d9c4b6', podUids: ['p-a', 'p-b'], pendingPods: 0, abnormalPods: 0 }],
     pods: [
-      {
-        podUid: 'p-a', name: suffixPodA, namespace: 'serving', nodeName: 'node-1', nodeUid: 'n1',
-        ready: true, pending: false, status: 'success', representativeContainer: 'vllm',
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 25, coresKnown: true, memoryMib: '4096' },
-        containers: [{ name: 'vllm', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 4096 }] }],
-      },
-      {
-        podUid: 'p-b', name: suffixPodB, namespace: 'serving', nodeName: 'node-1', nodeUid: 'n1',
-        ready: true, pending: false, status: 'success', representativeContainer: 'vllm',
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 25, coresKnown: true, memoryMib: '4096' },
-        containers: [{ name: 'vllm', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 4096 }] }],
-      },
+      makePod({ podUid: 'p-a', name: suffixPodA, namespace: 'serving', containers: [makeContainer({ name: 'vllm', allocatedMem: 4096, allocatedCores: 25, devices: [{ id: 'GPU-0', allocatedMem: 4096 }] })] }),
+      makePod({ podUid: 'p-b', name: suffixPodB, namespace: 'serving', containers: [makeContainer({ name: 'vllm', allocatedMem: 4096, allocatedCores: 25, devices: [{ id: 'GPU-0', allocatedMem: 4096 }] })] }),
     ],
-    cards: [{
-      deviceId: 'GPU-0', nodeUid: 'n1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'A100-80GB',
-      mode: 'hami-core', memoryMib: '8192', memoryTotalMib: '81920', cardMemoryMib: '8192',
-      podUids: ['p-a', 'p-b'],
-    }],
-  }
+    cards: [makeCard({ deviceId: 'GPU-0', memoryMib: '8192', podUids: ['p-a', 'p-b'] })],
+  })
 
-  for (const locale of ['en-US', 'zh-CN']) {
-    await suite.withPage({ locale, viewport: { width: 1280, height: 800 } }, async(page) => {
-      await page.route('**/api/v1/workloads/compact-40*', (route) => route.fulfill({ json: compactPayload(40) }))
-      await page.route('**/api/v1/workloads/compact-41*', (route) => route.fulfill({ json: compactPayload(41) }))
-      await page.route('**/api/v1/workloads/compact-nodelost*', (route) => route.fulfill({ json: nodeLostCompactPayload }))
-      await page.route('**/api/v1/workloads/kserve-infer*', (route) => route.fulfill({ json: narrowSuffixPayload }))
-      // F01: 40/41 must show unready count and NOT "All ready" / "全部就绪".
-      await page.goto(`${target}${basePath}workloads/compact-40`, { waitUntil: 'networkidle' })
-      await page.locator('.topology-group__compact').waitFor()
-      assert.equal((await page.locator('.topology-group__count').textContent()).trim(), '40/41')
-      const compact40Text = (await page.locator('.topology-group__compact').textContent()).trim()
-      if (locale === 'zh-CN') {
-        assert.match(compact40Text, /1 个成员未就绪/)
-        assert.doesNotMatch(compact40Text, /全部就绪/)
-      } else {
-        assert.match(compact40Text, /1 member unready/)
-        assert.doesNotMatch(compact40Text, /All ready/)
-      }
-
-      // F01: 41/41 must show "All ready" / "全部就绪" and no unready count.
-      await page.goto(`${target}${basePath}workloads/compact-41`, { waitUntil: 'networkidle' })
-      await page.locator('.topology-group__compact').waitFor()
-      assert.equal((await page.locator('.topology-group__count').textContent()).trim(), '41/41')
-      const compact41Text = (await page.locator('.topology-group__compact').textContent()).trim()
-      assert.equal(await page.locator('.topology-group__compact .is-unready').count(), 0)
-      if (locale === 'zh-CN') {
-        assert.match(compact41Text, /全部就绪/)
-      } else {
-        assert.match(compact41Text, /All ready/)
-      }
-
-      // Round 1.5 Finding 3: NodeLost (ready: true, abnormal) + unready running worker-40 shows BOTH abnormal and 1 unready.
-      await page.goto(`${target}${basePath}workloads/compact-nodelost`, { waitUntil: 'networkidle' })
-      await page.locator('.topology-group__compact').waitFor()
-      const nodeLostText = (await page.locator('.topology-group__compact').textContent()).trim()
-      if (locale === 'zh-CN') {
-        assert.match(nodeLostText, /1 个成员异常/)
-        assert.match(nodeLostText, /1 个成员未就绪/)
-      } else {
-        assert.match(nodeLostText, /1 member abnormal/)
-        assert.match(nodeLostText, /1 member unready/)
-      }
-
-      if (locale === 'en-US') {
-        // P2-14: Narrow desktop viewport preserves prefix + suffix visually, full accessible textContent, getByRole exact name, and single :title tooltip.
-        await page.goto(`${target}${basePath}workloads/kserve-infer`, { waitUntil: 'networkidle' })
-        for (const [podName, expectedTail] of [[suffixPodA, '-b6jp5'], [suffixPodB, '-lzqdf']]) {
-          const podBtn = page.getByRole('button', { name: new RegExp(podName) })
-          await podBtn.waitFor()
-          const nameEl = podBtn.locator('.topology-pod__name')
-          assert.equal((await nameEl.textContent()).trim(), podName)
-          assert.equal(await nameEl.getAttribute('title'), `${podName} (node-1)`)
-          assert.equal(await podBtn.locator('[title]').count(), 1)
-          const tailMetrics = await podBtn.evaluate((btn) => {
-            const nameBox = btn.querySelector('.topology-pod__name').getBoundingClientRect()
-            const tail = btn.querySelector('.topology-pod__name-tail')
-            const tailBox = tail.getBoundingClientRect()
-            return {
-              tailText: tail.textContent,
-              tailVisible: tail.scrollWidth <= tail.clientWidth + 1 && tailBox.right <= nameBox.right + 1,
-            }
-          })
-          assert.equal(tailMetrics.tailText, expectedTail)
-          assert.equal(tailMetrics.tailVisible, true)
-        }
-      }
+  await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 800 } }, async(page) => {
+    const payloads = {
+      'compact-40': compactPayload(40),
+      'compact-41': compactPayload(41),
+      'compact-nodelost': nodeLostCompactPayload,
+      'kserve-infer': narrowSuffixPayload,
+    }
+    await page.route('**/api/v1/workloads/*', (route) => {
+      const uid = new URL(route.request().url()).pathname.split('/').at(-1)
+      return payloads[uid] ? route.fulfill({ json: payloads[uid] }) : route.continue()
     })
-  }
+
+    const setLang = async(lang) => {
+      await page.getByRole('button', { name: lang === 'zh-CN' ? '中文' : 'English', exact: true }).click()
+      await page.locator(`html[lang="${lang}"]`).waitFor()
+    }
+
+    // F01: 40/41 must show unready count and NOT "All ready" / "全部就绪".
+    await page.goto(`${target}${basePath}workloads/compact-40`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-group__compact').waitFor()
+    assert.equal((await page.locator('.topology-group__count').textContent()).trim(), '40/41')
+    const compact40En = (await page.locator('.topology-group__compact').textContent()).trim()
+    assert.match(compact40En, /1 member unready/)
+    assert.doesNotMatch(compact40En, /All ready/)
+    await setLang('zh-CN')
+    const compact40Zh = (await page.locator('.topology-group__compact').textContent()).trim()
+    assert.match(compact40Zh, /1 个成员未就绪/)
+    assert.doesNotMatch(compact40Zh, /全部就绪/)
+
+    // F01: 41/41 must show "All ready" / "全部就绪" and no unready count.
+    await page.goto(`${target}${basePath}workloads/compact-41`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-group__compact').waitFor()
+    assert.equal((await page.locator('.topology-group__count').textContent()).trim(), '41/41')
+    assert.equal(await page.locator('.topology-group__compact .is-unready').count(), 0)
+    assert.match((await page.locator('.topology-group__compact').textContent()).trim(), /全部就绪/)
+    await setLang('en')
+    assert.equal(await page.locator('.topology-group__compact .is-unready').count(), 0)
+    assert.match((await page.locator('.topology-group__compact').textContent()).trim(), /All ready/)
+
+    // Round 1.5 Finding 3: NodeLost (ready: true, abnormal) + unready running worker-40 shows BOTH abnormal and 1 unready.
+    await page.goto(`${target}${basePath}workloads/compact-nodelost`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-group__compact').waitFor()
+    const nodeLostEn = (await page.locator('.topology-group__compact').textContent()).trim()
+    assert.match(nodeLostEn, /1 member abnormal/)
+    assert.match(nodeLostEn, /1 member unready/)
+    await setLang('zh-CN')
+    const nodeLostZh = (await page.locator('.topology-group__compact').textContent()).trim()
+    assert.match(nodeLostZh, /1 个成员异常/)
+    assert.match(nodeLostZh, /1 个成员未就绪/)
+
+    // P2-14: Narrow desktop viewport preserves prefix + suffix visually, full accessible textContent, getByRole exact name, and single :title tooltip.
+    await setLang('en')
+    await page.goto(`${target}${basePath}workloads/kserve-infer`, { waitUntil: 'domcontentloaded' })
+    for (const [podName, expectedTail] of [[suffixPodA, '-b6jp5'], [suffixPodB, '-lzqdf']]) {
+      const podBtn = page.getByRole('button', { name: new RegExp(podName) })
+      await podBtn.waitFor()
+      const nameEl = podBtn.locator('.topology-pod__name')
+      assert.equal((await nameEl.textContent()).trim(), podName)
+      assert.equal(await nameEl.getAttribute('title'), `${podName} (node-1)`)
+      assert.equal(await podBtn.locator('[title]').count(), 1)
+      const tailMetrics = await podBtn.evaluate((btn) => {
+        const nameBox = btn.querySelector('.topology-pod__name').getBoundingClientRect()
+        const tail = btn.querySelector('.topology-pod__name-tail')
+        const tailBox = tail.getBoundingClientRect()
+        return {
+          tailText: tail.textContent,
+          tailVisible: tail.scrollWidth <= tail.clientWidth + 1 && tailBox.right <= nameBox.right + 1,
+        }
+      })
+      assert.equal(tailMetrics.tailText, expectedTail)
+      assert.equal(tailMetrics.tailVisible, true)
+    }
+  })
 })
 
 test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourceNames hint, neutral topology copy, and error guard', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-
     let oldRsCalls = 0
     let ptjCalls = 0
-    let releaseValidDetail
-    const gateValidDetail = new Promise((resolve) => { releaseValidDetail = resolve })
+    let includeNvidiaCard = false
+    const gateValidDetail = createGate()
 
-    const redirectPayload = {
-      summary: {
-        owner: { apiVersion: 'kubeflow.org/v1', kind: 'PyTorchJob', name: 'qwen-redirect', uid: 'ptj-1' },
-        namespace: 'ml-prod',
-        status: 'success',
-        pods: 1,
-        readyPods: 1,
-        pendingPods: 0,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-        nodes: [{ uid: 'uid-n2', name: 'node-2' }],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      redirectUid: 'ptj-1',
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-1'], pendingPods: 0, abnormalPods: 0 }],
-      pods: [{
-        podUid: 'pod-1', name: 'qwen-redirect-0', namespace: 'ml-prod', nodeName: 'node-2', nodeUid: 'uid-n2',
-        ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-        containers: [{ name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] }],
-      }],
-      cards: [{
-        deviceId: 'GPU-dup', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'Ascend', model: 'Ascend-910B2',
-        mode: 'template', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192',
-        podUids: ['pod-1'],
-      }],
-    }
-
-    const npuPendingPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'npu-pending', uid: 'npu-pending' },
-        namespace: 'npu',
-        status: 'pending',
-        pods: 1,
-        readyPods: 0,
-        pendingPods: 1,
-        abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-npu-pend'], pendingPods: 1, abnormalPods: 0 }],
-      pods: [{
-        podUid: 'pod-npu-pend', name: 'npu-pending-0', namespace: 'npu', ready: false, pending: true, status: 'pending',
-        representativeContainer: 'npu-worker', createTime: '2026-12-05T10:00:00Z',
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        scheduling: null,
-        containers: [{
-          name: 'npu-worker', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-          request: {
-            resources: [
-              { kind: 'core', value: '50', unit: '%' },
-              { kind: 'raw', name: 'huawei.com/Ascend910', value: '1', unit: '' },
-            ],
-          },
-        }],
-      }],
-      cards: [],
-    }
-
-    const cpuPendingPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'mpi-launcher', uid: 'cpu-pending' },
-        namespace: 'cpu',
-        status: 'pending',
-        pods: 1,
-        readyPods: 0,
-        pendingPods: 1,
-        abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-cpu-pend'], pendingPods: 1, abnormalPods: 0 }],
-      pods: [{
-        podUid: 'pod-cpu-pend', name: 'mpi-launcher-0', namespace: 'cpu', ready: false, pending: true, status: 'pending',
-        representativeContainer: 'launcher', createTime: '2026-12-05T10:00:00Z',
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        scheduling: null,
-        containers: [{ name: 'launcher', kind: 'regular', status: 'pending', allocationState: 'unrequested', detailSupported: false }],
-      }],
-      cards: [],
-    }
+    const redirectPayload = makeRedirectWorkloadDetail()
+    const npuPendingPayload = makeWorkloadDetail({
+      uid: 'npu-pending',
+      namespace: 'npu',
+      status: 'pending',
+      pods: [makePod({
+        podUid: 'pod-npu-pend', name: 'npu-pending-0', namespace: 'npu', status: 'pending', scheduling: null,
+        containers: [makeContainer({
+          name: 'npu-worker', status: 'pending', allocationState: 'requested_unobserved',
+          request: { resources: [{ kind: 'core', value: '50', unit: '%' }, { kind: 'raw', name: 'huawei.com/Ascend910', value: '1', unit: '' }] },
+        })],
+      })],
+    })
+    const cpuPendingPayload = makeWorkloadDetail({
+      uid: 'cpu-pending',
+      name: 'mpi-launcher',
+      namespace: 'cpu',
+      status: 'pending',
+      pods: [makePod({
+        podUid: 'pod-cpu-pend', name: 'mpi-launcher-0', namespace: 'cpu', status: 'pending', scheduling: null,
+        containers: [makeContainer({ name: 'launcher', status: 'pending', allocationState: 'unrequested' })],
+      })],
+    })
 
     await page.route('**/api/v1/nodes', (route) => route.fulfill({
       json: {
         list: [
-          { name: 'node-1', uid: 'uid-n1', ip: '10.0.0.1', isSchedulable: true, isReady: true },
-          { name: 'node-2', uid: 'uid-n2', ip: '10.0.0.2', isSchedulable: true, isReady: true },
+          makeNode({ name: 'node-1', uid: 'uid-n1', ip: '10.0.0.1' }),
+          makeNode({ name: 'node-2', uid: 'uid-n2', ip: '10.0.0.2' }),
         ],
       },
     }))
@@ -1783,21 +1278,12 @@ test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourc
       },
     }))
     await page.route(workloadGroupListPattern, (route) => route.fulfill({
-      json: {
-        items: [
-          workloadGroupFixture({
-            uid: 'dep-dup',
-            name: 'qwen-dup',
-            namespace: 'ml-prod',
-            nodes: [{ uid: 'uid-n1', name: 'node-1' }, { uid: 'uid-n2', name: 'node-2' }],
-          }),
-        ],
-        total: 1,
-        statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
-        namespaceCounts: { 'ml-prod': 1 },
-        nodeCounts: { 'node-1': 1, 'node-2': 1 },
-        deviceCounts: { 'GPU-dup': 1 },
-      },
+      json: makeWorkloadListResponse([
+        workloadGroupFixture({
+          uid: 'dep-dup', name: 'qwen-dup', namespace: 'ml-prod',
+          nodes: [{ uid: 'uid-n1', name: 'node-1' }, { uid: 'uid-n2', name: 'node-2' }],
+        }),
+      ], { deviceCounts: { 'GPU-dup': 1 } }),
     }))
     await page.route('**/api/v1/workloads/old-rs-uid*', (route) => {
       oldRsCalls += 1
@@ -1805,8 +1291,29 @@ test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourc
     })
     await page.route('**/api/v1/workloads/ptj-1*', (route) => {
       ptjCalls += 1
-      return route.fulfill({ json: { ...redirectPayload, redirectUid: '' } })
+      const cards = includeNvidiaCard
+        ? [
+            ...redirectPayload.cards,
+            makeCard({ deviceId: 'GPU-nv-0', nodeUid: 'uid-n2', nodeName: 'node-2', model: 'A100', memoryMib: '0', cardMemoryMib: '8192', podUids: [] }),
+          ]
+        : redirectPayload.cards
+      return route.fulfill({ json: { ...redirectPayload, redirectUid: '', cards } })
     })
+    await page.route('**/api/v1/workloads/mpi-zero-ready*', (route) => route.fulfill({
+      json: {
+        ...redirectPayload,
+        redirectUid: '',
+        summary: {
+          ...redirectPayload.summary,
+          owner: { apiVersion: 'kubeflow.org/v1', kind: 'MPIJob', name: 'mpi-allreduce', uid: 'mpi-zero-ready' },
+          status: 'partial',
+          pods: 2,
+          readyPods: 0,
+          pendingPods: 1,
+          abnormalPods: 0,
+        },
+      },
+    }))
     await page.route('**/api/v1/workloads/npu-pending*', (route) => route.fulfill({ json: npuPendingPayload }))
     await page.route('**/api/v1/workloads/cpu-pending*', (route) => route.fulfill({ json: cpuPendingPayload }))
     await page.route('**/api/v1/workloads/missing-404*', (route) => route.fulfill({
@@ -1818,285 +1325,157 @@ test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourc
       json: { code: 500, reason: 'INTERNAL', message: 'boom' },
     }))
     await page.route('**/api/v1/workloads/delayed-valid*', async(route) => {
-      await gateValidDetail
+      await gateValidDetail.promise
       return route.fulfill({ json: { ...redirectPayload, redirectUid: '', summary: { ...redirectPayload.summary, owner: { ...redirectPayload.summary.owner, uid: 'delayed-valid' } } } })
     })
 
-    // R2.2 (1): Node+Card filter forwards nodeUid; ambiguous deviceId without nodeName omits nodeUid.
-    await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup&nodeName=node-2`, { waitUntil: 'networkidle' })
-    const scopedHref = await page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' }).getAttribute('href')
-    assert.match(scopedHref, /deviceId=GPU-dup/)
-    assert.match(scopedHref, /nodeUid=uid-n2/)
+    try {
+      // R2.2 (1): Node+Card filter forwards nodeUid; ambiguous deviceId without nodeName omits nodeUid.
+      await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup&nodeName=node-2`, { waitUntil: 'domcontentloaded' })
+      const scopedLink = page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' })
+      await scopedLink.waitFor()
+      await waitUntil(async() => /nodeUid=uid-n2/.test((await scopedLink.getAttribute('href')) || ''), 'Scoped workload link did not include nodeUid')
+      const scopedHref = await scopedLink.getAttribute('href')
+      assert.match(scopedHref, /deviceId=GPU-dup/)
+      assert.match(scopedHref, /nodeUid=uid-n2/)
 
-    await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup`, { waitUntil: 'networkidle' })
-    const ambiguousHref = await page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' }).getAttribute('href')
-    assert.match(ambiguousHref, /deviceId=GPU-dup/)
-    assert.doesNotMatch(ambiguousHref, /nodeUid=/)
+      await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup`, { waitUntil: 'domcontentloaded' })
+      const ambiguousLink = page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' })
+      await ambiguousLink.waitFor()
+      const ambiguousHref = await ambiguousLink.getAttribute('href')
+      assert.match(ambiguousHref, /deviceId=GPU-dup/)
+      assert.doesNotMatch(ambiguousHref, /nodeUid=/)
 
-    // R2.2 (2): redirectUid issues exactly 1 request (0 second request to ptj-1), and retry fetches canonical ptj-1.
-    await page.goto(`${target}${basePath}workloads/old-rs-uid`, { waitUntil: 'networkidle' })
-    await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
-    await page.locator('.topology-canvas').waitFor()
-    assert.equal(oldRsCalls, 1)
-    assert.equal(ptjCalls, 0)
-    await page.getByRole('button', { name: 'Refresh', exact: true }).click()
-    await waitUntil(() => ptjCalls === 1, 'Retry/Refresh after redirect must fetch canonical UID ptj-1')
-    await page.locator('.topology-canvas').waitFor()
+      // R2.2 (2): redirectUid issues exactly 1 request (0 second request to ptj-1), and retry fetches canonical ptj-1.
+      await page.goto(`${target}${basePath}workloads/old-rs-uid`, { waitUntil: 'domcontentloaded' })
+      await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
+      await page.locator('.topology-canvas').waitFor()
+      await delay(50)
+      assert.equal(oldRsCalls, 1)
+      assert.equal(ptjCalls, 0)
+      await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+      await waitUntil(() => ptjCalls === 1, 'Retry/Refresh after redirect must fetch canonical UID ptj-1')
+      await page.locator('.topology-canvas').waitFor()
 
-    // F04: Neutral topology labels ("Accelerators", "Accelerators in Use", "1 card") + vendor-aware Card Inspector ("NPU details" / "GPU details").
-    const colTitles = await page.locator('.topology-col__title').allTextContents()
-    assert.equal(colTitles.some((txt) => txt.trim() === 'Accelerators in Use'), true)
-    assert.equal(colTitles.some((txt) => /GPUs in Use/.test(txt)), false)
-    const rootSummaryText = await page.locator('.topology-root__summary').textContent()
-    assert.match(rootSummaryText, /Accelerators/)
-    assert.doesNotMatch(rootSummaryText, /\bGPUs\b/)
-    assert.equal((await page.locator('.topology-node-box__count').textContent()).trim(), '1 card')
-    await page.locator('.gpu-card', { hasText: 'Ascend-910B2' }).click()
-    assert.match(await page.locator('.workload-inspector .inspector-head__actions a').textContent(), /NPU details/)
+      // F04: Neutral topology labels ("Accelerators", "Accelerators in Use", "1 card") + vendor-aware Card Inspector ("NPU details" / "GPU details").
+      const colTitles = await page.locator('.topology-col__title').allTextContents()
+      assert.equal(colTitles.some((txt) => txt.trim() === 'Accelerators in Use'), true)
+      assert.equal(colTitles.some((txt) => /GPUs in Use/.test(txt)), false)
+      const rootSummaryText = await page.locator('.topology-root__summary').textContent()
+      assert.match(rootSummaryText, /Accelerators/)
+      assert.doesNotMatch(rootSummaryText, /\bGPUs\b/)
+      assert.equal((await page.locator('.topology-node-box__count').textContent()).trim(), '1 card')
+      await page.locator('.gpu-card', { hasText: 'Ascend-910B2' }).click()
+      assert.match(await page.locator('.workload-inspector .inspector-head__actions a').textContent(), /NPU details/)
 
-    // Also verify F04 neutral topology copy in zh-CN + NVIDIA GPU details contrast.
-    await suite.withPage({ locale: 'zh-CN', viewport: { width: 1440, height: 1000 } }, async(zhPage) => {
-      await zhPage.route('**/api/v1/workloads/ptj-1*', (route) => route.fulfill({
-        json: {
-          ...redirectPayload,
-          redirectUid: '',
-          cards: [
-            ...redirectPayload.cards,
-            {
-              deviceId: 'GPU-nv-0', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'NVIDIA', model: 'A100',
-              mode: 'hami-core', memoryMib: '0', memoryTotalMib: '81920', cardMemoryMib: '8192', podUids: [],
-            },
-          ],
-        },
-      }))
-      await zhPage.goto(`${target}${basePath}workloads/ptj-1`, { waitUntil: 'networkidle' })
-      const zhCols = await zhPage.locator('.topology-col__title').allTextContents()
+      // Verify F04 neutral topology copy in zh-CN + NVIDIA GPU details contrast, and partial status with 0 ready pods.
+      includeNvidiaCard = true
+      await page.getByRole('button', { name: '中文', exact: true }).click()
+      await page.locator('html[lang="zh-CN"]').waitFor()
+      await page.goto(`${target}${basePath}workloads/ptj-1`, { waitUntil: 'domcontentloaded' })
+      await page.locator('.gpu-card', { hasText: 'A100' }).waitFor()
+      const zhCols = await page.locator('.topology-col__title').allTextContents()
       assert.equal(zhCols.some((txt) => txt.trim() === '占用的算力卡'), true)
       assert.equal(zhCols.some((txt) => /占用的 GPU/.test(txt)), false)
-      const zhRootSummary = await zhPage.locator('.topology-root__summary').textContent()
+      const zhRootSummary = await page.locator('.topology-root__summary').textContent()
       assert.match(zhRootSummary, /算力卡/)
       assert.doesNotMatch(zhRootSummary, /关联 GPU/)
-      assert.equal((await zhPage.locator('.topology-node-box__count').textContent()).trim(), '2 卡')
-      await zhPage.locator('.gpu-card', { hasText: 'Ascend-910B2' }).click()
-      assert.match(await zhPage.locator('.workload-inspector .inspector-head__actions a').textContent(), /NPU 详情/)
-      await zhPage.locator('.gpu-card', { hasText: 'A100' }).click()
-      assert.match(await zhPage.locator('.workload-inspector .inspector-head__actions a').textContent(), /GPU 详情/)
+      assert.equal((await page.locator('.topology-node-box__count').textContent()).trim(), '2 卡')
+      await page.locator('.gpu-card', { hasText: 'Ascend-910B2' }).click()
+      assert.match(await page.locator('.workload-inspector .inspector-head__actions a').textContent(), /NPU 详情/)
+      await page.locator('.gpu-card', { hasText: 'A100' }).click()
+      assert.match(await page.locator('.workload-inspector .inspector-head__actions a').textContent(), /GPU 详情/)
 
-      // Verify partial status with 0 ready pods renders "部分运行 0/2" instead of contradictory "部分就绪 0/2".
-      await zhPage.route('**/api/v1/workloads/mpi-zero-ready*', (route) => route.fulfill({
-        json: {
-          ...redirectPayload,
-          redirectUid: '',
-          summary: {
-            ...redirectPayload.summary,
-            owner: { apiVersion: 'kubeflow.org/v1', kind: 'MPIJob', name: 'mpi-allreduce', uid: 'mpi-zero-ready' },
-            status: 'partial',
-            pods: 2,
-            readyPods: 0,
-            pendingPods: 1,
-            abnormalPods: 0,
-          },
-        },
-      }))
-      await zhPage.goto(`${target}${basePath}workloads/mpi-zero-ready`, { waitUntil: 'networkidle' })
-      const partialZeroText = (await zhPage.locator('.layout-header-title-run-state').textContent()).trim()
+      await page.goto(`${target}${basePath}workloads/mpi-zero-ready`, { waitUntil: 'domcontentloaded' })
+      await page.locator('.layout-header-title-run-state', { hasText: '部分运行' }).waitFor()
+      const partialZeroText = (await page.locator('.layout-header-title-run-state').textContent()).trim()
       assert.match(partialZeroText, /部分运行/)
       assert.doesNotMatch(partialZeroText, /部分就绪/)
       assert.match(partialZeroText, /0\/2/)
-    })
 
-    // R2.3: Accelerator-requesting pending Pod without scheduling shows scheduling.resourceNames hint; CPU-only pending Pod does NOT.
-    await page.goto(`${target}${basePath}workloads/npu-pending`, { waitUntil: 'networkidle' })
-    await page.locator('.topology-root').click()
-    const npuRootNote = page.locator('.workload-inspector .inspector-alert__note')
-    await npuRootNote.waitFor()
-    assert.match(await npuRootNote.textContent(), /scheduling\.resourceNames/)
-    await page.locator('.topology-pod', { hasText: 'npu-pending-0' }).click()
-    assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
+      await page.getByRole('button', { name: 'English', exact: true }).click()
+      await page.locator('html[lang="en"]').waitFor()
 
-    await page.goto(`${target}${basePath}workloads/cpu-pending`, { waitUntil: 'networkidle' })
-    await page.locator('.topology-root').click()
-    await page.locator('.workload-inspector .inspector-issue').waitFor()
-    assert.equal(await page.locator('.workload-inspector .inspector-alert__note').count(), 0)
-    await page.locator('.topology-pod', { hasText: 'mpi-launcher-0' }).click()
-    await page.locator('.workload-inspector .inspector-issue').waitFor()
-    assert.equal(await page.locator('.workload-inspector .inspector-alert__note').count(), 0)
+      // R2.3: Accelerator-requesting pending Pod without scheduling shows scheduling.resourceNames hint; CPU-only pending Pod does NOT.
+      await page.goto(`${target}${basePath}workloads/npu-pending`, { waitUntil: 'domcontentloaded' })
+      await page.locator('.topology-root', { hasText: 'npu-pending' }).click()
+      const npuRootNote = page.locator('.workload-inspector .inspector-alert__note')
+      await npuRootNote.waitFor()
+      assert.match(await npuRootNote.textContent(), /scheduling\.resourceNames/)
+      await page.locator('.topology-pod', { hasText: 'npu-pending-0' }).click()
+      assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
 
-    // P2-13: SegmentedControl hidden on 404/error states, visible during loading and ready.
-    await page.goto(`${target}${basePath}workloads/missing-404`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="detail-page-missing"]').waitFor({ state: 'visible' })
-    assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 0)
+      await page.goto(`${target}${basePath}workloads/cpu-pending`, { waitUntil: 'domcontentloaded' })
+      await page.locator('.topology-root', { hasText: 'mpi-launcher' }).click()
+      await page.locator('.workload-inspector .inspector-issue').waitFor()
+      assert.equal(await page.locator('.workload-inspector .inspector-alert__note').count(), 0)
+      await page.locator('.topology-pod', { hasText: 'mpi-launcher-0' }).click()
+      await page.locator('.workload-inspector .inspector-issue').waitFor()
+      assert.equal(await page.locator('.workload-inspector .inspector-alert__note').count(), 0)
 
-    await page.goto(`${target}${basePath}workloads/error-500`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="detail-page-error"]').waitFor({ state: 'visible' })
-    assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 0)
+      // P2-13: SegmentedControl hidden on 404/error states, visible during loading and ready.
+      await page.goto(`${target}${basePath}workloads/missing-404`, { waitUntil: 'domcontentloaded' })
+      await page.locator('[data-testid="detail-page-missing"]').waitFor({ state: 'visible' })
+      assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 0)
 
-    const navPromise = page.goto(`${target}${basePath}workloads/delayed-valid`, { waitUntil: 'domcontentloaded' })
-    await page.locator('.workload-detail-page .segmented-control').waitFor({ state: 'visible' })
-    releaseValidDetail()
-    await navPromise
-    await page.locator('.topology-canvas').waitFor()
-    assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 1)
+      await page.goto(`${target}${basePath}workloads/error-500`, { waitUntil: 'domcontentloaded' })
+      await page.locator('[data-testid="detail-page-error"]').waitFor({ state: 'visible' })
+      assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 0)
+
+      const navPromise = page.goto(`${target}${basePath}workloads/delayed-valid`, { waitUntil: 'domcontentloaded' })
+      await page.locator('.workload-detail-page .segmented-control').waitFor({ state: 'visible' })
+      gateValidDetail.release()
+      await navPromise
+      await page.locator('.topology-canvas').waitFor()
+      assert.equal(await page.locator('.workload-detail-page .segmented-control').count(), 1)
+    } finally {
+      gateValidDetail.release()
+    }
   })
 })
 
 test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs terminating hints, FilterPopover keyboard flow, and Container Namespace facet', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-
     let oldRsCalls = 0
     let ptjCalls = 0
     const containerQueries = []
-    const redirectDetailPayload = {
-      summary: {
-        owner: { apiVersion: 'kubeflow.org/v1', kind: 'PyTorchJob', name: 'qwen-dup', uid: 'ptj-1' },
-        namespace: 'ml-prod',
-        status: 'success',
-        pods: 1,
-        readyPods: 1,
-        pendingPods: 0,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-        nodes: [{ uid: 'uid-n2', name: 'node-2' }],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      redirectUid: 'ptj-1',
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-1'], pendingPods: 0, abnormalPods: 0 }],
-      pods: [{
-        podUid: 'pod-1', name: 'qwen-dup-0', namespace: 'ml-prod', nodeName: 'node-2', nodeUid: 'uid-n2',
-        ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-        containers: [{ name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] }],
-      }],
-      cards: [{
-        deviceId: 'GPU-dup', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'Ascend', model: 'Ascend-910B2',
-        mode: 'template', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192',
-        podUids: ['pod-1'],
-      }],
-    }
-    const ascendMemOnlyPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'ascend-mem-only', uid: 'ascend-mem-only' },
-        namespace: 'npu',
-        status: 'pending',
-        pods: 1,
-        readyPods: 0,
-        pendingPods: 1,
-        abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-ascend-mem'], pendingPods: 1, abnormalPods: 0 }],
-      pods: [{
-        podUid: 'pod-ascend-mem', name: 'ascend-mem-only-0', namespace: 'npu', ready: false, pending: true, status: 'pending',
-        representativeContainer: 'worker', createTime: '2026-12-05T10:00:00Z',
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        scheduling: null,
-        containers: [{
-          name: 'worker', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-          request: { resources: [{ name: 'huawei.com/Ascend910B3-memory', kind: 'memory', value: '16384', unit: 'MiB' }] },
-        }],
-      }],
-      cards: [],
-    }
-    const terminatingUnboundPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'term-unbound', uid: 'term-unbound' },
-        namespace: 'gpu',
-        status: 'terminating',
-        pods: 1,
-        readyPods: 0,
-        pendingPods: 1,
-        abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-term'], pendingPods: 1, abnormalPods: 0 }],
-      pods: [{
-        podUid: 'pod-term', name: 'term-unbound-0', namespace: 'gpu', ready: false, pending: true, status: 'terminating',
-        representativeContainer: 'worker', createTime: '2026-12-05T10:00:00Z',
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        scheduling: null,
-        containers: [{
-          name: 'worker', kind: 'regular', status: 'terminating', allocationState: 'requested_unobserved', detailSupported: false,
-          request: { resources: [{ name: 'nvidia.com/gpu', kind: 'count', value: '1', unit: '' }] },
-        }],
-      }],
-      cards: [],
-    }
-    const amdUnboundPayload = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'amd-unbound', uid: 'amd-unbound' },
-        namespace: 'amd',
-        status: 'pending',
-        pods: 1,
-        readyPods: 0,
-        pendingPods: 1,
-        abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-amd'], pendingPods: 1, abnormalPods: 0 }],
-      pods: [{
-        podUid: 'pod-amd', name: 'amd-unbound-0', namespace: 'amd', ready: false, pending: true, status: 'pending',
-        representativeContainer: 'worker', createTime: '2026-12-05T10:00:00Z',
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        scheduling: null,
-        containers: [{
-          name: 'worker', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false,
-          request: { resources: [{ name: 'amd.com/gpu', kind: 'count', value: '1', unit: '' }] },
-        }],
-      }],
-      cards: [],
-    }
-    const multiCardPayload = {
-      summary: {
-        owner: { apiVersion: 'kubeflow.org/v1', kind: 'PyTorchJob', name: 'qwen-multi', uid: 'ptj-multi' },
-        namespace: 'ml-prod',
-        status: 'success',
-        pods: 2,
-        readyPods: 2,
-        pendingPods: 0,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 2, vgpuCount: 2, computeCores: 100, coresKnown: true, memoryMib: '16384' },
-        nodes: [{ uid: 'uid-n1', name: 'node-1' }, { uid: 'uid-n2', name: 'node-2' }],
-        createTime: '2026-12-05T10:00:00Z',
-      },
-      groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-m1', 'pod-m2'], pendingPods: 0, abnormalPods: 0 }],
+    const redirectDetailPayload = makeRedirectWorkloadDetail({ name: 'qwen-dup' })
+    const makeUnboundPendingDetail = (uid, namespace, resource, status = 'pending') => makeWorkloadDetail({
+      uid,
+      namespace,
+      status,
+      pods: [makePod({
+        podUid: `pod-${uid}`, name: `${uid}-0`, namespace, status, pending: true, ready: false, scheduling: null,
+        containers: [makeContainer({
+          status, allocationState: 'requested_unobserved',
+          request: { resources: [resource] },
+        })],
+      })],
+    })
+    const ascendMemOnlyPayload = makeUnboundPendingDetail('ascend-mem-only', 'npu', { name: 'huawei.com/Ascend910B3-memory', kind: 'memory', value: '16384', unit: 'MiB' })
+    const terminatingUnboundPayload = makeUnboundPendingDetail('term-unbound', 'gpu', { name: 'nvidia.com/gpu', kind: 'count', value: '1', unit: '' }, 'terminating')
+    const amdUnboundPayload = makeUnboundPendingDetail('amd-unbound', 'amd', { name: 'amd.com/gpu', kind: 'count', value: '1', unit: '' })
+    const multiCardPayload = makeWorkloadDetail({
+      uid: 'ptj-multi',
+      name: 'qwen-multi',
+      kind: 'PyTorchJob',
+      namespace: 'ml-prod',
       pods: [
-        {
-          podUid: 'pod-m1', name: 'qwen-multi-0', namespace: 'ml-prod', nodeName: 'node-1', nodeUid: 'uid-n1',
-          ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
-          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-          containers: [{ name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] }],
-        },
-        {
-          podUid: 'pod-m2', name: 'qwen-multi-1', namespace: 'ml-prod', nodeName: 'node-2', nodeUid: 'uid-n2',
-          ready: true, pending: false, status: 'success', representativeContainer: 'trainer',
-          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-          containers: [{ name: 'trainer', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] }],
-        },
+        makePod({ podUid: 'pod-m1', name: 'qwen-multi-0', namespace: 'ml-prod', nodeName: 'node-1', nodeUid: 'uid-n1', containers: [makeContainer({ name: 'trainer', devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] })] }),
+        makePod({ podUid: 'pod-m2', name: 'qwen-multi-1', namespace: 'ml-prod', nodeName: 'node-2', nodeUid: 'uid-n2', containers: [makeContainer({ name: 'trainer', devices: [{ id: 'GPU-dup', allocatedMem: 8192 }] })] }),
       ],
       cards: [
-        {
-          deviceId: 'GPU-dup', nodeUid: 'uid-n1', nodeName: 'node-1', vendor: 'Ascend', model: 'Ascend-910B2',
-          mode: 'template', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192', podUids: ['pod-m1'],
-        },
-        {
-          deviceId: 'GPU-dup', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'Ascend', model: 'Ascend-910B2',
-          mode: 'template', memoryMib: '8192', memoryTotalMib: '65536', cardMemoryMib: '8192', podUids: ['pod-m2'],
-        },
+        makeCard({ deviceId: 'GPU-dup', nodeUid: 'uid-n1', nodeName: 'node-1', vendor: 'Ascend', model: 'Ascend-910B2', mode: 'template', memoryTotalMib: '65536', podUids: ['pod-m1'] }),
+        makeCard({ deviceId: 'GPU-dup', nodeUid: 'uid-n2', nodeName: 'node-2', vendor: 'Ascend', model: 'Ascend-910B2', mode: 'template', memoryTotalMib: '65536', podUids: ['pod-m2'] }),
       ],
-    }
+    })
 
     await page.route('**/api/v1/nodes', (route) => route.fulfill({
       json: {
         list: [
-          { name: 'node-1', uid: 'uid-n1', ip: '10.0.0.1', isSchedulable: true, isReady: true },
-          { name: 'node-2', uid: 'uid-n2', ip: '10.0.0.2', isSchedulable: true, isReady: true },
+          makeNode({ name: 'node-1', uid: 'uid-n1', ip: '10.0.0.1' }),
+          makeNode({ name: 'node-2', uid: 'uid-n2', ip: '10.0.0.2' }),
         ],
       },
     }))
@@ -2109,21 +1488,15 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
       },
     }))
     await page.route(workloadGroupListPattern, (route) => route.fulfill({
-      json: {
-        items: [
-          workloadGroupFixture({
-            uid: 'old-rs-uid',
-            name: 'qwen-dup',
-            namespace: 'ml-prod',
-            nodes: [{ uid: 'uid-n1', name: 'node-1' }, { uid: 'uid-n2', name: 'node-2' }],
-          }),
-        ],
-        total: 1,
-        statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
+      json: makeWorkloadListResponse([
+        workloadGroupFixture({
+          uid: 'old-rs-uid', name: 'qwen-dup', namespace: 'ml-prod',
+          nodes: [{ uid: 'uid-n1', name: 'node-1' }, { uid: 'uid-n2', name: 'node-2' }],
+        }),
+      ], {
         namespaceCounts: { default: 1, stable: 1 },
-        nodeCounts: { 'node-1': 1, 'node-2': 1 },
         deviceCounts: { 'GPU-dup': 1 },
-      },
+      }),
     }))
     await page.route(workloadListPattern, (route) => {
       const url = new URL(route.request().url())
@@ -2132,56 +1505,57 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
       }
       return fulfillWorkloadFixture(route, {
         items: [
-          {
-            name: 'c-stable', appName: 'stable-app', podUid: 'p-stable', namespace: 'stable',
-            nodeName: 'node-1', nodeUid: 'uid-n1', status: 'success',
-            allocatedDevices: 1, allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 8192,
-            type: 'A100', vendor: 'NVIDIA', deviceIds: ['GPU-1'], devices: [{ id: 'GPU-1', allocatedMem: 8192 }],
-          },
-          {
-            name: 'c-work', appName: 'work-app', podUid: 'p-work', namespace: 'work',
-            nodeName: 'node-2', nodeUid: 'uid-n2', status: 'success',
-            allocatedDevices: 1, allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 8192,
-            type: 'A100', vendor: 'NVIDIA', deviceIds: ['GPU-2'], devices: [{ id: 'GPU-2', allocatedMem: 8192 }],
-          },
+          makeContainerRecord({ name: 'c-stable', appName: 'stable-app', podUid: 'p-stable', namespace: 'stable', nodeName: 'node-1', nodeUid: 'uid-n1', type: 'A100', vendor: 'NVIDIA', deviceIds: ['GPU-1'], devices: [{ id: 'GPU-1', allocatedMem: 8192 }] }),
+          makeContainerRecord({ name: 'c-work', appName: 'work-app', podUid: 'p-work', namespace: 'work', nodeName: 'node-2', nodeUid: 'uid-n2', type: 'A100', vendor: 'NVIDIA', deviceIds: ['GPU-2'], devices: [{ id: 'GPU-2', allocatedMem: 8192 }] }),
         ],
         total: 2,
       })
     })
-    await page.route('**/api/v1/workloads/old-rs-uid*', (route) => {
-      oldRsCalls += 1
-      return route.fulfill({ json: redirectDetailPayload })
+    const extraPayloads = {
+      'ptj-multi': multiCardPayload,
+      'ascend-mem-only': ascendMemOnlyPayload,
+      'amd-unbound': amdUnboundPayload,
+      'term-unbound': terminatingUnboundPayload,
+    }
+    await page.route('**/api/v1/workloads/*', (route) => {
+      const uid = new URL(route.request().url()).pathname.split('/').at(-1)
+      if (uid === 'old-rs-uid') {
+        oldRsCalls += 1
+        return route.fulfill({ json: redirectDetailPayload })
+      }
+      if (uid === 'ptj-1') {
+        ptjCalls += 1
+        return route.fulfill({ json: { ...redirectDetailPayload, redirectUid: '' } })
+      }
+      return extraPayloads[uid] ? route.fulfill({ json: extraPayloads[uid] }) : route.continue()
     })
-    await page.route('**/api/v1/workloads/ptj-1*', (route) => {
-      ptjCalls += 1
-      return route.fulfill({ json: { ...redirectDetailPayload, redirectUid: '' } })
-    })
-    await page.route('**/api/v1/workloads/ptj-multi*', (route) => route.fulfill({ json: multiCardPayload }))
-    await page.route('**/api/v1/workloads/ascend-mem-only*', (route) => route.fulfill({ json: ascendMemOnlyPayload }))
-    await page.route('**/api/v1/workloads/amd-unbound*', (route) => route.fulfill({ json: amdUnboundPayload }))
-    await page.route('**/api/v1/workloads/term-unbound*', (route) => route.fulfill({ json: terminatingUnboundPayload }))
 
     // Finding 1: Filtered workload click redirecting old-rs-uid -> ptj-1 preserves GPU selection & inspector with single fetch,
     // and back/revisit to /workloads/old-rs-uid redirects cleanly to ptj-1 (never stuck on old-rs-uid).
-    await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup&nodeName=node-2`, { waitUntil: 'networkidle' })
-    await page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' }).click()
+    await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup&nodeName=node-2`, { waitUntil: 'domcontentloaded' })
+    const qwenLink = page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' })
+    await qwenLink.waitFor()
+    await waitUntil(async() => /nodeUid=uid-n2/.test((await qwenLink.getAttribute('href')) || ''), 'Filtered workload link did not include nodeUid')
+    await qwenLink.click()
     await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1') && url.searchParams.get('deviceId') === 'GPU-dup' && url.searchParams.get('nodeUid') === 'uid-n2')
     await page.locator('.workload-inspector .inspector-section--split').waitFor()
+    await delay(50)
     assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
     assert.equal(oldRsCalls, 1)
     assert.equal(ptjCalls, 0)
 
-    await page.goBack()
+    await page.goBack({ waitUntil: 'domcontentloaded' })
     await page.waitForURL((url) => url.pathname.endsWith('/workloads'))
-    await page.goto(`${target}${basePath}workloads/old-rs-uid?deviceId=GPU-dup&nodeUid=uid-n2`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/old-rs-uid?deviceId=GPU-dup&nodeUid=uid-n2`, { waitUntil: 'domcontentloaded' })
     await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
     await page.locator('.workload-inspector .inspector-section--split').waitFor()
+    await delay(50)
     assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
     assert.equal(oldRsCalls, 2)
     assert.equal(ptjCalls, 0)
 
     // Edge-case 2: Navigating Back on the same mounted WorkloadDetail instance clears stale selection & inspector.
-    await page.goto(`${target}${basePath}workloads/ptj-multi?deviceId=GPU-dup`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/ptj-multi?deviceId=GPU-dup`, { waitUntil: 'domcontentloaded' })
     await page.locator('.topology-canvas').waitFor()
     assert.equal(await page.locator('.gpu-card.is-selected').count(), 0)
     assert.equal(await page.locator('.workload-inspector').count(), 0)
@@ -2205,21 +1579,21 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
     assert.equal(await page.locator('.workload-inspector').count(), 0)
 
     // Finding 2: Memory-only Ascend & active unbound amd.com/gpu pending Pods show scheduling.resourceNames hint; terminating nvidia.com/gpu unbound Pod does NOT.
-    await page.goto(`${target}${basePath}workloads/ascend-mem-only`, { waitUntil: 'networkidle' })
-    await page.locator('.topology-root').click()
+    await page.goto(`${target}${basePath}workloads/ascend-mem-only`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-root', { hasText: 'ascend-mem-only' }).click()
     await page.locator('.workload-inspector .inspector-alert__note').waitFor()
     assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
     await page.locator('.topology-pod', { hasText: 'ascend-mem-only-0' }).click()
     assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
 
-    await page.goto(`${target}${basePath}workloads/amd-unbound`, { waitUntil: 'networkidle' })
-    await page.locator('.topology-root').click()
+    await page.goto(`${target}${basePath}workloads/amd-unbound`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-root', { hasText: 'amd-unbound' }).click()
     await page.locator('.workload-inspector .inspector-alert__note').waitFor()
     assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
     await page.locator('.topology-pod', { hasText: 'amd-unbound-0' }).click()
     assert.match(await page.locator('.workload-inspector .inspector-alert__note').textContent(), /scheduling\.resourceNames/)
 
-    await page.goto(`${target}${basePath}workloads/term-unbound`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/term-unbound`, { waitUntil: 'domcontentloaded' })
     const termPodCard = page.locator('.topology-pod', { hasText: 'term-unbound-0' })
     await termPodCard.waitFor()
     assert.equal((await termPodCard.locator('.topology-pod__sub').textContent()).trim(), 'Terminating')
@@ -2234,7 +1608,8 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
     assert.equal(await page.locator('.workload-inspector .inspector-alert').count(), 0)
 
     // Finding 5 & Edge-case 1: /workloads?view=containers unions namespaceCounts (default, stable) with tableData namespaces (work).
-    await page.goto(`${target}${basePath}workloads?view=containers`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads?view=containers`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.workload-table tbody tr').first().waitFor()
     await page.locator('.workload-filters .filter-popover-trigger').click()
     const wfPopover = page.locator('.filter-popover')
     await wfPopover.waitFor()
@@ -2253,7 +1628,8 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
   // Finding 4: FilterPopover keyboard flow on Accelerators (Enter -> focus inside dialog, Tab cycling past last option stays inside, Esc returns focus, ArrowDown+Enter filters).
   await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } }, async(accelPage) => {
     await mockLocalSearchLists(accelPage)
-    await accelPage.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
+    await accelPage.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
+    await accelPage.locator('.accelerator-table tbody tr').first().waitFor()
     const trigger = accelPage.locator('.table-toolbar .filter-popover-trigger')
     await trigger.focus()
     await accelPage.keyboard.press('Enter')
@@ -2289,11 +1665,11 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
       await accelPage.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
       assert.equal(await accelPage.evaluate(() => Boolean(document.activeElement?.classList?.contains('filter-popover-trigger'))), true)
-      if (gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs))
+      if (gapMs > 0) await delay(gapMs)
       await accelPage.keyboard.press('Enter')
       await dialog.waitFor({ state: 'visible' })
       // Wait beyond TDesign's 200ms transition to ensure focus does not drop to document.body.
-      await new Promise((resolve) => setTimeout(resolve, 260))
+      await delay(260)
       const afterReopen = await accelPage.evaluate(() => ({
         tag: document.activeElement?.tagName,
         isSearch: Boolean(document.activeElement?.classList?.contains('filter-popover__search-input')),
@@ -2312,33 +1688,18 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
   // and quick reopen after selecting a namespace + Esc (0ms / 150ms) must hold focus on the search input.
   await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 800 } }, async(scrollPage) => {
     const manyNamespaces = Array.from({ length: 18 }, (_, i) => `ns-${String(i + 1).padStart(2, '0')}`)
-    await scrollPage.route('**/api/v1/workloads**', (route) => {
-      const url = new URL(route.request().url())
-      if (url.pathname.endsWith('/api/v1/workloads')) {
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            items: manyNamespaces.slice(0, 10).map((ns, i) => ({
-              owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: `app-${i}`, uid: `uid-${i}` },
-              namespace: ns,
-              status: 'success',
-              pods: 1,
-              readyPods: 1,
-              pendingPods: 0,
-              abnormalPods: 0,
-              allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-              nodes: [{ uid: 'node-1', name: 'gpu-node-01' }],
-            })),
-            total: manyNamespaces.length,
-            statusCounts: { all: manyNamespaces.length, success: manyNamespaces.length },
-            namespaceCounts: Object.fromEntries(manyNamespaces.map((ns) => [ns, 1])),
-          }),
-        })
-      }
-      return route.continue()
-    })
-    await scrollPage.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await scrollPage.route(workloadGroupListPattern, (route) => route.fulfill({
+      json: makeWorkloadListResponse(
+        manyNamespaces.slice(0, 10).map((ns, i) => workloadGroupFixture({ uid: `uid-${i}`, name: `app-${i}`, namespace: ns, memoryMib: '8192', computeCores: 50, nodes: [{ uid: 'node-1', name: 'gpu-node-01' }] })),
+        {
+          total: manyNamespaces.length,
+          statusCounts: { all: manyNamespaces.length, success: manyNamespaces.length },
+          namespaceCounts: Object.fromEntries(manyNamespaces.map((ns) => [ns, 1])),
+        },
+      ),
+    }))
+    await scrollPage.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    await scrollPage.locator('.workload-table tbody tr').first().waitFor()
     const trigger = scrollPage.locator('.workload-filters .filter-popover-trigger')
     await trigger.focus()
     await scrollPage.keyboard.press('Enter')
@@ -2388,10 +1749,10 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
     for (const gapMs of [0, 150]) {
       await scrollPage.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
-      if (gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs))
+      if (gapMs > 0) await delay(gapMs)
       await scrollPage.keyboard.press('Enter')
       await dialog.waitFor({ state: 'visible' })
-      await new Promise((resolve) => setTimeout(resolve, 260))
+      await delay(260)
       const afterReopen = await scrollPage.evaluate(() => ({
         tag: document.activeElement?.tagName,
         isSearch: Boolean(document.activeElement?.classList?.contains('filter-popover__search-input')),
@@ -2408,86 +1769,49 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
 test('PR #400 regressions: refresh clears stale pod dimming, navigation closes scheduling drawer, and FilterPopover ignores IME Enter', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-
     let dropSelectedPod = false
-    const makeDetailA = () => ({
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'svc-a', uid: 'dep-a' },
-        namespace: 'prod',
-        status: 'success',
-        pods: dropSelectedPod ? 1 : 2,
-        readyPods: dropSelectedPod ? 1 : 2,
-        pendingPods: 0,
-        abnormalPods: 0,
-        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-        nodes: [{ uid: 'n1', name: 'node-1' }],
-      },
+    const makeDetailA = () => makeWorkloadDetail({
+      uid: 'dep-a',
+      name: 'svc-a',
+      namespace: 'prod',
       groups: [{
-        key: 'rs-a',
-        kind: 'revision',
-        name: 'rs-a',
-        newest: true,
+        key: 'rs-a', kind: 'revision', name: 'rs-a', newest: true,
         podUids: dropSelectedPod ? ['pod-keep'] : ['pod-keep', 'pod-drop'],
       }],
       pods: [
-        {
-          podUid: 'pod-keep', name: 'svc-a-keep', namespace: 'prod', nodeUid: 'n1', nodeName: 'node-1',
-          ready: true, pending: false, status: 'success', representativeContainer: 'app',
-          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '8192' },
-          containers: [{ name: 'app', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-a0', allocatedMem: 8192 }] }],
-        },
-        ...(dropSelectedPod ? [] : [{
-          podUid: 'pod-drop', name: 'svc-a-drop', namespace: 'prod', nodeUid: 'n1', nodeName: 'node-1',
-          ready: true, pending: false, status: 'success', representativeContainer: 'app',
-          allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-          containers: [{ name: 'app', kind: 'regular', status: 'success', allocationState: 'unrequested', detailSupported: false }],
-        }]),
+        makePod({ podUid: 'pod-keep', name: 'svc-a-keep', namespace: 'prod', containers: [makeContainer({ name: 'app', devices: [{ id: 'GPU-a0', allocatedMem: 8192 }] })] }),
+        ...(dropSelectedPod ? [] : [
+          makePod({ podUid: 'pod-drop', name: 'svc-a-drop', namespace: 'prod', containers: [makeContainer({ name: 'app', allocationState: 'unrequested' })] }),
+        ]),
       ],
-      cards: [
-        {
-          deviceId: 'GPU-a0', nodeUid: 'n1', nodeName: 'node-1', vendor: 'NVIDIA', model: 'A100',
-          mode: 'hami-core', memoryMib: '8192', memoryTotalMib: '81920', cardMemoryMib: '8192',
-          otherWorkloadCount: 0, otherWorkloadCountComplete: true, cardMemoryComplete: true, podUids: ['pod-keep'],
-        },
-      ],
+      cards: [makeCard({
+        deviceId: 'GPU-a0', model: 'A100', otherWorkloadCount: 0, otherWorkloadCountComplete: true, cardMemoryComplete: true, podUids: ['pod-keep'],
+      })],
     })
-    const detailB = {
-      summary: {
-        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'svc-b', uid: 'dep-b' },
-        namespace: 'prod',
-        status: 'pending',
-        pods: 1,
-        readyPods: 0,
-        pendingPods: 1,
-        abnormalPods: 0,
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-        nodes: [],
-      },
+    const detailB = makeWorkloadDetail({
+      uid: 'dep-b',
+      name: 'svc-b',
+      namespace: 'prod',
+      status: 'pending',
       groups: [{ key: 'rs-b', kind: 'revision', name: 'rs-b', newest: true, podUids: ['pod-b-pend'], pendingPods: 1 }],
-      pods: [{
-        podUid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod',
-        ready: false, pending: true, status: 'pending', representativeContainer: 'trainer',
-        allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+      pods: [makePod({
+        podUid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod', status: 'pending',
         scheduling: { uid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod', stage: 'unschedulable', schedulerName: 'hami-scheduler' },
-        containers: [{ name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false }],
-      }],
-      cards: [],
-    }
+        containers: [makeContainer({ name: 'trainer', status: 'pending', allocationState: 'requested_unobserved' })],
+      })],
+    })
 
     await page.route(workloadGroupListPattern, (route) => route.fulfill({
-      json: {
-        items: [
-          workloadGroupFixture({ uid: 'dep-a', name: 'svc-a', namespace: 'prod' }),
-          workloadGroupFixture({ uid: 'dep-b', name: 'svc-b', namespace: 'prod', status: 'pending' }),
-        ],
-        total: 2,
-        statusCounts: { all: 2, success: 1, pending: 1, waiting: 0, abnormal: 0, closed: 0 },
+      json: makeWorkloadListResponse([
+        workloadGroupFixture({ uid: 'dep-a', name: 'svc-a', namespace: 'prod' }),
+        workloadGroupFixture({ uid: 'dep-b', name: 'svc-b', namespace: 'prod', status: 'pending' }),
+      ], {
         namespaceCounts: { prod: 2, staging: 1 },
         nodeCounts: { 'node-1': 1 },
         deviceCounts: { 'GPU-a0': 1 },
         namespaceAllocations: [{ namespace: 'prod', workloads: 2, memoryMib: '8192', computeCores: 50, coresKnown: true }],
         clusterCapacity: { memoryMib: '81920', computeCores: 100 },
-      },
+      }),
     }))
     await page.route('**/api/v1/workloads/dep-a*', (route) => route.fulfill({ json: makeDetailA() }))
     await page.route('**/api/v1/workloads/dep-b*', (route) => route.fulfill({ json: detailB }))
@@ -2504,7 +1828,8 @@ test('PR #400 regressions: refresh clears stale pod dimming, navigation closes s
     }))
 
     // 1. IME composition Enter inside FilterPopover must NOT select an option; regular Enter must.
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.workload-table tbody tr').first().waitFor()
     await page.locator('.workload-filters .filter-popover-trigger').click()
     const popover = page.locator('[role="dialog"].filter-popover')
     await popover.waitFor({ state: 'visible' })
@@ -2523,7 +1848,7 @@ test('PR #400 regressions: refresh clears stale pod dimming, navigation closes s
     await page.keyboard.press('Escape')
 
     // 2. Refresh removing selected Pod must clear topology dimming (no stale selectedId dimming).
-    await page.goto(`${target}${basePath}workloads/dep-a`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/dep-a`, { waitUntil: 'domcontentloaded' })
     await page.locator('.topology-pod', { hasText: 'svc-a-drop' }).click()
     await page.locator('.workload-inspector').waitFor()
     assert.ok(await page.locator('.topology-canvas .is-dimmed').count() > 0)
@@ -2558,98 +1883,49 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     const migId = 'GPU-781e12ad-6cd5-529a-b977-fb6f0617301f'
     const migNodeUid = 'fec7cf6b-dea1-4fd7-9fcb-0edbed919b54'
     const hcuNodeUid = '798aeaab-f396-42e5-91a6-417bfb94cf92'
-    const migPlusHcu = {
-      name: 'worker-0',
-      appName: 'mig-plus-hcu',
-      podUid: '35c7fb8e-e8ed-4259-8fbc-ec6ee723eaab',
-      namespace: 'lab-l0',
-      nodeName: 'nvidia-a100-mig-bad-000',
-      nodeUid: migNodeUid,
-      status: 'success',
-      type: 'NVIDIA',
-      vendor: '',
-      allocatedDevices: 2,
-      allocatedCores: 34,
-      allocatedCoresKnown: true,
-      allocatedMem: 14336,
-      allocationShape: '',
-      deviceIds: [hcuId, migId],
-      images: ['registry.k8s.io/pause:3.10'],
-      createTime: '2026-10-26T00:47:22+08:00',
+    const dupId = 'GPU-dup-container'
+    const wrongNodeId = 'HCU-other-node-200'
+    const delayedNodeUid = 'uid-node-lag'
+    const delayedNodeName = 'node-watch-lag'
+
+    const migPlusHcu = makeContainerRecord({
+      name: 'worker-0', appName: 'mig-plus-hcu', podUid: '35c7fb8e-e8ed-4259-8fbc-ec6ee723eaab', namespace: 'lab-l0',
+      nodeName: 'nvidia-a100-mig-bad-000', nodeUid: migNodeUid, type: 'NVIDIA', vendor: '',
+      allocatedCores: 34, allocatedMem: 14336, allocationShape: '', deviceIds: [hcuId, migId],
+      images: ['registry.k8s.io/pause:3.10'], createTime: '2026-10-26T00:47:22+08:00',
       devices: [
         { id: hcuId, type: 'HCU-K100_AI', allocatedCores: 20, allocatedCoresKnown: true, allocatedMem: 4096, allocationShape: '', template: '' },
         { id: migId, type: 'NVIDIA', allocatedCores: 14, allocatedCoresKnown: true, allocatedMem: 10240, allocationShape: 'mig', template: '1g.10gb', migStart: 0, migSize: 1 },
       ],
       owner: { apiVersion: 'v1', kind: 'Pod', name: 'mig-plus-hcu', uid: '35c7fb8e-e8ed-4259-8fbc-ec6ee723eaab' },
-    }
-    const hcuShare = {
-      name: 'worker-0',
-      appName: 'hcu-share',
-      podUid: '3843a101-0c7d-4d7f-a15a-5f52a59f9a66',
-      namespace: 'lab-team-a',
-      nodeName: 'hygon-k100-000',
-      nodeUid: hcuNodeUid,
-      status: 'success',
-      type: 'HCU',
-      vendor: 'HCU',
-      allocatedDevices: 1,
-      allocatedCores: 25,
-      allocatedCoresKnown: true,
-      allocatedMem: 8192,
-      allocationShape: '',
-      deviceIds: [hcuId],
-      images: ['registry.k8s.io/pause:3.10'],
-      createTime: '2026-09-17T23:45:31+08:00',
-      devices: [
-        { id: hcuId, type: 'HCU', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: '', template: '' },
-      ],
+    })
+    const hcuShare = makeContainerRecord({
+      name: 'worker-0', appName: 'hcu-share', podUid: '3843a101-0c7d-4d7f-a15a-5f52a59f9a66', namespace: 'lab-team-a',
+      nodeName: 'hygon-k100-000', nodeUid: hcuNodeUid, type: 'HCU', vendor: 'HCU',
+      allocatedCores: 25, allocatedMem: 8192, allocationShape: '', deviceIds: [hcuId],
+      images: ['registry.k8s.io/pause:3.10'], createTime: '2026-09-17T23:45:31+08:00',
+      devices: [{ id: hcuId, type: 'HCU', allocatedCores: 25, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: '', template: '' }],
       owner: { apiVersion: 'v1', kind: 'Pod', name: 'hcu-share', uid: '3843a101-0c7d-4d7f-a15a-5f52a59f9a66' },
-    }
-
-    const dupId = 'GPU-dup-container'
-    const wrongNodeId = 'HCU-other-node-200'
-    const delayedNodeUid = 'uid-node-lag'
-    const delayedNodeName = 'node-watch-lag'
-    const delayedNodeContainer = {
-      name: 'worker-0',
-      appName: 'lagging-node-pod',
-      podUid: 'pod-node-lag',
-      namespace: 'lab-l0',
-      nodeName: delayedNodeName,
-      nodeUid: '',
-      status: 'success',
-      type: 'NVIDIA',
-      vendor: '',
-      allocatedDevices: 2,
-      allocatedCores: 70,
-      allocatedCoresKnown: true,
-      allocatedMem: 12288,
-      allocationShape: '',
-      deviceIds: [dupId, wrongNodeId],
-      images: ['registry.k8s.io/pause:3.10'],
-      createTime: '2026-10-26T00:47:22+08:00',
+    })
+    const delayedNodeContainer = makeContainerRecord({
+      name: 'worker-0', appName: 'lagging-node-pod', podUid: 'pod-node-lag', namespace: 'lab-l0',
+      nodeName: delayedNodeName, nodeUid: '', type: 'NVIDIA', vendor: '',
+      allocatedCores: 70, allocatedMem: 12288, allocationShape: '', deviceIds: [dupId, wrongNodeId],
+      images: ['registry.k8s.io/pause:3.10'], createTime: '2026-10-26T00:47:22+08:00',
       devices: [
         { id: dupId, type: 'NVIDIA', allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft', template: '' },
         { id: wrongNodeId, type: 'HCU-K100_AI', allocatedCores: 20, allocatedCoresKnown: true, allocatedMem: 4096, allocationShape: '', template: '' },
       ],
       owner: { apiVersion: 'v1', kind: 'Pod', name: 'lagging-node-pod', uid: 'pod-node-lag' },
-    }
+    })
 
-    let releaseDevices
-    const gateDevices = new Promise((resolve) => { releaseDevices = resolve })
-    let releaseDeviceLookup
-    const gateDeviceLookup = new Promise((resolve) => { releaseDeviceLookup = resolve })
-    let releaseLagNodes
-    const gateLagNodes = new Promise((resolve) => { releaseLagNodes = resolve })
+    const gateDevices = createGate()
+    const gateDeviceLookup = createGate()
+    const gateLagNodes = createGate()
     const dupContainerQueries = []
     await page.route('**/api/v1/nodes', async(route) => {
-      await gateLagNodes
-      return route.fulfill({
-        json: {
-          list: [{ uid: delayedNodeUid, name: delayedNodeName, ip: '10.0.0.9' }],
-          total: 1,
-        },
-      })
+      await gateLagNodes.promise
+      return route.fulfill({ json: { list: [{ uid: delayedNodeUid, name: delayedNodeName, ip: '10.0.0.9' }], total: 1 } })
     })
     await page.route('**/api/v1/containers/*/*', (route) => {
       const pathname = new URL(route.request().url()).pathname
@@ -2659,7 +1935,7 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       return route.continue()
     })
     await page.route('**/api/v1/devices', async(route) => {
-      await gateDevices
+      await gateDevices.promise
       return route.fulfill({
         json: {
           list: [
@@ -2674,25 +1950,13 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       const id = params.get('id')
       const nodeUid = params.get('node_uid') || ''
       if (id === migId || (id === hcuId && nodeUid === migNodeUid)) {
-        await gateDeviceLookup
+        await gateDeviceLookup.promise
       }
       if (id === migId) {
         return route.fulfill({
           json: {
-            uuid: migId,
-            nodeUid: migNodeUid,
-            nodeName: 'nvidia-a100-mig-bad-000',
-            type: 'NVIDIA-A100-SXM4-80GB',
-            vendor: 'NVIDIA',
-            mode: 'mig',
-            health: false,
-            vgpuUsed: 1,
-            vgpuTotal: 7,
-            coreUsed: 14,
-            coreTotal: 100,
-            coreUsedKnown: true,
-            memoryUsed: 10240,
-            memoryTotal: 81920,
+            uuid: migId, nodeUid: migNodeUid, nodeName: 'nvidia-a100-mig-bad-000', type: 'NVIDIA-A100-SXM4-80GB', vendor: 'NVIDIA',
+            mode: 'mig', health: false, vgpuUsed: 1, vgpuTotal: 7, coreUsed: 14, coreTotal: 100, coreUsedKnown: true, memoryUsed: 10240, memoryTotal: 81920,
             migProfiles: [{ name: '1g.10gb', memoryMb: 10240, sliceCount: 1, core: 14, placements: [{ start: 0, size: 1 }, { start: 1, size: 1 }] }],
           },
         })
@@ -2700,80 +1964,35 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       if (id === hcuId && nodeUid === hcuNodeUid) {
         return route.fulfill({
           json: {
-            uuid: hcuId,
-            nodeUid: hcuNodeUid,
-            nodeName: 'hygon-k100-000',
-            type: 'HCU-K100_AI',
-            vendor: 'HCU',
-            mode: '',
-            health: false,
-            vgpuUsed: 1,
-            vgpuTotal: 4,
-            coreUsed: 25,
-            coreTotal: 100,
-            coreUsedKnown: true,
-            memoryUsed: 8192,
-            memoryTotal: 65536,
+            uuid: hcuId, nodeUid: hcuNodeUid, nodeName: 'hygon-k100-000', type: 'HCU-K100_AI', vendor: 'HCU',
+            mode: '', health: false, vgpuUsed: 1, vgpuTotal: 4, coreUsed: 25, coreTotal: 100, coreUsedKnown: true, memoryUsed: 8192, memoryTotal: 65536,
           },
         })
       }
       if (id === hcuId && nodeUid === migNodeUid) {
-        return route.fulfill({
-          status: 404,
-          json: { code: 404, reason: 'RESOURCE_GPU_NOT_FOUND', message: 'Accelerator device was not found' },
-        })
+        return route.fulfill({ status: 404, json: { code: 404, reason: 'RESOURCE_GPU_NOT_FOUND', message: 'Accelerator device was not found' } })
       }
       if (id === wrongNodeId) {
         if (!nodeUid) {
           // Sole global match lives on another node; container detail must reject it by nodeName.
           return route.fulfill({
             json: {
-              uuid: wrongNodeId,
-              nodeUid: 'uid-other-node',
-              nodeName: 'other-node',
-              type: 'HCU-WRONG-NODE',
-              vendor: 'HCU',
-              mode: '',
-              health: true,
-              vgpuUsed: 1,
-              vgpuTotal: 4,
-              coreUsed: 20,
-              coreTotal: 100,
-              coreUsedKnown: true,
-              memoryUsed: 4096,
-              memoryTotal: 65536,
+              uuid: wrongNodeId, nodeUid: 'uid-other-node', nodeName: 'other-node', type: 'HCU-WRONG-NODE', vendor: 'HCU',
+              mode: '', health: true, vgpuUsed: 1, vgpuTotal: 4, coreUsed: 20, coreTotal: 100, coreUsedKnown: true, memoryUsed: 4096, memoryTotal: 65536,
             },
           })
         }
-        return route.fulfill({
-          status: 404,
-          json: { code: 404, reason: 'RESOURCE_GPU_NOT_FOUND', message: 'Accelerator device was not found' },
-        })
+        return route.fulfill({ status: 404, json: { code: 404, reason: 'RESOURCE_GPU_NOT_FOUND', message: 'Accelerator device was not found' } })
       }
       if (id === dupId) {
         if (!nodeUid) {
-          return route.fulfill({
-            status: 409,
-            json: { code: 409, reason: 'AMBIGUOUS_DEVICE_ID', message: 'Multiple devices share this ID' },
-          })
+          return route.fulfill({ status: 409, json: { code: 409, reason: 'AMBIGUOUS_DEVICE_ID', message: 'Multiple devices share this ID' } })
         }
         if (nodeUid === delayedNodeUid) {
           return route.fulfill({
             json: {
-              uuid: dupId,
-              nodeUid: delayedNodeUid,
-              nodeName: delayedNodeName,
-              type: 'NVIDIA-H100-80GB',
-              vendor: 'NVIDIA',
-              mode: 'hami-core',
-              health: true,
-              vgpuUsed: 1,
-              vgpuTotal: 4,
-              coreUsed: 50,
-              coreTotal: 100,
-              coreUsedKnown: true,
-              memoryUsed: 8192,
-              memoryTotal: 81920,
+              uuid: dupId, nodeUid: delayedNodeUid, nodeName: delayedNodeName, type: 'NVIDIA-H100-80GB', vendor: 'NVIDIA',
+              mode: 'hami-core', health: true, vgpuUsed: 1, vgpuTotal: 4, coreUsed: 50, coreTotal: 100, coreUsedKnown: true, memoryUsed: 8192, memoryTotal: 81920,
             },
           })
         }
@@ -2800,10 +2019,7 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       }
       if (deviceId === dupId) {
         dupContainerQueries.push({ nodeUid: nodeUid || '', nodeName: nodeName || '' })
-        return fulfillWorkloadFixture(route, {
-          items: [{ ...delayedNodeContainer, nodeUid: delayedNodeUid }],
-          total: 1,
-        })
+        return fulfillWorkloadFixture(route, { items: [{ ...delayedNodeContainer, nodeUid: delayedNodeUid }], total: 1 })
       }
       if (deviceId === wrongNodeId) {
         return fulfillWorkloadFixture(route, { items: [], total: 0 })
@@ -2828,7 +2044,7 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       assert.doesNotMatch(await page.locator('.workload-overview').textContent(), /7 GiB/)
 
       // Release /api/v1/devices and confirm node-scoped model enrichment without clipping at 1280px.
-      releaseDevices()
+      gateDevices.release()
       await waitUntil(async() => (await readModels()).includes('NVIDIA-A100-SXM4-80GB × 1'), 'Expected NVIDIA device model to enrich after inventory loads')
       assert.deepEqual(await readModels(), ['HCU-K100_AI × 1', 'NVIDIA-A100-SXM4-80GB × 1'])
       const modelsClipped = await page.locator('.gpu-model-container').evaluate((el) => el.scrollWidth > el.clientWidth + 1)
@@ -2859,7 +2075,7 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       assert.equal(await popup.locator('span.node-link-container--plain').count(), 2)
 
       // Release /api/v1/device lookups: registered MIG card upgrades reactively to a real RouterLink while confirmed-404 HCU stays plain text.
-      releaseDeviceLookup()
+      gateDeviceLookup.release()
       const migLink = popup.locator('a.node-link-container').first()
       await migLink.waitFor({ state: 'visible' })
       assert.equal(await popup.locator('a.node-link-container').count(), 1, 'Only node-confirmed accelerators should render links')
@@ -2964,26 +2180,22 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
         assert.equal(check.cardOverflow, false, `${label}: memory card overflowed: ${JSON.stringify(check)}`)
       }
 
-      const waitForSidebar = () => page.locator('.page-aside').evaluate(async(element) => {
-        await Promise.all(element.getAnimations().map((animation) => animation.finished))
-        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-      })
       await page.setViewportSize({ width: 720, height: 800 })
-      await waitForSidebar()
+      await waitForSidebar(page)
       await assertOverviewCardsReadable('EN 720px expanded')
       await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click()
       await page.setViewportSize({ width: 390, height: 800 })
-      await waitForSidebar()
+      await waitForSidebar(page)
       await assertOverviewCardsReadable('EN 390px collapsed')
       await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click()
       await page.setViewportSize({ width: 720, height: 800 })
-      await waitForSidebar()
+      await waitForSidebar(page)
       await page.getByRole('button', { name: '中文', exact: true }).click()
       await page.locator('html[lang="zh-CN"]').waitFor()
       assert.equal((await memoryCard.locator('.row-card-sub-title').textContent()).trim(), '总显存')
       await assertOverviewCardsReadable('ZH 720px expanded')
       await page.setViewportSize({ width: 1280, height: 800 })
-      await waitForSidebar()
+      await waitForSidebar(page)
 
       // Navigate via Space -> Tab -> Enter to a real ready accelerator detail page.
       await trigger.focus()
@@ -2997,7 +2209,7 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       // Registered empty-mode single-card container (hcu-share) preserves Single-card Memory and shows occupancy without a fake chart or false Abnormal badge.
       await page.getByRole('button', { name: 'English', exact: true }).click()
       await page.locator('html[lang="en"]').waitFor()
-      await page.goto(`${target}${basePath}workloads/${hcuShare.podUid}/containers/${hcuShare.name}`, { waitUntil: 'networkidle' })
+      await page.goto(`${target}${basePath}workloads/${hcuShare.podUid}/containers/${hcuShare.name}`, { waitUntil: 'domcontentloaded' })
       await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
       assert.equal((await memoryCard.locator('.row-card-title').textContent()).trim(), '8 GiB')
       assert.equal((await memoryCard.locator('.row-card-sub-title').textContent()).trim(), 'Single-card Memory')
@@ -3019,16 +2231,16 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       assert.doesNotMatch(await wrongNodeSplit.textContent(), /64 GiB|HCU-WRONG-NODE/, 'Wrong-node 200 response must not adopt another node capacity or model')
       assert.match(await wrongNodeSplit.textContent(), /Device memory unknown/)
       assert.equal(await wrongNodeSplit.locator('.split-row.is-current').count(), 1)
-      releaseLagNodes()
+      gateLagNodes.release()
       const resolvedDupSplit = page.locator('.workload-split .device-split[aria-busy="false"]').filter({ hasText: dupId })
       await waitUntil(async() => (await resolvedDupSplit.locator('.split-row.is-current').count()) === 1, 'Expected split card to recover once listNodes resolves nodeUid')
       assert.ok(dupContainerQueries.some((q) => q.nodeUid === delayedNodeUid && !q.nodeName), 'Expected retry holder query to scope by resolved nodeUid')
       assert.equal(await resolvedDupSplit.locator(`a.device-split__uuid[href="${basePath}accelerators/${dupId}?nodeUid=${delayedNodeUid}"]`).count(), 1)
       assert.equal(await wrongNodeSplit.locator('a.device-split__uuid').count(), 0)
     } finally {
-      releaseDevices?.()
-      releaseDeviceLookup?.()
-      releaseLagNodes?.()
+      gateDevices.release()
+      gateDeviceLookup.release()
+      gateLagNodes.release()
     }
   })
 })

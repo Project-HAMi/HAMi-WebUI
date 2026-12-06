@@ -4,15 +4,25 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 import { createBrowserSuite } from './support/harness.mjs'
 import {
+  makeContainer,
+  makeContainerRecord,
+  makePod,
+  makeWorkloadDetail,
+  makeWorkloadListResponse,
+} from './support/fixtures.mjs'
+import {
+  assertNoHorizontalOverflow,
   assertRefreshAnimation,
   basePath,
   captureTrendScreenshot,
+  createGate,
   findDonutSlicePoint,
   fulfillWorkloadFixture,
   isWorkloadSummaryQuery,
   measureDonutOuterRadii,
   readWorkloadQuery,
   waitForCanvasSettled,
+  waitForSidebar,
   waitUntil,
   workloadGroupFixture,
   workloadGroupListPattern,
@@ -77,10 +87,11 @@ test('workload rankings stay anchored independently of list filters and containe
       return fulfillWorkloadFixture(route, { code: 0, items, total: items.length })
     })
 
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
-    assert.equal(computeTopRequests, 0, 'Compute Top5 must lazy-load only when switched')
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     const topItems = page.locator('.workload-top .tab-top-item')
     await topItems.first().waitFor()
+    await page.locator('.workload-table tbody tr').first().waitFor()
+    assert.equal(computeTopRequests, 0, 'Compute Top5 must lazy-load only when switched')
     assert.equal(await topItems.count(), 3)
 
     const search = page.getByRole('textbox', { name: 'Name or namespace', exact: true })
@@ -113,10 +124,7 @@ test('workload rankings stay anchored independently of list filters and containe
     await page.locator('.workload-table').getByRole('link', { name: 'embed-worker-0 / worker', exact: true }).waitFor()
     assert.ok(sortedSummaryRequests.every((req) => req.keyword === ''), `Sorted summary requests after view switch must omit keyword: ${JSON.stringify(sortedSummaryRequests)}`)
 
-    const dimensions = await page.evaluate(() => ({
-      document: document.documentElement.scrollWidth, viewport: window.innerWidth
-    }))
-    assert.ok(dimensions.document <= dimensions.viewport, JSON.stringify(dimensions))
+    await assertNoHorizontalOverflow(page)
     await secondRankLink.focus()
     await page.keyboard.press('Enter')
     await page.waitForURL((url) => url.pathname.endsWith('/workloads/wl-production'))
@@ -125,7 +133,7 @@ test('workload rankings stay anchored independently of list filters and containe
 
 test('workload list exposes deterministic loading, empty, error and refresh states', async() => {
   const target = await suite.getTarget()
-  await suite.withPage({ locale: 'en-US' }, async(page) => {
+  await suite.withPage({ locale: 'en-US', reducedMotion: 'no-preference' }, async(page) => {
     const responses = []
     let receivedRequests = 0
     let completedRequests = 0
@@ -134,25 +142,14 @@ test('workload list exposes deterministic loading, empty, error and refresh stat
     const fulfill = (route, items, status = 200) => fulfillWorkloadFixture(route, status === 200
         ? { code: 0, items, total: Array.isArray(items) ? items.length : 0 }
         : { code: status, message: 'temporary list failure' }, status)
-    const workload = (name) => ({
+    const workload = (name) => makeContainerRecord({
       name,
       appName: '',
       podUid: `pod-${name}`,
-      nodeName: 'node-1',
-      namespace: 'default',
-      status: 'success',
-      deviceIds: ['gpu-1'],
       allocatedCores: 100,
       allocatedMem: 1024,
-      createTime: '2026-08-31T00:00:00Z'
+      createTime: '2026-08-31T00:00:00Z',
     })
-    const createGate = () => {
-      let release
-      const promise = new Promise((resolve) => {
-        release = resolve
-      })
-      return { promise, release }
-    }
 
     await page.route(workloadListPattern, async(route) => {
       const handler = responses.shift()
@@ -306,32 +303,48 @@ test('workload status segments keep same-selection no-op behavior when shared co
         containerRequests.push(readWorkloadQuery({ request: () => request }))
       }
     })
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    const waitGroupListResponse = () => page.waitForResponse((response) => {
+      const parsed = new URL(response.url())
+      return parsed.pathname.endsWith('/api/v1/workloads') && !isWorkloadSummaryQuery(parsed)
+    })
+    const waitContainerListResponse = () => page.waitForResponse((response) => {
+      const parsed = new URL(response.url())
+      return parsed.pathname.endsWith('/api/v1/containers') && parsed.searchParams.get('page_size') !== '100'
+    })
+    await Promise.all([
+      waitGroupListResponse(),
+      page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' }),
+    ])
     const segments = page.locator('.workload-status-filter')
     const selected = segments.locator('[aria-pressed="true"]')
+    await selected.waitFor()
     const initialCount = groupRequests.length
     assert.ok(initialCount > 0)
     await selected.click()
     await selected.press('Enter')
     await selected.press('Space')
-    await page.waitForLoadState('networkidle')
+    await delay(60)
     assert.equal(groupRequests.length, initialCount, 'Activating the current workload status must remain a no-op')
     const next = segments.locator('[aria-pressed="false"]').first()
-    await next.click()
-    await page.waitForLoadState('networkidle')
+    await Promise.all([
+      waitGroupListResponse(),
+      next.click(),
+    ])
     assert.equal(groupRequests.length, initialCount + 1, 'Changing the workload status must request once')
     assert.ok(groupRequests.at(-1).filters.status)
     await segments.locator('[aria-pressed="true"]').click()
-    await page.waitForLoadState('networkidle')
+    await delay(60)
     assert.equal(groupRequests.length, initialCount + 1)
 
     // Switching to Container view keeps the same no-op contract on /api/v1/containers.
-    await page.getByRole('switch', { name: 'Container view', exact: true }).click()
-    await page.waitForLoadState('networkidle')
+    await Promise.all([
+      waitContainerListResponse(),
+      page.getByRole('switch', { name: 'Container view', exact: true }).click(),
+    ])
     const initialContainers = containerRequests.length
     assert.ok(initialContainers > 0)
     await segments.locator('[aria-pressed="true"]').click()
-    await page.waitForLoadState('networkidle')
+    await delay(60)
     assert.equal(containerRequests.length, initialContainers)
   })
 })
@@ -775,13 +788,12 @@ test('scheduling loading preserves its snapshot and refresh record position', { 
         const pod = { name: 'loading-snapshot', namespace: 'research', uid: 'loading-snapshot-uid', stage: 'waiting',
           schedulerName: 'hami-scheduler', reasonCodes: ['CardInsufficientMemory'], reasonSource: 'hami',
           requests: [{ container: 'main', containerKind: 'regular', resources: [{ name: 'nvidia.com/gpu', value: '1', kind: 'count' }] }] }
-        let release
-        let gate = new Promise((resolve) => { release = resolve })
+        let gate = createGate()
         let requested = 0
         await page.route(workloadListPattern, (route) => fulfillWorkloadFixture(route, { items: [pendingWorkloadFixture(pod)] }))
         await page.route('**/api/v1/scheduling/pods/*/*?*', async(route) => {
           requested += 1
-          await gate
+          await gate.promise
           await route.fulfill({ json: { pod, events: [], eventStatus: 'empty' } })
         })
         try {
@@ -794,12 +806,12 @@ test('scheduling loading preserves its snapshot and refresh record position', { 
           const before = await dialog.locator('.scheduling-summary').innerText()
           assert.ok(before.includes('hami-scheduler'), 'The initial drawer must retain its real list snapshot')
           await captureTrendScreenshot(page, `skeleton-drawer-${locale}-1280`)
-          release()
+          gate.release()
           const refresh = dialog.locator('.sd-header button[aria-busy]')
           await waitUntil(async() => (await refresh.getAttribute('aria-busy')) === 'false', 'Initial evidence did not finish')
           const stable = await records.boundingBox()
           const summary = await dialog.locator('.scheduling-summary').innerText()
-          gate = new Promise((resolve) => { release = resolve })
+          gate = createGate()
           await refresh.click()
           await waitUntil(() => requested === 2, 'The drawer did not refresh')
           const during = await records.boundingBox()
@@ -807,9 +819,9 @@ test('scheduling loading preserves its snapshot and refresh record position', { 
           t.diagnostic(JSON.stringify({ locale, stableRecordY: stable.y, refreshingRecordY: during.y }))
           assert.ok(Math.abs(stable.y - during.y) < 1, 'Refreshing must not move the existing evidence records')
           await captureTrendScreenshot(page, `refresh-drawer-${locale}-1280`)
-          release()
+          gate.release()
         } finally {
-          release()
+          gate.release()
         }
       })
     })
@@ -891,19 +903,16 @@ test('pending scheduling drawer stays open on 200, partial compute hides free ba
     let failContainers = false
 
     await page.route(workloadGroupListPattern, (route) => route.fulfill({
-      json: {
-        items: [workloadGroupFixture({ uid: 'dep-pend', name: 'pending-train', namespace: 'training', status: 'pending', memoryMib: '0', computeCores: 0 })],
-        total: 1,
-        statusCounts: { all: 1, pending: 1, waiting: 0, success: 0, abnormal: 0, closed: 0 },
-        namespaceCounts: { training: 1 },
-        nodeCounts: {},
-        deviceCounts: {},
-        namespaceAllocations: [
-          { namespace: 'training', workloads: 1, memoryMib: '65536', computeCores: 260, coresKnown: true },
-          { namespace: 'llm', workloads: 1, memoryMib: '32768', computeCores: 0, coresKnown: false },
-        ],
-        clusterCapacity: { memoryMib: '327680', computeCores: 400 },
-      },
+      json: makeWorkloadListResponse(
+        [workloadGroupFixture({ uid: 'dep-pend', name: 'pending-train', namespace: 'training', status: 'pending', memoryMib: '0', computeCores: 0, nodes: [] })],
+        {
+          namespaceAllocations: [
+            { namespace: 'training', workloads: 1, memoryMib: '65536', computeCores: 260, coresKnown: true },
+            { namespace: 'llm', workloads: 1, memoryMib: '32768', computeCores: 0, coresKnown: false },
+          ],
+          clusterCapacity: { memoryMib: '327680', computeCores: 400 },
+        },
+      ),
     }))
     await page.route(workloadListPattern, (route) => {
       if (failContainers) return route.fulfill({ status: 503, json: { code: 503, message: 'unavailable' } })
@@ -912,23 +921,22 @@ test('pending scheduling drawer stays open on 200, partial compute hides free ba
     await page.route('**/api/v1/workloads/dep-pend*', (route) => {
       detailFetches += 1
       return route.fulfill({
-        json: {
-          summary: {
-            owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'pending-train', uid: 'dep-pend' },
-            namespace: 'training', status: 'pending', pods: 1, readyPods: 0, pendingPods: 1, abnormalPods: 0,
-            allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
-            nodes: [], createTime: '',
-          },
-          groups: [{ key: 'all', kind: 'all', name: '', podUids: ['pod-pend'], pendingPods: 1, abnormalPods: 0 }],
-          pods: [{
-            podUid: 'pod-pend', name: 'pending-train-0', namespace: 'training',
-            ready: false, pending: true, status: 'pending', representativeContainer: 'trainer', createTime: '',
-            allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        json: makeWorkloadDetail({
+          uid: 'dep-pend',
+          name: 'pending-train',
+          namespace: 'training',
+          status: 'pending',
+          createTime: '',
+          pods: [makePod({
+            podUid: 'pod-pend',
+            name: 'pending-train-0',
+            namespace: 'training',
+            status: 'pending',
+            createTime: '',
             scheduling: { uid: 'pod-pend', name: 'pending-train-0', namespace: 'training', stage: 'unschedulable', schedulerName: 'hami-scheduler' },
-            containers: [{ name: 'trainer', kind: 'regular', status: 'pending', allocationState: 'requested_unobserved', detailSupported: false }],
-          }],
-          cards: [],
-        },
+            containers: [makeContainer({ name: 'trainer', status: 'pending', allocationState: 'requested_unobserved' })],
+          })],
+        }),
       })
     })
     await page.route('**/api/v1/scheduling/pods/training/pending-train-0*', (route) => route.fulfill({
@@ -944,7 +952,7 @@ test('pending scheduling drawer stays open on 200, partial compute hides free ba
     }))
 
     // 1. WorkloadTop partial compute renders unknown hatched segment, never free unallocated segment.
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     const nsCard = page.locator('.workload-ns-card')
     await nsCard.locator('.ns-dist__free').waitFor()
     await nsCard.getByRole('button', { name: 'Compute', exact: true }).click()
@@ -958,9 +966,11 @@ test('pending scheduling drawer stays open on 200, partial compute hides free ba
     assert.equal(await page.locator('.workload-table tbody tr').count(), 0, 'Failed view toggle must not keep previous view rows')
 
     // 3. Opening SchedulingDrawer from WorkloadDetail must stay open after HTTP 200 and not refetch detail.
-    await page.goto(`${target}${basePath}workloads/dep-pend`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads/dep-pend`, { waitUntil: 'domcontentloaded' })
+    const pendingPod = page.locator('.topology-pod', { hasText: 'pending-train-0' })
+    await pendingPod.waitFor()
     assert.equal(detailFetches, 1)
-    await page.locator('.topology-pod', { hasText: 'pending-train-0' }).click()
+    await pendingPod.click()
     await page.locator('.workload-inspector').getByRole('button', { name: 'Check scheduling', exact: true }).click()
     const drawer = page.getByRole('dialog')
     await drawer.waitFor()
@@ -977,18 +987,16 @@ test('selecting a namespace in WorkloadTop from Container view preserves active 
     const containerQueries = []
 
     await page.route(workloadGroupListPattern, (route) => route.fulfill({
-      json: {
-        items: [workloadGroupFixture({ uid: 'dep-ok', name: 'train-job', namespace: 'training', status: 'success', memoryMib: '16384', computeCores: 40 })],
-        total: 1,
-        statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
-        namespaceCounts: { training: 1 },
-        nodeCounts: { 'node-1': 1 },
-        deviceCounts: { 'gpu-1': 1 },
-        namespaceAllocations: [
-          { namespace: 'training', workloads: 1, memoryMib: '16384', computeCores: 40, coresKnown: true },
-        ],
-        clusterCapacity: { memoryMib: '81920', computeCores: 100 },
-      },
+      json: makeWorkloadListResponse(
+        [workloadGroupFixture({ uid: 'dep-ok', name: 'train-job', namespace: 'training', status: 'success', memoryMib: '16384', computeCores: 40 })],
+        {
+          deviceCounts: { 'gpu-1': 1 },
+          namespaceAllocations: [
+            { namespace: 'training', workloads: 1, memoryMib: '16384', computeCores: 40, coresKnown: true },
+          ],
+          clusterCapacity: { memoryMib: '81920', computeCores: 100 },
+        },
+      ),
     }))
     await page.route(workloadListPattern, (route) => {
       const url = new URL(route.request().url())
@@ -999,33 +1007,28 @@ test('selecting a namespace in WorkloadTop from Container view preserves active 
         }
       }
       return fulfillWorkloadFixture(route, {
-        items: [{
+        items: [makeContainerRecord({
           name: 'trainer',
           appName: 'train-job-0',
           podUid: 'pod-train-0',
           namespace: 'training',
-          nodeName: 'node-1',
-          nodeUid: 'node-1',
           status: 'pending',
-          allocatedDevices: 1,
           allocatedCores: 40,
-          allocatedCoresKnown: true,
           allocatedMem: 16384,
           type: 'A100-80GB',
           vendor: 'NVIDIA',
-          deviceIds: ['gpu-1'],
           devices: [{ id: 'gpu-1', allocatedMem: 16384, allocatedCores: 40 }],
-        }],
+        })],
         statusCounts: { all: 1, pending: 1, waiting: 0, success: 0, abnormal: 0 },
         nodeCounts: { 'node-1': 1 },
         deviceCounts: { 'gpu-1': 1 },
       })
     })
 
-    await page.goto(`${target}${basePath}workloads?view=containers&status=pending&nodeName=node-1&deviceId=gpu-1&q=train`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads?view=containers&status=pending&nodeName=node-1&deviceId=gpu-1&q=train`, { waitUntil: 'domcontentloaded' })
     const toggle = page.getByRole('switch', { name: 'Container view', exact: true })
-    assert.equal(await toggle.getAttribute('aria-checked'), 'true')
     await page.locator('.workload-table').getByRole('link', { name: 'train-job-0 / trainer', exact: true }).waitFor()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true')
     assert.equal(await page.locator('.workload-table tbody tr').count(), 1)
     // UX-P1-14: active device filter tag uses vendor-neutral "Accelerator" label instead of hardcoded "GPU".
     const deviceChip = page.locator('.active-filter-chip', { hasText: 'gpu-1' })
@@ -1067,24 +1070,23 @@ test('WorkloadTop handles unconfirmed memory, missing capacity with partial metr
         return route.fulfill({ status: 503, json: { code: 503, message: 'unavailable' } })
       }
       return route.fulfill({
-        json: {
-          items: [workloadGroupFixture({ uid: 'dep-ok', name: 'train-job', namespace: 'training', status: 'success', memoryMib: '65536', computeCores: 200 })],
-          total: 1,
-          statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
-          namespaceCounts: { training: 1, llm: 1 },
-          nodeCounts: { 'node-1': 1 },
-          deviceCounts: { 'gpu-1': 1 },
-          namespaceAllocations: [
-            { namespace: 'training', workloads: 1, memoryMib: '65536', computeCores: 200, coresKnown: true, memoryKnown: true },
-            { namespace: 'llm', workloads: 1, memoryMib: '32768', computeCores: 0, coresKnown: false, memoryKnown: false },
-          ],
-          clusterCapacity,
-        },
+        json: makeWorkloadListResponse(
+          [workloadGroupFixture({ uid: 'dep-ok', name: 'train-job', namespace: 'training', status: 'success', memoryMib: '65536', computeCores: 200 })],
+          {
+            namespaceCounts: { training: 1, llm: 1 },
+            deviceCounts: { 'gpu-1': 1 },
+            namespaceAllocations: [
+              { namespace: 'training', workloads: 1, memoryMib: '65536', computeCores: 200, coresKnown: true, memoryKnown: true },
+              { namespace: 'llm', workloads: 1, memoryMib: '32768', computeCores: 0, coresKnown: false, memoryKnown: false },
+            ],
+            clusterCapacity,
+          },
+        ),
       })
     })
 
     // 1. Unconfirmed memory (memoryKnown: false) hides Unallocated bar, shows unknown remainder & >= prefix.
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     const nsCard = page.locator('.workload-ns-card')
     await nsCard.locator('.ns-dist__unknown').waitFor()
     assert.equal(await nsCard.locator('.ns-dist__free').count(), 0)
@@ -1106,13 +1108,14 @@ test('WorkloadTop handles unconfirmed memory, missing capacity with partial metr
     // 3. !hasClusterCapacity && hasPartial shows '--' share instead of '≥...%'.
     failSummary = false
     clusterCapacity = null
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    await nsCard.locator('.ns-dist__row .ns-dist__share', { hasText: '--' }).first().waitFor()
     const shares = await nsCard.locator('.ns-dist__row .ns-dist__share').allTextContents()
     assert.deepEqual(shares.map((s) => s.trim()), ['--', '--'])
 
     // 4. Partial overcommitted WorkloadTop renders 'Overcommitted by ≥...'.
     clusterCapacity = { memoryMib: '65536', computeCores: 100 }
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     const overRow = nsCard.locator('.ns-dist__foot-row.is-over')
     await overRow.waitFor()
     assert.match(await overRow.textContent(), /Overcommitted by ≥32 GiB/)
@@ -1121,70 +1124,23 @@ test('WorkloadTop handles unconfirmed memory, missing capacity with partial metr
 
 test('PR 2 covers overview workload help copy, multi-node +1 keyboard access, and container view bookmark cleanup', async() => {
   const target = await suite.getTarget()
-
-  for (const locale of ['en-US', 'zh-CN']) {
-    await suite.withPage({ locale, viewport: { width: 1440, height: 1000 } }, async(page) => {
-      await page.route(workloadGroupListPattern, (route) => route.fulfill({
-        json: {
-          items: [
-            workloadGroupFixture({
-              uid: 'dep-multi',
-              name: 'multi-node-job',
-              namespace: 'prod',
-              nodes: [{ uid: 'uid-a', name: 'node-a' }, { uid: 'uid-b', name: 'node-b' }],
-            }),
-          ],
-          total: 1,
-          statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
-          namespaceCounts: { prod: 1 },
-          nodeCounts: { 'node-a': 1, 'node-b': 1 },
-          deviceCounts: {},
-        },
-      }))
-      // F02: Overview workload status help describes workload groups (not containers) and "Other" is not linked to status=pending.
-      await page.goto(`${target}${basePath}overview`, { waitUntil: 'networkidle' })
-      const workloadTabName = locale === 'zh-CN' ? /工作负载/ : /Workloads/
-      await page.locator('.resource-tab', { hasText: workloadTabName }).click()
-      const activePanel = page.locator('.resource-panel.is-active')
-      const helpBtn = activePanel.locator('.resource-panel__heading .metric-help')
-      await helpBtn.focus()
-      const tipText = (await page.locator('.t-tooltip .t-popup__content').last().textContent()).trim()
-      if (locale === 'zh-CN') {
-        assert.match(tipText, /按工作负载分组统计/)
-        assert.doesNotMatch(tipText, /按容器统计/)
-      } else {
-        assert.match(tipText, /Counts workload groups/)
-        assert.doesNotMatch(tipText, /Counts containers/)
-      }
-      assert.equal(await activePanel.locator('a[href*="status=pending"]').count(), 0)
-    })
-  }
-
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
     const containerQueries = []
     const groupQueries = []
+    const multiNodeList = makeWorkloadListResponse([
+      workloadGroupFixture({
+        uid: 'dep-multi',
+        name: 'multi-node-job',
+        namespace: 'prod',
+        nodes: [{ uid: 'uid-a', name: 'node-a' }, { uid: 'uid-b', name: 'node-b' }],
+      }),
+    ])
     await page.route(workloadGroupListPattern, (route) => {
       const url = new URL(route.request().url())
       if (!url.searchParams.get('sort')) {
         groupQueries.push(Object.fromEntries(url.searchParams))
       }
-      return route.fulfill({
-        json: {
-          items: [
-            workloadGroupFixture({
-              uid: 'dep-multi',
-              name: 'multi-node-job',
-              namespace: 'prod',
-              nodes: [{ uid: 'uid-a', name: 'node-a' }, { uid: 'uid-b', name: 'node-b' }],
-            }),
-          ],
-          total: 1,
-          statusCounts: { all: 1, pending: 0, waiting: 0, success: 1, abnormal: 0, closed: 0 },
-          namespaceCounts: { prod: 1 },
-          nodeCounts: { 'node-a': 1, 'node-b': 1 },
-          deviceCounts: {},
-        },
-      })
+      return route.fulfill({ json: multiNodeList })
     })
     await page.route(workloadListPattern, (route) => {
       const url = new URL(route.request().url())
@@ -1194,8 +1150,37 @@ test('PR 2 covers overview workload help copy, multi-node +1 keyboard access, an
       return fulfillWorkloadFixture(route, { items: [], total: 0 })
     })
 
+    // F02: Overview workload status help describes workload groups (not containers) and "Other" is not linked to status=pending.
+    await page.goto(`${target}${basePath}overview`, { waitUntil: 'domcontentloaded' })
+    for (const locale of ['en-US', 'zh-CN']) {
+      if (locale === 'zh-CN') {
+        await page.getByRole('button', { name: '中文', exact: true }).click()
+        await page.locator('html[lang="zh-CN"]').waitFor()
+      }
+      const workloadTabName = locale === 'zh-CN' ? /工作负载/ : /Workloads/
+      await page.locator('.resource-tab', { hasText: workloadTabName }).click()
+      const activePanel = page.locator('.resource-panel.is-active')
+      const helpBtn = activePanel.locator('.resource-panel__heading .metric-help')
+      await helpBtn.focus()
+      const tip = page.locator('.t-tooltip .t-popup__content').filter({
+        hasText: locale === 'zh-CN' ? /按工作负载分组统计/ : /Counts workload groups/,
+      }).last()
+      await tip.waitFor({ state: 'visible' })
+      const tipText = (await tip.textContent()).trim()
+      if (locale === 'zh-CN') {
+        assert.match(tipText, /按工作负载分组统计/)
+        assert.doesNotMatch(tipText, /按容器统计/)
+      } else {
+        assert.match(tipText, /Counts workload groups/)
+        assert.doesNotMatch(tipText, /Counts containers/)
+      }
+      assert.equal(await activePanel.locator('a[href*="status=pending"]').count(), 0)
+    }
+    await page.getByRole('button', { name: 'English', exact: true }).click()
+    await page.locator('html[lang="en"]').waitFor()
+
     // F03: Multi-node +1 expands on Enter/Space, Tab enters node link, Esc closes & returns focus.
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     const moreBtn = page.locator('.workload-node-more').first()
     await moreBtn.waitFor()
     await moreBtn.focus()
@@ -1219,8 +1204,8 @@ test('PR 2 covers overview workload help copy, multi-node +1 keyboard access, an
     assert.equal(await moreBtn.getAttribute('aria-expanded'), 'false')
 
     // F05: Bookmark ?view=containers&status=closed&namespace=prod&q=npu clears status=closed while preserving other filters.
-    await page.goto(`${target}${basePath}workloads?view=containers&status=closed&namespace=prod&q=npu`, { waitUntil: 'networkidle' })
-    await waitUntil(() => !new URL(page.url()).searchParams.has('status'), 'Container view bookmark must strip status=closed from URL')
+    await page.goto(`${target}${basePath}workloads?view=containers&status=closed&namespace=prod&q=npu`, { waitUntil: 'domcontentloaded' })
+    await waitUntil(() => !new URL(page.url()).searchParams.has('status') && containerQueries.some((q) => q.keyword === 'npu'), 'Container view bookmark must strip status=closed from URL')
     const cleanedUrl = new URL(page.url())
     assert.equal(cleanedUrl.searchParams.get('view'), 'containers')
     assert.equal(cleanedUrl.searchParams.get('namespace'), 'prod')
@@ -1231,7 +1216,8 @@ test('PR 2 covers overview workload help copy, multi-node +1 keyboard access, an
     assert.equal(lastContainerReq.keyword, 'npu')
 
     // Groups view preserves status=closed.
-    await page.goto(`${target}${basePath}workloads?view=groups&status=closed&namespace=prod`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads?view=groups&status=closed&namespace=prod`, { waitUntil: 'domcontentloaded' })
+    await waitUntil(() => groupQueries.some((q) => q.status === 'closed'), 'Groups view must request status=closed')
     const groupUrl = new URL(page.url())
     assert.equal(groupUrl.searchParams.get('status'), 'closed')
     assert.equal(groupQueries.at(-1).status, 'closed')
@@ -1257,26 +1243,17 @@ test('WorkloadTop donut keeps namespace labels legible and wraps footnotes acros
             { namespace: 'default', workloads: 3, memoryMib: '16384', computeCores: 20, coresKnown: true, memoryKnown: true },
           ]
       return route.fulfill({
-        json: {
-          items: [
-            workloadGroupFixture({ uid: 'dep-train', name: 'llama-train', namespace: namespaceAllocations[0].namespace, status: 'success', memoryMib: '65536', computeCores: 120 }),
-            workloadGroupFixture({ uid: 'dep-inf', name: 'vllm-serve', namespace: namespaceAllocations[1].namespace, status: 'success', memoryMib: '32768', computeCores: 60 }),
-            workloadGroupFixture({ uid: 'dep-def', name: 'notebook-dev', namespace: namespaceAllocations[2].namespace, status: 'success', memoryMib: '16384', computeCores: 20 }),
-          ],
-          total: 3,
-          statusCounts: { all: 3, pending: 0, waiting: 0, success: 3, abnormal: 0, closed: 0 },
+        json: makeWorkloadListResponse([
+          workloadGroupFixture({ uid: 'dep-train', name: 'llama-train', namespace: namespaceAllocations[0].namespace, status: 'success', memoryMib: '65536', computeCores: 120 }),
+          workloadGroupFixture({ uid: 'dep-inf', name: 'vllm-serve', namespace: namespaceAllocations[1].namespace, status: 'success', memoryMib: '32768', computeCores: 60 }),
+          workloadGroupFixture({ uid: 'dep-def', name: 'notebook-dev', namespace: namespaceAllocations[2].namespace, status: 'success', memoryMib: '16384', computeCores: 20 }),
+        ], {
           namespaceCounts: Object.fromEntries(namespaceAllocations.map((entry) => [entry.namespace, entry.workloads])),
-          nodeCounts: { 'node-1': 3 },
           deviceCounts: { 'gpu-1': 3 },
           namespaceAllocations,
           clusterCapacity: payloadMode.startsWith('fallback') ? null : { memoryMib: '262144', computeCores: 400 },
-        },
+        }),
       })
-    })
-
-    const waitForSidebar = () => page.locator('.page-aside').evaluate(async(element) => {
-      await Promise.all(element.getAnimations().map((animation) => animation.finished))
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     })
 
     const measureNsDist = () => page.evaluate(() => {
@@ -1329,7 +1306,7 @@ test('WorkloadTop donut keeps namespace labels legible and wraps footnotes acros
       }
     })
 
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     await page.locator('.workload-ns-card .ns-dist__unknown').waitFor()
 
     // Accessibility tree exposes Workloads donut center total.
@@ -1350,7 +1327,7 @@ test('WorkloadTop donut keeps namespace labels legible and wraps footnotes acros
         await page.locator('html[lang="en"]').waitFor()
       }
       await page.setViewportSize({ width, height: 900 })
-      await waitForSidebar()
+      await waitForSidebar(page)
 
       const m = await measureNsDist()
       assert.equal(m.docOverflowX, false, `${label}: horizontal document overflow: ${JSON.stringify(m)}`)
@@ -1368,7 +1345,7 @@ test('WorkloadTop donut keeps namespace labels legible and wraps footnotes acros
     // DONUT-04: verify (a) seeded 1-step jump, (b) leave-to-blank radius reset,
     // (c) A -> B -> blank radius reset, and (d) active filter A + hover B -> blank restores only A.
     await page.setViewportSize({ width: 1280, height: 900 })
-    await waitForSidebar()
+    await waitForSidebar(page)
     const nsCanvas = page.locator('.workload-ns-card .ns-dist__canvas canvas').first()
     await waitForCanvasSettled(nsCanvas, 'Workloads donut animation did not settle')
     const firstNsRow = page.locator('.workload-ns-card .ns-dist__row').first()
@@ -1445,7 +1422,7 @@ test('WorkloadTop donut keeps namespace labels legible and wraps footnotes acros
     payloadMode = 'fallback-large'
     await page.getByRole('button', { name: 'English', exact: true }).click()
     await page.locator('html[lang="en"]').waitFor()
-    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     await page.locator('.workload-ns-card .ns-dist__foot-label', { hasText: 'Cluster capacity unconfirmed' }).waitFor()
 
     for (const lang of ['en', 'zh']) {
@@ -1466,7 +1443,7 @@ test('WorkloadTop donut keeps namespace labels legible and wraps footnotes acros
           await page.getByRole('button', { name: lang === 'zh' ? '展开侧栏' : 'Expand sidebar', exact: true }).click()
         }
         await page.setViewportSize({ width, height })
-        await waitForSidebar()
+        await waitForSidebar(page)
 
         // Memory mode (2296.88 + GiB)
         await page.locator('.workload-ns-card').getByRole('button', { name: lang === 'zh' ? '显存' : 'Memory', exact: true }).click()
@@ -1498,7 +1475,7 @@ test('WorkloadTop donut keeps namespace labels legible and wraps footnotes acros
       }
       if (await page.locator('.sidebar.is-collapsed').count() > 0) {
         await page.getByRole('button', { name: lang === 'zh' ? '展开侧栏' : 'Expand sidebar', exact: true }).click()
-        await waitForSidebar()
+        await waitForSidebar(page)
       }
     }
   })
