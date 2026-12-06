@@ -62,12 +62,24 @@ type TelemetryReading struct {
 	Err       error
 }
 
+// Provided reports whether a dialect attempted to evaluate this reading.
+func (r TelemetryReading) Provided() bool {
+	return r.Err != nil || !r.Selection.SampleAt.IsZero()
+}
+
 type TelemetryRawFamilies map[string][]TelemetrySample
 
 type PhysicalReadings struct {
-	Util  TelemetryReading
-	Used  TelemetryReading
-	Total TelemetryReading
+	Util              TelemetryReading
+	Used              TelemetryReading
+	Total             TelemetryReading
+	Temperature       TelemetryReading
+	MemoryTemperature TelemetryReading
+	Power             TelemetryReading
+	FanSpeedPercent   TelemetryReading
+	LastErrorCode     TelemetryReading
+	DriverVersion     string
+	DeviceNo          string
 }
 
 // TelemetryDialect encapsulates vendor-specific Prometheus batching, sample

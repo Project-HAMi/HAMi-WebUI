@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/google/wire"
+	"github.com/prometheus/common/model"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
@@ -129,6 +130,7 @@ type MetricsGenerator struct {
 	resourceSnapshot         *resourceview.Snapshot
 	physicalGroups           []resourceview.PhysicalGroup
 	observations             resourceview.DeviceObservations
+	deviceExtras             map[resourceview.DeviceIdentity]deviceTelemetryExtras
 	supplementalObservations resourceview.DeviceObservations
 }
 
@@ -150,7 +152,7 @@ func hasPhysicalObservation(obs resourceview.DeviceObservation) bool {
 	return obs.MemoryUsedBytes.State != nil || obs.MemoryPhysicalBytes.State != nil || obs.UtilizationRatio.State != nil
 }
 
-func lookupDeviceObservation(
+func lookupRawDeviceObservation(
 	observations resourceview.DeviceObservations,
 	providerName, nodeName, nodeUID, deviceID, aliasID string,
 ) (resourceview.DeviceObservation, bool) {
@@ -162,16 +164,51 @@ func lookupDeviceObservation(
 	}
 	uid := types.UID(nodeUID)
 	if deviceID != "" {
-		if obs, ok := observations[resourceview.DeviceIdentity{Provider: providerName, Node: nodeName, NodeUID: uid, DeviceID: deviceID}]; ok && hasPhysicalObservation(obs) {
+		if obs, ok := observations[resourceview.DeviceIdentity{Provider: providerName, Node: nodeName, NodeUID: uid, DeviceID: deviceID}]; ok {
 			return obs, true
 		}
 	}
 	if aliasID != "" && aliasID != deviceID {
-		if obs, ok := observations[resourceview.DeviceIdentity{Provider: providerName, Node: nodeName, NodeUID: uid, DeviceID: aliasID}]; ok && hasPhysicalObservation(obs) {
+		if obs, ok := observations[resourceview.DeviceIdentity{Provider: providerName, Node: nodeName, NodeUID: uid, DeviceID: aliasID}]; ok {
 			return obs, true
 		}
 	}
 	return resourceview.DeviceObservation{}, false
+}
+
+func lookupDeviceObservation(
+	observations resourceview.DeviceObservations,
+	providerName, nodeName, nodeUID, deviceID, aliasID string,
+) (resourceview.DeviceObservation, bool) {
+	obs, ok := lookupRawDeviceObservation(observations, providerName, nodeName, nodeUID, deviceID, aliasID)
+	if !ok || !hasPhysicalObservation(obs) {
+		return resourceview.DeviceObservation{}, false
+	}
+	return obs, true
+}
+
+func lookupDeviceExtras(
+	extras map[resourceview.DeviceIdentity]deviceTelemetryExtras,
+	providerName, nodeName, nodeUID, deviceID, aliasID string,
+) (deviceTelemetryExtras, bool) {
+	if len(extras) == 0 {
+		return deviceTelemetryExtras{}, false
+	}
+	if providerName == metax.MetaxSGPUDevice {
+		providerName = biz.MetaxGPUDevice
+	}
+	uid := types.UID(nodeUID)
+	if deviceID != "" {
+		if e, ok := extras[resourceview.DeviceIdentity{Provider: providerName, Node: nodeName, NodeUID: uid, DeviceID: deviceID}]; ok {
+			return e, true
+		}
+	}
+	if aliasID != "" && aliasID != deviceID {
+		if e, ok := extras[resourceview.DeviceIdentity{Provider: providerName, Node: nodeName, NodeUID: uid, DeviceID: aliasID}]; ok {
+			return e, true
+		}
+	}
+	return deviceTelemetryExtras{}, false
 }
 
 func isLegacyNumericDCU(nodeName, deviceID, aliasID string) bool {
@@ -435,7 +472,7 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 		return s.recordFatalError(fmt.Errorf("list devices: %w", err))
 	}
 	var now time.Time
-	observations := s.publishedDeviceObservations()
+	observations, deviceExtras := s.publishedDeviceTelemetry()
 	supplemental := resourceview.DeviceObservations{}
 	for _, device := range deviceInfos {
 		if err := ctx.Err(); err != nil {
@@ -446,7 +483,11 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 		}
 		provider := device.Provider
 		var driver, deviceNo = "", ""
-		if device.Id != "" {
+		extras, hasExtras := lookupDeviceExtras(deviceExtras, provider, device.NodeName, device.NodeUid, device.Id, device.AliasId)
+		if hasExtras {
+			driver = extras.driverVersion
+			deviceNo = extras.deviceNo
+		} else if device.Id != "" && provider != biz.NvidiaGPUDevice {
 			if deviceAdditional, err := s.queryDeviceAdditional(ctx, device.NodeName, provider, device.Id); err == nil && deviceAdditional != nil {
 				driver = deviceAdditional.DriverVersion
 				deviceNo = deviceAdditional.DeviceNo
@@ -525,41 +566,54 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 		if device.Id == "" {
 			continue
 		}
-		gpuTemperature, err := s.gpuTemperature(ctx, device.NodeName, provider, device.Id)
-		if err == nil {
-			s.set(HamiDeviceTemperature, float64(gpuTemperature), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-			if q, ok := supplementalFloatQuantity(float64(gpuTemperature), "celsius", now); ok {
-				obsEntry.TemperatureCelsius = q
+		if provider == biz.NvidiaGPUDevice {
+			if rawObs, ok := lookupRawDeviceObservation(observations, provider, device.NodeName, device.NodeUid, device.Id, device.AliasId); ok {
+				if v, known := rawObs.TemperatureCelsius.KnownValue(); known {
+					s.set(HamiDeviceTemperature, v, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				}
+				if v, known := rawObs.PowerWatts.KnownValue(); known {
+					s.set(HamiDevicePower, v, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				}
 			}
-		}
-		memoryTemperature, err := s.memoryTemperature(ctx, device.NodeName, provider, device.Id)
-		if err == nil {
-			s.set(HamiDeviceMemoryTemperature, float64(memoryTemperature), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-		}
-		gpuPower, err := s.gpuPower(ctx, device.NodeName, provider, device.Id)
-		if err == nil {
-			s.set(HamiDevicePower, float64(gpuPower), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-			if q, ok := supplementalFloatQuantity(float64(gpuPower), "watts", now); ok {
-				obsEntry.PowerWatts = q
+			if hasExtras {
+				if v, known := extras.memoryTemp.knownAt(now); known {
+					s.set(HamiDeviceMemoryTemperature, v, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				}
+				if v, known := extras.fanSpeedP.knownAt(now); known {
+					s.set(HamiDeviceFanSpeedP, v, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				}
+				if v, known := extras.lastErrorCode.knownAt(now); known {
+					s.set(HamiDeviceLastXIDErrorCode, v, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				}
 			}
-		}
-		fanSpeed, err := s.fanSpeed(ctx, provider, device.Id)
-		if err == nil {
-			switch provider {
-			case biz.NvidiaGPUDevice:
-				s.set(HamiDeviceFanSpeedP, float64(fanSpeed), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-			case biz.CambriconGPUDevice:
+		} else {
+			gpuTemperature, err := s.gpuTemperature(ctx, device.NodeName, provider, device.Id)
+			if err == nil {
+				s.set(HamiDeviceTemperature, float64(gpuTemperature), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				if q, ok := supplementalFloatQuantity(float64(gpuTemperature), "celsius", now); ok {
+					obsEntry.TemperatureCelsius = q
+				}
+			}
+			memoryTemperature, err := s.memoryTemperature(ctx, device.NodeName, provider, device.Id)
+			if err == nil {
+				s.set(HamiDeviceMemoryTemperature, float64(memoryTemperature), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+			}
+			gpuPower, err := s.gpuPower(ctx, device.NodeName, provider, device.Id)
+			if err == nil {
+				s.set(HamiDevicePower, float64(gpuPower), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				if q, ok := supplementalFloatQuantity(float64(gpuPower), "watts", now); ok {
+					obsEntry.PowerWatts = q
+				}
+			}
+			fanSpeed, err := s.fanSpeed(ctx, provider, device.Id)
+			if err == nil && provider == biz.CambriconGPUDevice {
 				s.set(HamiDeviceFanSpeedR, float64(fanSpeed), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
 			}
 		}
-		lastXIDErrorCode, err := s.lastXIDErrorCode(ctx, provider, device.Id)
-		if err == nil {
-			s.set(HamiDeviceLastXIDErrorCode, float64(lastXIDErrorCode), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-		}
 		if provider == biz.NvidiaGPUDevice && device.Mode == "mig" && (!hasMemUsed || !hasMemSize) {
 			migQuery := fmt.Sprintf(`{__name__=~"DCGM_FI_DEV_FB_(USED|FREE)(_BYTES)?",UUID=%q,GPU_I_ID!="",GPU_CI_ID=""}`, device.Id)
-			if migRes, err := s.queryInstant(ctx, migQuery); err == nil {
-				if usedBytes, totalBytes, ok := sumMigInstanceMemory(migRes.GetData(), device.Id); ok {
+			if migRows, err := s.queryInstantVector(ctx, migQuery, now.Truncate(time.Millisecond)); err == nil {
+				if usedBytes, totalBytes, ok := sumMigInstanceMemory(migRows, device.Id); ok {
 					obsEntry.MigMemoryUsedBytes = supplementalBytesQuantity(usedBytes, now)
 					if totalBytes != nil {
 						obsEntry.MigMemoryTotalBytes = supplementalBytesQuantity(*totalBytes, now)
@@ -631,14 +685,61 @@ type migSourceKey struct {
 	cluster, job, instance string
 }
 
-type migInstanceAcc struct {
-	hasUsed   bool
-	usedBytes int64
-	hasFree   bool
-	freeBytes int64
+type migMemoryAcc struct {
+	hasLegacy bool
+	legacyMiB float64
+	hasBytes  bool
+	bytesVal  int64
 }
 
-func sumMigInstanceMemory(samples []*pb.Sample, uuid string) (int64, *int64, bool) {
+func (a *migMemoryAcc) record(isBytes bool, raw float64) bool {
+	if isBytes {
+		if math.IsNaN(raw) || math.IsInf(raw, 0) || raw < 0 || raw >= 0x1p63 || math.Trunc(raw) != raw {
+			return false
+		}
+		bytesVal := int64(raw)
+		if a.hasBytes && a.bytesVal != bytesVal {
+			return false
+		}
+		a.bytesVal = bytesVal
+		a.hasBytes = true
+		return true
+	}
+	scaled := math.Round(raw * bytesPerMiB)
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled < 0 || scaled >= 0x1p63 {
+		return false
+	}
+	if a.hasLegacy && a.legacyMiB != raw {
+		return false
+	}
+	a.legacyMiB = raw
+	a.hasLegacy = true
+	return true
+}
+
+func (a migMemoryAcc) resolve() (int64, bool, bool) {
+	if !a.hasBytes && !a.hasLegacy {
+		return 0, false, true
+	}
+	if a.hasBytes && a.hasLegacy {
+		legacyBytes := int64(math.Round(a.legacyMiB * bytesPerMiB))
+		if legacyBytes != a.bytesVal && a.legacyMiB != float64(a.bytesVal/bytesPerMiB) {
+			return 0, false, false
+		}
+		return a.bytesVal, true, true
+	}
+	if a.hasBytes {
+		return a.bytesVal, true, true
+	}
+	return int64(math.Round(a.legacyMiB * bytesPerMiB)), true, true
+}
+
+type migInstanceAcc struct {
+	used migMemoryAcc
+	free migMemoryAcc
+}
+
+func sumMigInstanceMemory(samples model.Vector, uuid string) (int64, *int64, bool) {
 	instances := map[string]*migInstanceAcc{}
 	var (
 		hasSource bool
@@ -648,29 +749,32 @@ func sumMigInstanceMemory(samples []*pb.Sample, uuid string) (int64, *int64, boo
 		if sample == nil {
 			continue
 		}
-		m := sample.GetMetric()
-		name := m["__name__"]
+		if sample.Histogram != nil {
+			return 0, nil, false
+		}
+		m := sample.Metric
+		name := string(m[model.MetricNameLabel])
 		var (
-			kind  string
-			scale float64
+			kind    string
+			isBytes bool
 		)
 		switch name {
 		case "DCGM_FI_DEV_FB_USED":
-			kind, scale = "USED", bytesPerMiB
+			kind, isBytes = "USED", false
 		case "DCGM_FI_DEV_FB_USED_BYTES":
-			kind, scale = "USED", 1
+			kind, isBytes = "USED", true
 		case "DCGM_FI_DEV_FB_FREE":
-			kind, scale = "FREE", bytesPerMiB
+			kind, isBytes = "FREE", false
 		case "DCGM_FI_DEV_FB_FREE_BYTES":
-			kind, scale = "FREE", 1
+			kind, isBytes = "FREE", true
 		default:
 			continue
 		}
-		id := m["GPU_I_ID"]
-		if id == "" || m["GPU_CI_ID"] != "" || m["UUID"] != uuid {
+		id := string(m["GPU_I_ID"])
+		if id == "" || m["GPU_CI_ID"] != "" || string(m["UUID"]) != uuid {
 			continue
 		}
-		src := migSourceKey{cluster: m["cluster"], job: m["job"], instance: m["instance"]}
+		src := migSourceKey{cluster: string(m["cluster"]), job: string(m["job"]), instance: string(m["instance"])}
 		if hasSource && src != source {
 			return 0, nil, false
 		}
@@ -687,27 +791,18 @@ func sumMigInstanceMemory(samples []*pb.Sample, uuid string) (int64, *int64, boo
 		if kind == "USED" && (m["pod_uid"] != "" || m["exported_pod_uid"] != "" || m["vgpu"] != "" || m["exported_vgpu"] != "") {
 			continue
 		}
-		val := float64(sample.GetValue())
+		val := float64(sample.Value)
 		if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
 			return 0, nil, false
 		}
-		scaled := math.Round(val * scale)
-		if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled < 0 || scaled >= 0x1p63 {
-			return 0, nil, false
-		}
-		bytesVal := int64(scaled)
 		if kind == "USED" {
-			if acc.hasUsed && acc.usedBytes != bytesVal {
+			if !acc.used.record(isBytes, val) {
 				return 0, nil, false
 			}
-			acc.usedBytes = bytesVal
-			acc.hasUsed = true
 		} else {
-			if acc.hasFree && acc.freeBytes != bytesVal {
+			if !acc.free.record(isBytes, val) {
 				return 0, nil, false
 			}
-			acc.freeBytes = bytesVal
-			acc.hasFree = true
 		}
 	}
 	if len(instances) == 0 {
@@ -719,14 +814,19 @@ func sumMigInstanceMemory(samples []*pb.Sample, uuid string) (int64, *int64, boo
 		hasCapacity = true
 	)
 	for _, acc := range instances {
-		if !acc.hasUsed {
+		usedBytes, hasUsed, ok := acc.used.resolve()
+		if !ok || !hasUsed {
 			return 0, nil, false
 		}
-		used += acc.usedBytes
-		if !acc.hasFree {
+		used += usedBytes
+		freeBytes, hasFree, ok := acc.free.resolve()
+		if !ok {
+			return 0, nil, false
+		}
+		if !hasFree {
 			hasCapacity = false
 		} else {
-			free += acc.freeBytes
+			free += freeBytes
 		}
 	}
 	if hasCapacity {
@@ -922,6 +1022,24 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 		return s.recordFatalError(err)
 	}
 	return s.currentRefreshError()
+}
+
+func (s *MetricsGenerator) queryInstantVector(ctx context.Context, query string, at time.Time) (model.Vector, error) {
+	if s.promClient == nil {
+		return nil, errNoMetricData
+	}
+	value, err := s.promClient.QueryAt(ctx, query, at)
+	if err != nil {
+		s.recordTelemetryError(ctx, fmt.Errorf("prometheus query %q: %w", query, err))
+		return nil, err
+	}
+	rows, ok := value.(model.Vector)
+	if !ok {
+		err := fmt.Errorf("prometheus query %q: expected an instant vector", query)
+		s.recordTelemetryError(ctx, err)
+		return nil, err
+	}
+	return rows, nil
 }
 
 func (s *MetricsGenerator) queryInstant(ctx context.Context, query string) (*pb.InstantResponse, error) {
@@ -1180,8 +1298,6 @@ func ascendDeviceSelector(nodeName, deviceUUID string) string {
 func (s *MetricsGenerator) gpuTemperature(ctx context.Context, nodeName, provider, deviceUUID string) (float32, error) {
 	query := ""
 	switch provider {
-	case biz.NvidiaGPUDevice:
-		query = fmt.Sprintf("avg(DCGM_FI_DEV_GPU_TEMP{UUID=\"%s\"})", deviceUUID)
 	case biz.CambriconGPUDevice:
 		query = fmt.Sprintf("avg(mlu_temperature{uuid=\"%s\"})", deviceUUID)
 	case biz.AscendGPUDevice:
@@ -1201,8 +1317,6 @@ func (s *MetricsGenerator) gpuTemperature(ctx context.Context, nodeName, provide
 func (s *MetricsGenerator) memoryTemperature(ctx context.Context, nodeName, provider, deviceUUID string) (float32, error) {
 	query := ""
 	switch provider {
-	case biz.NvidiaGPUDevice:
-		query = fmt.Sprintf("avg(DCGM_FI_DEV_MEMORY_TEMP{UUID=\"%s\"})", deviceUUID)
 	case biz.CambriconGPUDevice:
 		query = fmt.Sprintf("avg(mlu_memory_temperature{uuid=\"%s\",memory_die=\"\"})", deviceUUID)
 	case biz.AscendGPUDevice:
@@ -1220,8 +1334,6 @@ func (s *MetricsGenerator) memoryTemperature(ctx context.Context, nodeName, prov
 func (s *MetricsGenerator) gpuPower(ctx context.Context, nodeName, provider, deviceUUID string) (float32, error) {
 	query := ""
 	switch provider {
-	case biz.NvidiaGPUDevice:
-		query = fmt.Sprintf("avg(DCGM_FI_DEV_POWER_USAGE{UUID=\"%s\"})", deviceUUID)
 	case biz.CambriconGPUDevice:
 		query = fmt.Sprintf("avg(mlu_power_usage{uuid=\"%s\",vf=\"\"})", deviceUUID)
 	case biz.AscendGPUDevice:
@@ -1243,22 +1355,9 @@ func (s *MetricsGenerator) gpuPower(ctx context.Context, nodeName, provider, dev
 	return power, err
 }
 
-func (s *MetricsGenerator) lastXIDErrorCode(ctx context.Context, provider, deviceUUID string) (float32, error) {
-	query := ""
-	switch provider {
-	case biz.NvidiaGPUDevice:
-		query = fmt.Sprintf("avg(DCGM_FI_DEV_XID_ERRORS{UUID=\"%s\"})", deviceUUID)
-	default:
-		return 0, fmt.Errorf("%w: last XID error code for %q", errTelemetryUnsupported, provider)
-	}
-	return s.queryRequiredInstantVal(ctx, query)
-}
-
 func (s *MetricsGenerator) fanSpeed(ctx context.Context, provider, deviceUUID string) (float32, error) {
 	query := ""
 	switch provider {
-	case biz.NvidiaGPUDevice:
-		query = fmt.Sprintf("avg(DCGM_FI_DEV_FAN_SPEED{UUID=\"%s\"})", deviceUUID)
 	case biz.CambriconGPUDevice:
 		query = fmt.Sprintf("avg(mlu_fan_speed{uuid=\"%s\"})", deviceUUID)
 	default:
@@ -1282,8 +1381,6 @@ type DeviceAdditionalInfo struct {
 func (s *MetricsGenerator) queryDeviceAdditional(ctx context.Context, nodeName, provider, deviceUUID string) (*DeviceAdditionalInfo, error) {
 	query := ""
 	switch provider {
-	case biz.NvidiaGPUDevice:
-		query = fmt.Sprintf("DCGM_FI_DEV_POWER_USAGE{UUID=\"%s\"}", deviceUUID)
 	case biz.AscendGPUDevice:
 		query = fmt.Sprintf("npu_chip_info_power{%s}", ascendDeviceSelector(nodeName, deviceUUID))
 	case biz.CambriconGPUDevice:
@@ -1306,9 +1403,6 @@ func (s *MetricsGenerator) queryDeviceAdditional(ctx context.Context, nodeName, 
 		metric := sample.Metric
 		info := &DeviceAdditionalInfo{}
 		switch provider {
-		case biz.NvidiaGPUDevice:
-			info.DriverVersion = metric["DCGM_FI_DRIVER_VERSION"]
-			info.DeviceNo = metric["device"]
 		case biz.CambriconGPUDevice:
 			info.DriverVersion = metric["driver"]
 			info.DeviceNo = metric["sn"]

@@ -169,7 +169,8 @@ HAMi-WebUI 2.0 also removes legacy dual-port and duplicate API prefixes:
 
 Chart 2 also renames the NVIDIA device metric
 `hami_device_hardware_health` to `hami_device_last_xid_error_code`. The value
-has always been the raw `DCGM_FI_DEV_XID_ERRORS` code: `0` means that no XID
+is the raw DCGM XID diagnostic code (`DCGM_FI_DEV_XID_ERRORS` on legacy
+collectors or `DCGM_FI_DEV_XID_ERROR` on `4.9.0+`): `0` means that no XID
 error was reported, non-zero values are diagnostic codes rather than a health
 status, and unavailable telemetry leaves the series absent. Dashboards that
 must query retained Chart 1.3 history can temporarily use:
@@ -447,12 +448,23 @@ Then query a metric that matches the installed hardware:
 
 | Hardware | Example query |
 | --- | --- |
-| NVIDIA | `DCGM_FI_DEV_GPU_UTIL` |
+| NVIDIA | `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}` |
 | Ascend | `npu_chip_info_utilization` |
 | DCU | `dcu_utilizationrate` |
 | HCU | `hcu_utilizationrate` |
 | MLU | `mlu_utilization` |
 | MetaX | `mx_gpu_usage` |
+
+For NVIDIA, `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}` is a presence check
+matching both legacy DCGM collectors (`3.x` through `4.8.4`, which emit
+`DCGM_FI_DEV_GPU_UTIL`) and `4.9.0+` defaults (`DCGM_FI_DEV_GPU_UTIL_RATIO`).
+When using an existing NVIDIA GPU Operator `dcgm-exporter`, disable
+HAMi-WebUI's bundled subchart (`dcgm-exporter.enabled=false`) and verify that
+the selected Prometheus scrapes the GPU Operator target. If a **custom**
+counter CSV is configured on `dcgm-exporter` `4.8.3` or `4.8.4`, select
+`DCGM_FI_DEV_GPU_UTIL` instead of `DCGM_FI_DEV_GPU_UTIL_RATIO`: those two
+releases map the `_RATIO` name to the legacy percentage field, so a ratio-based
+decoder cannot distinguish `1%` from `100%`.
 
 For NVIDIA, also query `hami_container_device_utilization_ratio` while a HAMi
 workload is active. It is NVIDIA container telemetry, not a cross-vendor

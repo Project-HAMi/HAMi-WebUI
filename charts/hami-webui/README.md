@@ -195,13 +195,22 @@ values.
 
 ### 1. About `dcgm-exporter`
 
-If `dcgm-exporter` is already installed in your cluster, you should disable it by modifying the following setting:
+If `dcgm-exporter` is already installed in your cluster (for example, managed by
+the NVIDIA GPU Operator), disable HAMi-WebUI's bundled subchart so only the
+existing exporter runs:
 
 ```yaml
 dcgm-exporter:
   enabled: false
 ```
-This ensures that the existing `dcgm-exporter` instance is used, preventing conflicts.
+
+Verify that the selected Prometheus scrapes that existing `dcgm-exporter`
+target with the presence query `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}`,
+which matches both legacy (`3.x` through `4.8.4`) and `4.9.0+` default metric
+names. If an external `dcgm-exporter` `4.8.3` or `4.8.4` installation uses a
+custom collector CSV, select `DCGM_FI_DEV_GPU_UTIL` rather than
+`DCGM_FI_DEV_GPU_UTIL_RATIO`, because those two versions map the `_RATIO` name
+to the legacy percentage field instead of a `0`–`1` ratio.
 
 
 ### 2. About `Prometheus`

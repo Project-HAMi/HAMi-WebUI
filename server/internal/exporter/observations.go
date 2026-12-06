@@ -31,17 +31,55 @@ func (s *MetricsGenerator) snapshotObservations() (resourceview.DeviceObservatio
 	return s.observations, s.supplementalObservations
 }
 
-func (s *MetricsGenerator) publishedDeviceObservations() resourceview.DeviceObservations {
-	published := s.publishedObservations()
+type telemetryScalar struct {
+	value    float64
+	sampleAt time.Time
+	known    bool
+}
+
+func (s telemetryScalar) knownAt(now time.Time) (float64, bool) {
+	if !s.known || !provider.TelemetryFinite(s.value) || s.value < 0 || s.sampleAt.IsZero() {
+		return 0, false
+	}
+	if s.sampleAt.After(now) || now.Sub(s.sampleAt) > provider.TelemetryMaxSampleAge {
+		return 0, false
+	}
+	return s.value, true
+}
+
+func scalarReading(reading provider.TelemetryReading) telemetryScalar {
+	if reading.Err != nil || reading.Selection.SampleAt.IsZero() || !provider.TelemetryFinite(reading.Selection.Value) || reading.Selection.Value < 0 {
+		return telemetryScalar{}
+	}
+	return telemetryScalar{
+		value:    reading.Selection.Value,
+		sampleAt: reading.Selection.SampleAt,
+		known:    true,
+	}
+}
+
+type deviceTelemetryExtras struct {
+	memoryTemp    telemetryScalar
+	fanSpeedP     telemetryScalar
+	lastErrorCode telemetryScalar
+	driverVersion string
+	deviceNo      string
+}
+
+func (s *MetricsGenerator) publishedDeviceTelemetry() (resourceview.DeviceObservations, map[resourceview.DeviceIdentity]deviceTelemetryExtras) {
+	s.observationsMu.RLock()
+	published := s.observations
+	extras := s.deviceExtras
+	s.observationsMu.RUnlock()
 	if len(published) == 0 {
-		return resourceview.DeviceObservations{}
+		return resourceview.DeviceObservations{}, extras
 	}
 	result := make(resourceview.DeviceObservations, len(published))
 	now := s.clockNow()
 	for identity, observation := range published {
 		result[identity] = resourceview.AgeObservation(observation, now, provider.TelemetryMaxSampleAge)
 	}
-	return result
+	return result, extras
 }
 
 // DeviceObservations never queries upstream. Both API source wrapping and the

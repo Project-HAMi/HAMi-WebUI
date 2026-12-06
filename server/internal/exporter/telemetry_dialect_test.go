@@ -139,11 +139,16 @@ func TestSyntheticTelemetryDialectRequiresZeroCoreChanges(t *testing.T) {
 	query := func(_ context.Context, expr string, evalAt time.Time) (model.Value, error) {
 		var rows model.Vector
 		add := func(name string, l model.Metric, v float64) {
+			if !strings.Contains(expr, sampleValuePrefix+name) {
+				return
+			}
 			l = l.Clone()
 			l[model.MetricNameLabel] = model.LabelValue(name)
+			l[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
 			rows = append(rows, &model.Sample{Metric: l, Value: model.SampleValue(v), Timestamp: model.Time(evalAt.UnixMilli())})
 			ts := l.Clone()
-			ts[model.MetricNameLabel] = model.LabelValue(sampleTimePrefix + name)
+			delete(ts, model.MetricNameLabel)
+			ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
 			rows = append(rows, &model.Sample{Metric: ts, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000), Timestamp: model.Time(evalAt.UnixMilli())})
 		}
 		base := model.Metric{"job": "acme-exp", "instance": "acme-node:9100", "node": "acme-node", "acme_id": "acme-0", "chip_idx": "0", "slot": "0", "model": "Acme-X1"}
@@ -213,26 +218,38 @@ func TestSingleTelemetryFlowFeedsBothLegacyAndSchema2Metrics(t *testing.T) {
 		expr := r.FormValue("query")
 		var rows []promVectorEntry
 		add := func(name string, labels map[string]string, val float64) {
-			m := make(map[string]string, len(labels)+1)
+			if !strings.Contains(expr, sampleValuePrefix+name) {
+				return
+			}
+			m := make(map[string]string, len(labels)+2)
 			for k, v := range labels {
 				m[k] = v
 			}
 			m["__name__"] = name
+			m[sampleRoleLabel] = sampleValuePrefix + name
 			rows = append(rows, promVectorEntry{Metric: m, Value: [2]any{float64(at.UnixMilli()) / 1000, strconv.FormatFloat(val, 'f', -1, 64)}})
 			ts := make(map[string]string, len(labels)+1)
 			for k, v := range labels {
 				ts[k] = v
 			}
-			ts["__name__"] = sampleTimePrefix + name
+			ts[sampleRoleLabel] = sampleTimePrefix + name
 			rows = append(rows, promVectorEntry{Metric: ts, Value: [2]any{float64(at.UnixMilli()) / 1000, strconv.FormatFloat(sampledSec, 'f', -1, 64)}})
 		}
 		if strings.Contains(expr, "timestamp(up") {
 			add("up", map[string]string{"job": "dcgm", "instance": "node-single-flow:9400", "node": nodeName}, 1)
 		} else if strings.Contains(expr, "DCGM_FI_DEV_GPU_UTIL") {
-			base := map[string]string{"job": "dcgm", "instance": "node-single-flow:9400", "node": nodeName, "UUID": deviceID}
+			base := map[string]string{
+				"job": "dcgm", "instance": "node-single-flow:9400", "node": nodeName,
+				"UUID": deviceID, "device": "nvidia0", "DCGM_FI_DRIVER_VERSION": "550.54",
+			}
 			add("DCGM_FI_DEV_GPU_UTIL", base, 42)
 			add("DCGM_FI_DEV_FB_USED", base, 10240)
 			add("DCGM_FI_DEV_FB_FREE", base, 30720)
+			add("DCGM_FI_DEV_GPU_TEMP", base, 58)
+			add("DCGM_FI_DEV_MEMORY_TEMP", base, 63)
+			add("DCGM_FI_DEV_POWER_USAGE", base, 210)
+			add("DCGM_FI_DEV_FAN_SPEED", base, 48)
+			add("DCGM_FI_DEV_XID_ERRORS", base, 0)
 		} else {
 			t.Fatalf("unexpected batch PromQL query: %s", expr)
 		}
@@ -265,6 +282,8 @@ func TestSingleTelemetryFlowFeedsBothLegacyAndSchema2Metrics(t *testing.T) {
 	}
 	forbiddenSubstrings := []string{
 		"DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_FB_FREE", "DCGM_FI_DEV_GPU_UTIL",
+		"DCGM_FI_DEV_GPU_TEMP", "DCGM_FI_DEV_MEMORY_TEMP", "DCGM_FI_DEV_POWER_USAGE",
+		"DCGM_FI_DEV_BOARD_POWER_WATTS", "DCGM_FI_DEV_FAN_SPEED", "DCGM_FI_DEV_XID_ERROR",
 		"npu_chip_info_hbm_", "npu_chip_info_utilization",
 		"hcu_usedmemory_bytes", "dcu_usedmemory_bytes", "mx_memory_", "mx_gpu_usage",
 	}
@@ -295,20 +314,32 @@ func TestSingleTelemetryFlowFeedsBothLegacyAndSchema2Metrics(t *testing.T) {
 
 	g.runOnce(context.Background())
 
-	legacyLabels := []string{nodeName, biz.NvidiaGPUDevice, deviceType, deviceID, "", ""}
+	legacyLabels := []string{nodeName, biz.NvidiaGPUDevice, deviceType, deviceID, "550.54", "nvidia0"}
 	for gauge, want := range map[*prometheus.GaugeVec]float64{
-		HamiMemoryUsed:     10240,
-		HamiMemorySize:     40960,
-		HamiMemoryUtil:     25,
-		HamiVMemoryScaling: 2,
-		HamiCoreUsed:       42,
-		HamiCoreUtil:       42,
-		HamiCoreUsedAvg:    42,
-		HamiCoreUtilAvg:    42,
+		HamiMemoryUsed:              10240,
+		HamiMemorySize:              40960,
+		HamiMemoryUtil:              25,
+		HamiVMemoryScaling:          2,
+		HamiCoreUsed:                42,
+		HamiCoreUtil:                42,
+		HamiCoreUsedAvg:             42,
+		HamiCoreUtilAvg:             42,
+		HamiDeviceTemperature:       58,
+		HamiDeviceMemoryTemperature: 63,
+		HamiDevicePower:             210,
+		HamiDeviceFanSpeedP:         48,
+		HamiDeviceLastXIDErrorCode:  0,
 	} {
 		if got := testutil.ToFloat64(gauge.WithLabelValues(legacyLabels...)); got != want {
 			t.Fatalf("legacy gauge value = %v, want %v", got, want)
 		}
+	}
+	obs := g.DeviceObservations()[resourceview.DeviceIdentity{Provider: biz.NvidiaGPUDevice, Node: nodeName, NodeUID: nodeUID, DeviceID: deviceID}]
+	if v, ok := obs.TemperatureCelsius.KnownValue(); !ok || v != 58 {
+		t.Fatalf("DeviceObservations TemperatureCelsius = (%v, %v), want (58, true)", v, ok)
+	}
+	if v, ok := obs.PowerWatts.KnownValue(); !ok || v != 210 {
+		t.Fatalf("DeviceObservations PowerWatts = (%v, %v), want (210, true)", v, ok)
 	}
 
 	reg := prometheus.NewPedanticRegistry()
@@ -479,7 +510,7 @@ func TestRunOnceIsolatesSnapshotTimeoutAndDegradesSelfMetric(t *testing.T) {
 			States:   map[string]*viewv1.FieldState{"kind": {State: resourceview.Known}},
 		}},
 	}
-	tempQuery := `avg(DCGM_FI_DEV_GPU_TEMP{UUID="` + deviceID + `"})`
+	tempQuery := `avg(mlu_temperature{uuid="MLU-timeout-isolation"})`
 	querier := &fakeInstantQuerier{query: func(ctx context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("expected fresh GenerateMetrics context, got %w", err)
@@ -493,10 +524,16 @@ func TestRunOnceIsolatesSnapshotTimeoutAndDegradesSelfMetric(t *testing.T) {
 	g := &MetricsGenerator{
 		promClient:     promClient,
 		resourceSource: &sequenceFacts{available: []resourceview.Snapshot{facts}},
-		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{{
-			Id: deviceID, AliasId: deviceID, Devmem: 81920, Devcore: 100, Count: 1,
-			Type: deviceType, NodeName: nodeName, NodeUid: nodeUID, Provider: biz.NvidiaGPUDevice,
-		}}}, log.NewStdLogger(io.Discard)),
+		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{
+			{
+				Id: deviceID, AliasId: deviceID, Devmem: 81920, Devcore: 100, Count: 1,
+				Type: deviceType, NodeName: nodeName, NodeUid: nodeUID, Provider: biz.NvidiaGPUDevice,
+			},
+			{
+				Id: "MLU-timeout-isolation", AliasId: "MLU-timeout-isolation", Devmem: 32768, Devcore: 100, Count: 1,
+				Type: "MLU370", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.CambriconGPUDevice,
+			},
+		}}, log.NewStdLogger(io.Discard)),
 		podUsecase:     biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
 		monitorService: querier,
 		interval:       time.Second,
@@ -512,7 +549,8 @@ func TestRunOnceIsolatesSnapshotTimeoutAndDegradesSelfMetric(t *testing.T) {
 	if got := testutil.ToFloat64(HamiVgpuCount.WithLabelValues(labels...)); got != 1 {
 		t.Fatalf("allocation gauge = %v, want 1", got)
 	}
-	if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues(labels...)); got != 57 {
+	mluLabels := []string{nodeName, biz.CambriconGPUDevice, "MLU370", "MLU-timeout-isolation", "", ""}
+	if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues(mluLabels...)); got != 57 {
 		t.Fatalf("temperature gauge = %v, want 57", got)
 	}
 	if got := testutil.ToFloat64(HamiWebUIMetricsRefreshSuccess); got != 0 {
@@ -521,4 +559,177 @@ func TestRunOnceIsolatesSnapshotTimeoutAndDegradesSelfMetric(t *testing.T) {
 	if got := testutil.ToFloat64(HamiWebUIMetricsRefreshLastSuccessTimestampSeconds); got != 0 {
 		t.Fatalf("last success timestamp after snapshot timeout = %v, want 0", got)
 	}
+}
+
+func TestDCGMModernCollectorAndEdgeCasesEndToEnd(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	sampledSec := float64(at.Add(-10*time.Second).UnixMilli()) / 1000
+	const (
+		nodeName   = "node-dcgm-49"
+		nodeUID    = "uid-dcgm-49"
+		gpuModern  = "GPU-modern-0"
+		gpuNoPower = "GPU-nopower-1"
+		deviceType = "H100"
+	)
+	usedBytes := float64(256*bytesPerMiB + 600*bytesPerKiB)
+	freeBytes := float64(767*bytesPerMiB + 424*bytesPerKiB)
+
+	type promVectorEntry struct {
+		Metric map[string]string `json:"metric"`
+		Value  [2]any            `json:"value"`
+	}
+	promServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		expr := r.FormValue("query")
+		var rows []promVectorEntry
+		add := func(name string, labels map[string]string, val float64) {
+			if !strings.Contains(expr, sampleValuePrefix+name) {
+				return
+			}
+			m := make(map[string]string, len(labels)+2)
+			for k, v := range labels {
+				m[k] = v
+			}
+			m["__name__"] = name
+			m[sampleRoleLabel] = sampleValuePrefix + name
+			rows = append(rows, promVectorEntry{Metric: m, Value: [2]any{float64(at.UnixMilli()) / 1000, strconv.FormatFloat(val, 'f', -1, 64)}})
+			ts := make(map[string]string, len(labels)+1)
+			for k, v := range labels {
+				ts[k] = v
+			}
+			ts[sampleRoleLabel] = sampleTimePrefix + name
+			rows = append(rows, promVectorEntry{Metric: ts, Value: [2]any{float64(at.UnixMilli()) / 1000, strconv.FormatFloat(sampledSec, 'f', -1, 64)}})
+		}
+		if strings.Contains(expr, "timestamp(up") {
+			add("up", map[string]string{"job": "dcgm-exporter", "instance": nodeName + ":9400", "node": nodeName}, 1)
+		} else if strings.Contains(expr, "DCGM_FI_DEV_BOARD_POWER_WATTS") {
+			// GPU 0: modern 4.9/4.10 collector + mixed sub-MiB floor + pod util > 1 + fan ratio > 1 + XID 0.
+			m0 := map[string]string{
+				"job": "dcgm-exporter", "instance": nodeName + ":9400", "node": nodeName,
+				"UUID": gpuModern, "device": "nvidia0", "DCGM_FI_SYSTEM_DRIVER_VERSION": "570.124",
+			}
+			add("DCGM_FI_DEV_GPU_UTIL_RATIO", m0, 0.75)
+			m0Pod := map[string]string{
+				"job": "dcgm-exporter", "instance": nodeName + ":9400", "node": nodeName,
+				"UUID": gpuModern, "device": "nvidia0", "DCGM_FI_SYSTEM_DRIVER_VERSION": "570.124",
+				"pod": "trainer", "namespace": "ml",
+			}
+			add("DCGM_FI_DEV_GPU_UTIL_RATIO", m0Pod, 1.6)
+			add("DCGM_FI_DEV_FB_USED", m0, 256)
+			add("DCGM_FI_DEV_FB_USED_BYTES", m0, usedBytes)
+			add("DCGM_FI_DEV_FB_FREE", m0, 767)
+			add("DCGM_FI_DEV_FB_FREE_BYTES", m0, freeBytes)
+			add("DCGM_FI_DEV_GPU_TEMP_CELSIUS", m0, 54)
+			add("DCGM_FI_DEV_MEMORY_TEMP_CELSIUS", m0, 62)
+			add("DCGM_FI_DEV_BOARD_POWER_WATTS", m0, 245.5)
+			add("DCGM_FI_DEV_FAN_SPEED_RATIO", m0, 1.25)
+			add("DCGM_FI_DEV_XID_ERROR", m0, 0)
+			add("DCGM_FI_DEV_XID_ERROR", m0Pod, 0)
+
+			// GPU 1: power absent, driver label omitted, fan absent, conflicting XIDs (must omit, never average).
+			m1 := map[string]string{
+				"job": "dcgm-exporter", "instance": nodeName + ":9400", "node": nodeName,
+				"UUID": gpuNoPower, "device": "nvidia1",
+			}
+			m1Pod := map[string]string{
+				"job": "dcgm-exporter", "instance": nodeName + ":9400", "node": nodeName,
+				"UUID": gpuNoPower, "device": "nvidia1", "pod": "infer",
+			}
+			add("DCGM_FI_DEV_GPU_TEMP_CELSIUS", m1, 47)
+			add("DCGM_FI_DEV_XID_ERROR", m1, 0)
+			add("DCGM_FI_DEV_XID_ERROR", m1Pod, 79)
+		} else {
+			t.Fatalf("unexpected PromQL query: %s", expr)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data":   map[string]any{"resultType": "vector", "result": rows},
+		})
+	}))
+	defer promServer.Close()
+
+	promClient, err := prom.NewClient(promServer.URL, 2*time.Second, prom.HTTPConfig{}, log.NewStdLogger(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := resourceview.Snapshot{
+		At:           at,
+		NodeCoverage: completeCoverage("node", "shared_node_informer", 1),
+		Nodes:        []resourceview.Node{{Name: nodeName, UID: nodeUID}},
+		Devices: []resourceview.Device{
+			{
+				Identity: resourceview.DeviceIdentity{Provider: biz.NvidiaGPUDevice, Node: nodeName, NodeUID: nodeUID, DeviceID: gpuModern},
+				Kind:     "physical", Vendor: "nvidia", Model: deviceType,
+				States: map[string]*viewv1.FieldState{"kind": {State: resourceview.Known}},
+			},
+			{
+				Identity: resourceview.DeviceIdentity{Provider: biz.NvidiaGPUDevice, Node: nodeName, NodeUID: nodeUID, DeviceID: gpuNoPower},
+				Kind:     "physical", Vendor: "nvidia", Model: deviceType,
+				States: map[string]*viewv1.FieldState{"kind": {State: resourceview.Known}},
+			},
+		},
+	}
+	monitor := &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+		if strings.Contains(req.GetQuery(), "DCGM_FI_") {
+			t.Fatalf("monitorService unexpectedly queried DCGM metric: %s", req.GetQuery())
+		}
+		return &pb.InstantResponse{}, nil
+	}}
+	g := &MetricsGenerator{
+		promClient:     promClient,
+		resourceSource: &sequenceFacts{available: []resourceview.Snapshot{facts}},
+		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{
+			{Id: gpuModern, AliasId: gpuModern, Devmem: 81920, Devcore: 100, Count: 8, Type: deviceType, NodeName: nodeName, NodeUid: nodeUID, Provider: biz.NvidiaGPUDevice},
+			{Id: gpuNoPower, AliasId: gpuNoPower, Devmem: 81920, Devcore: 100, Count: 8, Type: deviceType, NodeName: nodeName, NodeUid: nodeUID, Provider: biz.NvidiaGPUDevice},
+		}}, log.NewStdLogger(io.Discard)),
+		podUsecase:     biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
+		monitorService: monitor,
+		interval:       30 * time.Second,
+		timeout:        5 * time.Second,
+		now:            func() time.Time { return at },
+		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+	}
+	resetRefreshSelfMetrics(t)
+	t.Cleanup(func() { deleteTrackedTestCells(g) })
+
+	g.runOnce(context.Background())
+
+	modernLabels := []string{nodeName, biz.NvidiaGPUDevice, deviceType, gpuModern, "570.124", "nvidia0"}
+	for gauge, want := range map[*prometheus.GaugeVec]float64{
+		HamiCoreUtil:                75,
+		HamiMemorySize:              1024,
+		HamiDeviceTemperature:       54,
+		HamiDeviceMemoryTemperature: 62,
+		HamiDevicePower:             245.5,
+		HamiDeviceFanSpeedP:         125,
+		HamiDeviceLastXIDErrorCode:  0,
+	} {
+		if got := testutil.ToFloat64(gauge.WithLabelValues(modernLabels...)); got != want {
+			t.Fatalf("modern GPU gauge = %v, want %v", got, want)
+		}
+	}
+	modernObs := g.DeviceObservations()[resourceview.DeviceIdentity{Provider: biz.NvidiaGPUDevice, Node: nodeName, NodeUID: nodeUID, DeviceID: gpuModern}]
+	if gotUsed, ok := modernObs.MemoryUsedBytes.KnownValue(); !ok || gotUsed != usedBytes {
+		t.Fatalf("modern MemoryUsedBytes = (%v, %v), want (%v, true)", gotUsed, ok, usedBytes)
+	}
+	if gotTemp, ok := modernObs.TemperatureCelsius.KnownValue(); !ok || gotTemp != 54 {
+		t.Fatalf("modern TemperatureCelsius = (%v, %v), want (54, true)", gotTemp, ok)
+	}
+	if gotPower, ok := modernObs.PowerWatts.KnownValue(); !ok || gotPower != 245.5 {
+		t.Fatalf("modern PowerWatts = (%v, %v), want (245.5, true)", gotPower, ok)
+	}
+
+	noPowerLabels := map[string]string{
+		"node": nodeName, "provider": biz.NvidiaGPUDevice, "device_type": deviceType,
+		"device_uuid": gpuNoPower, "driver_version": "", "device_no": "nvidia1",
+	}
+	assertGaugeLabelsPresent(t, HamiVgpuCount, noPowerLabels, true)
+	assertGaugeLabelsPresent(t, HamiDeviceTemperature, noPowerLabels, true)
+	if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues(nodeName, biz.NvidiaGPUDevice, deviceType, gpuNoPower, "", "nvidia1")); got != 47 {
+		t.Fatalf("no-power GPU temperature = %v, want 47", got)
+	}
+	assertGaugeLabelsPresent(t, HamiDevicePower, noPowerLabels, false)
+	assertGaugeLabelsPresent(t, HamiDeviceFanSpeedP, noPowerLabels, false)
+	assertGaugeLabelsPresent(t, HamiDeviceLastXIDErrorCode, noPowerLabels, false)
 }
