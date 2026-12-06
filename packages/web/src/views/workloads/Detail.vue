@@ -100,7 +100,6 @@
                 >
                   <t-popup
                     v-model:visible="relatedGpuOpen"
-                    destroy-on-close
                     theme="light"
                     trigger="click"
                     placement="bottom"
@@ -122,7 +121,7 @@
                       </button>
                     </template>
                     <template #content>
-                      <div class="relative-gpu-tooltip-content">
+                      <div v-if="relatedGpuOpen" class="relative-gpu-tooltip-content">
                         <div class="popup-title">{{ dt('task.relatedGpu') }}</div>
                         <table class="related-gpu-table">
                           <thead>

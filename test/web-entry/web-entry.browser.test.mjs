@@ -11653,9 +11653,32 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     await page.keyboard.press('Tab')
     assert.equal(await migLink.evaluate((el) => el === document.activeElement), true, 'Tab from Related GPU trigger must focus the registered accelerator link')
     await page.keyboard.press('Escape')
-    await popup.waitFor({ state: 'hidden' })
+    await popup.waitFor({ state: 'detached' })
     assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
     assert.equal(await trigger.evaluate((el) => el === document.activeElement), true, 'Escape must restore focus to Related GPU trigger')
+    // Closed popup must leave no focusable accelerator links in the DOM.
+    assert.equal(await page.locator('.related-gpu-popover a.node-link-container').count(), 0)
+
+    // Rapid Esc -> 0ms -> Space and Esc -> 100ms -> Enter reopen must keep the popup mounted and keyboard-navigable (no destroy-on-close race).
+    await page.keyboard.press('Space')
+    await popup.waitFor({ state: 'visible' })
+    await delay(250)
+    assert.equal(await popup.isVisible(), true, 'Immediate 0ms Space reopen must remain visible after leave transition window')
+    await page.keyboard.press('Tab')
+    assert.equal(await migLink.evaluate((el) => el === document.activeElement), true, 'Tab after 0ms Space reopen must reach the registered accelerator link')
+    await page.keyboard.press('Escape')
+    await popup.waitFor({ state: 'detached' })
+    assert.equal(await trigger.evaluate((el) => el === document.activeElement), true)
+    await delay(100)
+    await page.keyboard.press('Enter')
+    await popup.waitFor({ state: 'visible' })
+    await delay(250)
+    assert.equal(await popup.isVisible(), true, '100ms Enter reopen must remain visible after leave transition window')
+    await page.keyboard.press('Tab')
+    assert.equal(await migLink.evaluate((el) => el === document.activeElement), true, 'Tab after 100ms Enter reopen must reach the registered accelerator link')
+    await page.keyboard.press('Escape')
+    await popup.waitFor({ state: 'detached' })
+    assert.equal(await trigger.evaluate((el) => el === document.activeElement), true)
 
     // Split & Occupancy keeps BOTH cards (including empty allocationShape HCU) without fake charts or false Abnormal badges.
     const splits = page.locator('.workload-split .device-split[aria-busy="false"]')
