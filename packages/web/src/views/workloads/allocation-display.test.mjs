@@ -170,6 +170,18 @@ test('container memory display preserves per-card values when uniform and shows 
   assert.deepEqual(resolveContainerMemoryDisplay({
     allocatedDevices: 2,
     allocatedMem: 16384,
+    deviceIds: ['gpu-0', 'gpu-1'],
+  }), { value: '8 GiB', labelKey: 'task.singleCardMemory' });
+
+  assert.deepEqual(resolveContainerMemoryDisplay({
+    allocatedDevices: 2,
+    allocatedMem: 30720,
+    deviceIds: ['GPU-one', 'GPU-one'],
+  }), { value: '30 GiB', labelKey: 'task.totalCardMemory' });
+
+  assert.deepEqual(resolveContainerMemoryDisplay({
+    allocatedDevices: 2,
+    allocatedMem: 16384,
   }), { value: '8 GiB', labelKey: 'task.singleCardMemory' });
 
   assert.deepEqual(resolveContainerMemoryDisplay(null), {

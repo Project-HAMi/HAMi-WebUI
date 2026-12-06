@@ -157,36 +157,28 @@ export const resolveContainerMemoryDisplay = (detail) => {
   const deviceMemories = devices.map((device) => readNonNegativeNumber(device?.allocatedMem));
 
   if (devices.length > 1) {
-    const byPhysicalId = new Map();
+    const seenIds = new Set();
     let hasMissingId = false;
     let hasRepeatedPhysicalId = false;
     let allKnown = true;
     for (let index = 0; index < devices.length; index += 1) {
       const id = readText(devices[index]?.id);
-      const mem = deviceMemories[index];
-      if (mem === undefined) allKnown = false;
+      if (deviceMemories[index] === undefined) allKnown = false;
       if (!id) {
         hasMissingId = true;
         continue;
       }
-      if (byPhysicalId.has(id)) {
-        hasRepeatedPhysicalId = true;
-        const prev = byPhysicalId.get(id);
-        byPhysicalId.set(id, prev !== undefined && mem !== undefined ? prev + mem : undefined);
-      } else {
-        byPhysicalId.set(id, mem);
-      }
+      if (seenIds.has(id)) hasRepeatedPhysicalId = true;
+      else seenIds.add(id);
     }
-    const cardMemories = Array.from(byPhysicalId.values());
     const uniformDistinctCards = !hasMissingId
       && !hasRepeatedPhysicalId
       && allKnown
-      && cardMemories.length === devices.length
-      && cardMemories.every((mem) => mem === cardMemories[0])
-      && (allocatedDevices === undefined || allocatedDevices === cardMemories.length)
-      && (allocatedMem === undefined || Math.abs(cardMemories[0] * cardMemories.length - allocatedMem) <= 1);
+      && deviceMemories.every((mem) => mem === deviceMemories[0])
+      && (allocatedDevices === undefined || allocatedDevices === devices.length)
+      && (allocatedMem === undefined || Math.abs(deviceMemories[0] * devices.length - allocatedMem) <= 1);
     if (uniformDistinctCards) {
-      return { value: formatGiB(cardMemories[0]), labelKey: 'task.singleCardMemory' };
+      return { value: formatGiB(deviceMemories[0]), labelKey: 'task.singleCardMemory' };
     }
     const totalMiB = allocatedMem !== undefined
       ? allocatedMem
@@ -207,6 +199,10 @@ export const resolveContainerMemoryDisplay = (detail) => {
   }
 
   if (allocatedDevices > 0 && allocatedMem !== undefined) {
+    const rawIds = Array.isArray(detail.deviceIds) ? detail.deviceIds.map(readText).filter(Boolean) : [];
+    if (rawIds.length > 1 && new Set(rawIds).size < rawIds.length) {
+      return { value: formatGiB(allocatedMem), labelKey: 'task.totalCardMemory' };
+    }
     return { value: formatGiB(allocatedMem / allocatedDevices), labelKey: 'task.singleCardMemory' };
   }
   return { value: '--', labelKey: 'task.singleCardMemory' };

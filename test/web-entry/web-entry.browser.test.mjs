@@ -11424,6 +11424,7 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
   }
 
   const dupId = 'GPU-dup-container'
+  const wrongNodeId = 'HCU-other-node-200'
   const delayedNodeUid = 'uid-node-lag'
   const delayedNodeName = 'node-watch-lag'
   const delayedNodeContainer = {
@@ -11435,17 +11436,18 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     nodeUid: '',
     status: 'success',
     type: 'NVIDIA',
-    vendor: 'NVIDIA',
-    allocatedDevices: 1,
-    allocatedCores: 50,
+    vendor: '',
+    allocatedDevices: 2,
+    allocatedCores: 70,
     allocatedCoresKnown: true,
-    allocatedMem: 8192,
-    allocationShape: 'soft',
-    deviceIds: [dupId],
+    allocatedMem: 12288,
+    allocationShape: '',
+    deviceIds: [dupId, wrongNodeId],
     images: ['registry.k8s.io/pause:3.10'],
     createTime: '2026-10-26T00:47:22+08:00',
     devices: [
       { id: dupId, type: 'NVIDIA', allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 8192, allocationShape: 'soft', template: '' },
+      { id: wrongNodeId, type: 'HCU-K100_AI', allocatedCores: 20, allocatedCoresKnown: true, allocatedMem: 4096, allocationShape: '', template: '' },
     ],
     owner: { apiVersion: 'v1', kind: 'Pod', name: 'lagging-node-pod', uid: 'pod-node-lag' },
   }
@@ -11538,6 +11540,33 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
         json: { code: 404, reason: 'RESOURCE_GPU_NOT_FOUND', message: 'Accelerator device was not found' },
       })
     }
+    if (id === wrongNodeId) {
+      if (!nodeUid) {
+        // Sole global match lives on another node; container detail must reject it by nodeName.
+        return route.fulfill({
+          json: {
+            uuid: wrongNodeId,
+            nodeUid: 'uid-other-node',
+            nodeName: 'other-node',
+            type: 'HCU-WRONG-NODE',
+            vendor: 'HCU',
+            mode: '',
+            health: true,
+            vgpuUsed: 1,
+            vgpuTotal: 4,
+            coreUsed: 20,
+            coreTotal: 100,
+            coreUsedKnown: true,
+            memoryUsed: 4096,
+            memoryTotal: 65536,
+          },
+        })
+      }
+      return route.fulfill({
+        status: 404,
+        json: { code: 404, reason: 'RESOURCE_GPU_NOT_FOUND', message: 'Accelerator device was not found' },
+      })
+    }
     if (id === dupId) {
       if (!nodeUid) {
         return route.fulfill({
@@ -11593,6 +11622,9 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
         total: 1,
       })
     }
+    if (deviceId === wrongNodeId) {
+      return fulfillWorkloadFixture(route, { items: [], total: 0 })
+    }
     return route.continue()
   })
 
@@ -11625,14 +11657,18 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     ))
     assert.equal(new Set(desktopRowTops).size, 1, `1280px resource cards should stay on one row: ${JSON.stringify(desktopRowTops)}`)
 
-    // P2-15 pending lookup: while node-scoped /api/v1/device is still in-flight, Related GPU renders both UUIDs as plain text (zero dead links).
+    // P2-15 pending lookup: while node-scoped /api/v1/device is still in-flight, both DeviceSplit and Related GPU render plain text (zero bare/speculative links).
+    assert.equal(await page.locator('.workload-split .device-split[aria-busy="true"] a.device-split__uuid').count(), 0, 'Pending DeviceSplit cards must not render bare UUID links')
+    assert.equal(await page.locator('.workload-split .device-split[aria-busy="true"] span.device-split__uuid--plain').count(), 2)
     const trigger = page.locator('.gpu-eye-trigger')
     await trigger.focus()
     assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+    assert.equal(await trigger.getAttribute('aria-haspopup'), null, 'Disclosure table button must not announce menu semantics')
     await page.keyboard.press('Enter')
     const popup = page.locator('.relative-gpu-tooltip-content')
     await popup.waitFor({ state: 'visible' })
     assert.equal(await trigger.getAttribute('aria-expanded'), 'true')
+    assert.equal(await trigger.getAttribute('aria-controls'), 'related-gpu-popover-content')
     const popupTitle = (await popup.locator('.popup-title').textContent()).trim()
     assert.equal(popupTitle, 'Related GPU')
     assert.doesNotMatch(popupTitle, /：/)
@@ -11700,33 +11736,45 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     assert.match(await migSplit.textContent(), /10 GiB/)
     assert.equal(await migSplit.locator('.device-split__health').count(), 0, 'Unverified registration health must not trigger false Abnormal badge')
 
-    // P1-12 narrow layout: 720px expanded sidebar (EN & ZH) and 390px collapsed wrap cleanly without crushing or overlapping "14 GiB".
+    // P1-12 narrow layout: 720px expanded sidebar (EN & ZH) and 390px collapsed wrap both Basic Info and Resource Overview cards cleanly without clipping or overlap.
     const assertOverviewCardsReadable = async(label) => {
-      const check = await page.locator('.workload-overview .row-card').evaluateAll((cards) => {
-        const rects = cards.map((card) => card.getBoundingClientRect())
-        let overlaps = false
-        for (let i = 0; i < rects.length; i += 1) {
-          for (let j = i + 1; j < rects.length; j += 1) {
-            const a = rects[i]
-            const b = rects[j]
-            if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) {
-              overlaps = true
+      const check = await page.evaluate(() => {
+        const hasOverlap = (elements) => {
+          const rects = elements.map((el) => el.getBoundingClientRect())
+          for (let i = 0; i < rects.length; i += 1) {
+            for (let j = i + 1; j < rects.length; j += 1) {
+              const a = rects[i]
+              const b = rects[j]
+              if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) {
+                return true
+              }
             }
           }
+          return false
         }
-        const memCard = cards[2]
+        const basicCards = Array.from(document.querySelectorAll('.basic-info-cards .basic-info-card'))
+        const modelCard = basicCards[2]
+        const modelCardRect = modelCard.getBoundingClientRect()
+        const modelChildClipped = Array.from(modelCard.querySelectorAll('.gpu-model-item, .gpu-model-item .t-tag, .gpu-model-item .gpu-count'))
+          .some((el) => el.getBoundingClientRect().right > modelCardRect.right + 1)
+        const resourceCards = Array.from(document.querySelectorAll('.workload-overview .row-card'))
+        const memCard = resourceCards[2]
         const memRect = memCard.getBoundingClientRect()
         const infoRect = memCard.querySelector('.row-card-content-info').getBoundingClientRect()
-        const titleEl = memCard.querySelector('.row-card-title')
-        const titleRect = titleEl.getBoundingClientRect()
+        const titleRect = memCard.querySelector('.row-card-title').getBoundingClientRect()
         return {
-          overlaps,
+          basicOverlaps: hasOverlap(basicCards),
+          modelChildClipped,
+          modelCardOverflow: modelCard.scrollWidth > modelCard.clientWidth + 1,
+          overlaps: hasOverlap(resourceCards),
           infoWidth: infoRect.width,
-          titleWidth: titleRect.width,
           titleClippedRight: titleRect.right > memRect.right + 1,
           cardOverflow: memCard.scrollWidth > memCard.clientWidth + 1,
         }
       })
+      assert.equal(check.basicOverlaps, false, `${label}: basic info cards overlapped: ${JSON.stringify(check)}`)
+      assert.equal(check.modelChildClipped, false, `${label}: GPU model tag/count overflowed outside card: ${JSON.stringify(check)}`)
+      assert.equal(check.modelCardOverflow, false, `${label}: GPU model card overflowed: ${JSON.stringify(check)}`)
       assert.equal(check.overlaps, false, `${label}: resource cards overlapped: ${JSON.stringify(check)}`)
       assert.ok(check.infoWidth >= 60, `${label}: value container crushed: ${JSON.stringify(check)}`)
       assert.equal(check.titleClippedRight, false, `${label}: 14 GiB clipped outside card: ${JSON.stringify(check)}`)
@@ -11777,15 +11825,23 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     assert.equal(await singleHcuSplit.locator('.device-split__health').count(), 0)
     assert.equal(await singleHcuSplit.locator('.split-row.is-current').count(), 1)
 
-    // When container detail omits nodeUid, listContainers falls back to nodeName and resolves cleanly once listNodes populates nodeUid.
+    // When container detail omits nodeUid, listContainers falls back to nodeName, wrong-node 200 responses are rejected as missing, and 409 recovers once listNodes populates nodeUid.
     await page.goto(`${target}${basePath}workloads/${delayedNodeContainer.podUid}/containers/${delayedNodeContainer.name}`, { waitUntil: 'domcontentloaded' })
     await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
     await waitUntil(() => dupContainerQueries.some((q) => !q.nodeUid && q.nodeName === delayedNodeName), 'Expected initial split holder query to scope by nodeName when nodeUid is empty')
+    const wrongNodeSplit = page.locator('.workload-split .device-split[aria-busy="false"]').filter({ hasText: wrongNodeId })
+    await wrongNodeSplit.waitFor()
+    assert.equal(await wrongNodeSplit.locator('a.device-split__uuid').count(), 0, 'Wrong-node 200 device must not link to another node')
+    assert.equal((await wrongNodeSplit.locator('span.device-split__uuid--plain').textContent()).trim(), wrongNodeId)
+    assert.doesNotMatch(await wrongNodeSplit.textContent(), /64 GiB|HCU-WRONG-NODE/, 'Wrong-node 200 response must not adopt another node capacity or model')
+    assert.match(await wrongNodeSplit.textContent(), /Device memory unknown/)
+    assert.equal(await wrongNodeSplit.locator('.split-row.is-current').count(), 1)
     releaseLagNodes()
-    const resolvedDupSplit = page.locator('.workload-split .device-split[aria-busy="false"]')
+    const resolvedDupSplit = page.locator('.workload-split .device-split[aria-busy="false"]').filter({ hasText: dupId })
     await waitUntil(async() => (await resolvedDupSplit.locator('.split-row.is-current').count()) === 1, 'Expected split card to recover once listNodes resolves nodeUid')
     assert.ok(dupContainerQueries.some((q) => q.nodeUid === delayedNodeUid && !q.nodeName), 'Expected retry holder query to scope by resolved nodeUid')
     assert.equal(await resolvedDupSplit.locator(`a.device-split__uuid[href="${basePath}accelerators/${dupId}?nodeUid=${delayedNodeUid}"]`).count(), 1)
+    assert.equal(await wrongNodeSplit.locator('a.device-split__uuid').count(), 0)
   } finally {
     releaseDevices?.()
     releaseDeviceLookup?.()

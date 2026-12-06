@@ -81,7 +81,7 @@
                 <div v-if="gpuModelList.length === 0">--</div>
                 <div v-else class="gpu-model-container">
                   <div v-for="(item, index) in gpuModelList" :key="`${item.model}-${index}`" class="gpu-model-item">
-                    <t-tag theme="default" size="medium" variant="light">{{ item.model }}</t-tag>
+                    <t-tag theme="default" size="medium" variant="light" :title="item.model">{{ item.model }}</t-tag>
                     <span class="gpu-count">× {{ item.count }}</span>
                   </div>
                 </div>
@@ -115,13 +115,13 @@
                         class="gpu-eye-trigger"
                         :aria-label="dt('task.relatedGpu')"
                         :aria-expanded="String(relatedGpuOpen)"
-                        aria-haspopup="true"
+                        :aria-controls="relatedGpuOpen ? RELATED_GPU_POPUP_ID : undefined"
                       >
                         <svg-icon icon="related-gpu-eye" class="gpu-eye-icon" aria-hidden="true" />
                       </button>
                     </template>
                     <template #content>
-                      <div v-if="relatedGpuOpen" class="relative-gpu-tooltip-content">
+                      <div v-if="relatedGpuOpen" :id="RELATED_GPU_POPUP_ID" class="relative-gpu-tooltip-content">
                         <div class="popup-title">{{ dt('task.relatedGpu') }}</div>
                         <table class="related-gpu-table">
                           <thead>
@@ -498,18 +498,24 @@ const loadDeviceSplit = async (split, generation = workloadSplitGeneration) => {
       ),
     ]);
     if (controller.signal.aborted || generation !== workloadSplitGeneration) return;
-    if (card !== null) {
-      if (!card || typeof card !== 'object' || !card.uuid) {
+    let resolvedCard = card;
+    if (resolvedCard !== null) {
+      if (!resolvedCard || typeof resolvedCard !== 'object' || !resolvedCard.uuid) {
         throw new Error('Device not found');
       }
-      if (scopeNodeUid && card.nodeUid && card.nodeUid !== scopeNodeUid) {
+      const cardNodeUid = resolvedCard.nodeUid || resolvedCard.node_uid || '';
+      const cardNodeName = resolvedCard.nodeName || resolvedCard.node_name || '';
+      if (scopeNodeUid && cardNodeUid && cardNodeUid !== scopeNodeUid) {
         throw new Error('Device node mismatch');
+      }
+      if (!scopeNodeUid && scopeNodeName && cardNodeName && cardNodeName !== scopeNodeName) {
+        resolvedCard = null;
       }
     }
     const page = parseDeviceSplitPage(workloads, 100);
     let containers = page.items;
-    if (card) {
-      split.device = { ...card, uuid: split.uuid, nodeUid: card.nodeUid || scopeNodeUid };
+    if (resolvedCard) {
+      split.device = { ...resolvedCard, uuid: split.uuid, nodeUid: resolvedCard.nodeUid || scopeNodeUid };
     } else {
       const currentPodUid = detail.value?.podUid;
       const currentName = detail.value?.name;
@@ -570,6 +576,7 @@ const coresUnknownReason = computed(() => {
 const relatedGpuOpen = ref(false);
 const relatedGpuPopoverRef = ref(null);
 const relatedGpuTriggerRef = ref(null);
+const RELATED_GPU_POPUP_ID = 'related-gpu-popover-content';
 const RELATED_GPU_POPPER_OPTIONS = Object.freeze({ strategy: 'fixed' });
 const attachRelatedGpuPopup = () => relatedGpuPopoverRef.value || document.body;
 const closeRelatedGpuPopup = (event) => {
@@ -835,9 +842,10 @@ watch(
 
   .basic-info-cards {
     width: 100%;
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
     gap: 8px;
-    align-items: center;
+    align-items: stretch;
     margin-top: 0;
     margin-bottom: 16px;
   }
@@ -847,13 +855,11 @@ watch(
     flex-direction: column;
     align-items: flex-start;
     justify-content: center;
-    flex: 1;
     border-radius: 8px;
     padding: 15px 20px;
     background: #f5f7fa;
     box-shadow: none;
     min-width: 0;
-    align-self: normal;
   }
 
   .basic-info-card-title {
@@ -861,6 +867,7 @@ watch(
     align-items: center;
     justify-content: flex-start;
     gap: 4px;
+    width: 100%;
     color: #1d2b3a;
     font-size: 16px;
     font-weight: 500;
@@ -887,6 +894,7 @@ watch(
   }
 
   .gpu-count {
+    flex-shrink: 0;
     color: #324558;
     font-size: 14px;
     font-weight: 500;
@@ -895,6 +903,9 @@ watch(
   }
 
   :deep(.t-tag) {
+    display: block;
+    flex: 0 1 auto;
+    min-width: 0;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;

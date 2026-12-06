@@ -20,12 +20,12 @@
               </span>
             </t-tag>
           </span>
-          <span v-if="device.missing" class="device-split__uuid device-split__uuid--plain" :title="device.uuid">
-            {{ device.uuid }}
-          </span>
-          <RouterLink v-else class="device-split__uuid" :to="{ name: 'accelerator-detail', params: { uuid: device.uuid }, ...(device.nodeUid ? { query: { nodeUid: device.nodeUid } } : {}) }" :title="device.uuid" :aria-label="$t('card.split.deviceLink', { id: device.uuid })">
+          <RouterLink v-if="status === 'ready' && !device.missing" class="device-split__uuid" :to="{ name: 'accelerator-detail', params: { uuid: device.uuid }, ...(device.nodeUid ? { query: { nodeUid: device.nodeUid } } : {}) }" :title="device.uuid" :aria-label="$t('card.split.deviceLink', { id: device.uuid })">
             {{ device.uuid }}
           </RouterLink>
+          <span v-else class="device-split__uuid device-split__uuid--plain" :title="device.uuid">
+            {{ device.uuid }}
+          </span>
         </div>
       </div>
       <p v-if="showSummary && hasSummary" class="device-split__summary">
