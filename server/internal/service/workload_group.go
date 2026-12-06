@@ -256,38 +256,82 @@ func (s *WorkloadService) GetWorkloadGroup(ctx context.Context, req *pb.GetWorkl
 }
 
 // AttachContainerOwners resolves and attaches the owning workload root to each
-// container row whose Pod exists in the owner projection.
+// container row whose Pod exists in the Pod cache, using UID-scoped lookups so
+// single-container and paginated container routes never scan the entire cluster.
 func (s *WorkloadService) AttachContainerOwners(ctx context.Context, rows []*pb.ContainerReply) {
 	if s == nil || s.containers == nil || len(rows) == 0 {
 		return
 	}
-	podOwners, err := s.containers.pod.ListPodOwnerMeta(ctx)
-	if err != nil || len(podOwners) == 0 {
-		return
-	}
+	seen := make(map[string]struct{}, len(rows))
+	cached := make(map[string]biz.PodOwnerMeta, len(rows))
 	podUIDs := make([]string, 0, len(rows))
-	for _, row := range rows {
-		if row != nil && row.PodUid != "" {
-			podUIDs = append(podUIDs, row.PodUid)
-		}
-	}
-	s.prewarmOwners(ctx, podOwners, podUIDs)
-	resolved := make(map[string]*pb.WorkloadOwner, len(rows))
 	for _, row := range rows {
 		if row == nil || row.PodUid == "" {
 			continue
 		}
-		if owner, cached := resolved[row.PodUid]; cached {
-			row.Owner = owner
+		if _, done := seen[row.PodUid]; done {
 			continue
 		}
-		if _, ok := podOwners[row.PodUid]; !ok {
+		seen[row.PodUid] = struct{}{}
+		meta, ok, err := s.containers.pod.GetPodOwnerMeta(ctx, row.PodUid)
+		if err != nil {
+			return
+		}
+		if ok {
+			cached[row.PodUid] = meta
+			podUIDs = append(podUIDs, row.PodUid)
+		}
+	}
+	if len(podUIDs) == 0 {
+		return
+	}
+	lookup := func(uid string) (biz.PodOwnerMeta, bool) {
+		if meta, ok := cached[uid]; ok {
+			return meta, true
+		}
+		// Resolve LWS leader Pods on demand by UID without listing the cluster.
+		meta, ok, err := s.containers.pod.GetPodOwnerMeta(ctx, uid)
+		if err != nil || !ok {
+			return biz.PodOwnerMeta{}, false
+		}
+		return meta, true
+	}
+	s.prewarmOwners(ctx, lookup, podUIDs)
+	resolvedByPod := make(map[string]ownerChain, len(podUIDs))
+	resolvedDirect := make(map[string]ownerChain, len(podUIDs))
+	for _, row := range rows {
+		if row == nil || row.PodUid == "" {
 			continue
 		}
-		chain := s.resolveOwner(ctx, row.PodUid, row.AppName, row.Namespace, podOwners)
-		owner := toProtoOwner(chain.root)
-		resolved[row.PodUid] = owner
-		row.Owner = owner
+		if chain, ok := resolvedByPod[row.PodUid]; ok {
+			row.Owner = toProtoOwner(chain.root)
+			continue
+		}
+		meta, ok := cached[row.PodUid]
+		if !ok {
+			continue
+		}
+		podName := row.AppName
+		if podName == "" {
+			podName = meta.Name
+		}
+		namespace := row.Namespace
+		if namespace == "" {
+			namespace = meta.Namespace
+		}
+		var chain ownerChain
+		if meta.Owner != nil && meta.Owner.UID != "" {
+			if cachedDirect, hit := resolvedDirect[meta.Owner.UID]; hit {
+				chain = cachedDirect
+			} else {
+				chain = s.resolveOwner(ctx, row.PodUid, podName, namespace, lookup)
+				resolvedDirect[meta.Owner.UID] = chain
+			}
+		} else {
+			chain = s.resolveOwner(ctx, row.PodUid, podName, namespace, lookup)
+		}
+		resolvedByPod[row.PodUid] = chain
+		row.Owner = toProtoOwner(chain.root)
 	}
 }
 
@@ -316,8 +360,12 @@ func (s *WorkloadService) buildWorkloadGroups(
 			candidateSet[uid] = struct{}{}
 		}
 	}
+	lookupPodOwner := func(uid string) (biz.PodOwnerMeta, bool) {
+		meta, ok := podOwners[uid]
+		return meta, ok
+	}
 	candidateUIDs := slices.Sorted(maps.Keys(candidateSet))
-	s.prewarmOwners(ctx, podOwners, candidateUIDs)
+	s.prewarmOwners(ctx, lookupPodOwner, candidateUIDs)
 
 	byKey := map[string]*workloadGroupAccum{}
 	order := make([]string, 0, 64)
@@ -391,11 +439,11 @@ func (s *WorkloadService) buildWorkloadGroups(
 			if cached, ok := resolvedDirect[meta.Owner.UID]; ok {
 				chain = cached
 			} else {
-				chain = s.resolveOwner(ctx, uid, meta.Name, meta.Namespace, podOwners)
+				chain = s.resolveOwner(ctx, uid, meta.Name, meta.Namespace, lookupPodOwner)
 				resolvedDirect[meta.Owner.UID] = chain
 			}
 		} else {
-			chain = s.resolveOwner(ctx, uid, meta.Name, meta.Namespace, podOwners)
+			chain = s.resolveOwner(ctx, uid, meta.Name, meta.Namespace, lookupPodOwner)
 		}
 		// Long-lived controllers never admit terminated-only Pods (avoids scaled-to-0 evicted ghosts).
 		if isTerminalPodPhase(meta.Phase) && isLongLivedController(chain.root.Kind) {
@@ -450,7 +498,7 @@ func (s *WorkloadService) buildWorkloadGroups(
 			(ownerIs(*meta.Owner, "batch", "Job") || meta.Role != "") {
 			var cached bool
 			if chain, cached = resolvedCompanion[meta.Owner.UID]; !cached {
-				chain = s.resolveOwner(ctx, uid, meta.Name, meta.Namespace, podOwners)
+				chain = s.resolveOwner(ctx, uid, meta.Name, meta.Namespace, lookupPodOwner)
 				resolvedCompanion[meta.Owner.UID] = chain
 			}
 			g = byKey[groupKey(meta.Namespace, chain.root)]

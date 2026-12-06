@@ -172,6 +172,7 @@ const (
 // PodOwnerReader reads controller ownership, PodReady, and spec-complete container metadata from the Pod cache.
 type PodOwnerReader interface {
 	ListPodOwnerMeta(ctx context.Context) (map[string]PodOwnerMeta, error)
+	GetPodOwnerMeta(ctx context.Context, podUID string) (PodOwnerMeta, bool, error)
 }
 
 type PodRepo interface {
@@ -201,6 +202,16 @@ func (uc *PodUseCase) ListPodOwnerMeta(ctx context.Context) (map[string]PodOwner
 		return reader.ListPodOwnerMeta(ctx)
 	}
 	return map[string]PodOwnerMeta{}, nil
+}
+
+func (uc *PodUseCase) GetPodOwnerMeta(ctx context.Context, podUID string) (PodOwnerMeta, bool, error) {
+	if uc == nil || uc.repo == nil || podUID == "" {
+		return PodOwnerMeta{}, false, nil
+	}
+	if reader, ok := uc.repo.(PodOwnerReader); ok {
+		return reader.GetPodOwnerMeta(ctx, podUID)
+	}
+	return PodOwnerMeta{}, false, nil
 }
 
 func (uc *PodUseCase) ListAllContainers(ctx context.Context) ([]*Container, error) {

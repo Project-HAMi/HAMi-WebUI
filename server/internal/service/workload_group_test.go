@@ -5,6 +5,8 @@ import (
 	"math/big"
 	"os"
 	"slices"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +26,8 @@ import (
 type wgTestPodRepo struct {
 	containers []*biz.Container
 	owners     map[string]biz.PodOwnerMeta
+	listCalls  atomic.Int32
+	getCalls   atomic.Int32
 }
 
 func (r *wgTestPodRepo) NodeHolders(_ context.Context, _, _ string) (biz.NodeHolders, error) {
@@ -39,7 +43,13 @@ func (r *wgTestPodRepo) FindOne(_ context.Context, podUID, name string) (*biz.Co
 	return nil, os.ErrNotExist
 }
 func (r *wgTestPodRepo) ListPodOwnerMeta(context.Context) (map[string]biz.PodOwnerMeta, error) {
+	r.listCalls.Add(1)
 	return r.owners, nil
+}
+func (r *wgTestPodRepo) GetPodOwnerMeta(_ context.Context, podUID string) (biz.PodOwnerMeta, bool, error) {
+	r.getCalls.Add(1)
+	meta, ok := r.owners[podUID]
+	return meta, ok, nil
 }
 
 type wgTestNodeRepo struct {
@@ -2298,4 +2308,170 @@ func TestCodeRabbitQuickWinRegressions(t *testing.T) {
 	if !groupMatchesStatus(partialGroup, workloadStatusPartial) || !groupMatchesStatus(partialGroup, biz.ContainerStatusWaiting) {
 		t.Fatalf("partial group must match both exact status=partial and waiting bucket")
 	}
+}
+
+func TestAttachContainerOwnersUIDScopedMatchesBuildWorkloadGroups(t *testing.T) {
+	ctx := context.Background()
+	dev := &biz.DeviceInfo{Id: "GPU-0", AliasId: "GPU-0", NodeName: "n1", NodeUid: "n1-uid", Provider: biz.NvidiaGPUDevice, Type: "NVIDIA-A100", Devmem: 81920, Mode: "hami-core"}
+	nodes := []*biz.Node{{Name: "n1", Uid: "n1-uid", Devices: []*biz.DeviceInfo{dev}}}
+
+	rsRef := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "dep-rs", UID: "rs-1"}
+	deployRef := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "Deployment", Name: "dep", UID: "deploy-1"}
+	lwsWorkerSTS := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "lws-0", UID: "lws-sts-worker"}
+	lwsLeaderPod := &biz.WorkloadOwnerRef{APIVersion: "v1", Kind: "Pod", Name: "lws-0", UID: "pod-lws-leader"}
+	lwsLeaderSTS := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "lws", UID: "lws-sts-leader"}
+	lwsRoot := &biz.WorkloadOwnerRef{APIVersion: "leaderworkerset.x-k8s.io/v1", Kind: "LeaderWorkerSet", Name: "lws", UID: "lws-1"}
+	jobRef := &biz.WorkloadOwnerRef{APIVersion: "batch/v1", Kind: "Job", Name: "cron-run-1", UID: "job-1"}
+	cronRef := &biz.WorkloadOwnerRef{APIVersion: "batch/v1", Kind: "CronJob", Name: "nightly", UID: "cron-1"}
+
+	makeGPUOwnerMeta := func(uid, name string, owner *biz.WorkloadOwnerRef, role, roleKind string) biz.PodOwnerMeta {
+		return biz.PodOwnerMeta{
+			PodUID: uid, Namespace: "ml", Name: name, NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true,
+			Owner: owner, Role: role, RoleKind: roleKind,
+			Containers:           []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+			ContainerAllocations: map[string]biz.ContainerDevices{"app": {{UUID: "GPU-0", Type: "NVIDIA-A100", Vendor: biz.NvidiaGPUDevice, Usedmem: 1024, Usedcores: 10}}},
+		}
+	}
+
+	owners := map[string]biz.PodOwnerMeta{
+		"pod-dep-a":      makeGPUOwnerMeta("pod-dep-a", "dep-a", rsRef, "", ""),
+		"pod-dep-b":      makeGPUOwnerMeta("pod-dep-b", "dep-b", rsRef, "", ""),
+		"pod-lws-worker": makeGPUOwnerMeta("pod-lws-worker", "lws-0-1", lwsWorkerSTS, "0", biz.PodRoleKindReplicaGroup),
+		// LWS leader Pod is a CPU Pod not present in container rows; must be resolved on demand by UID.
+		"pod-lws-leader": {
+			PodUID: "pod-lws-leader", Namespace: "ml", Name: "lws-0", NodeName: "n1",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true,
+			Owner: lwsLeaderSTS, Role: "0", RoleKind: biz.PodRoleKindReplicaGroup,
+			Containers: []biz.PodContainerSummary{{Name: "leader", Kind: "regular", Status: biz.ContainerStatusSuccess}},
+		},
+		"pod-cron-job":   makeGPUOwnerMeta("pod-cron-job", "cron-run-1-abc", jobRef, "", ""),
+		"pod-standalone": makeGPUOwnerMeta("pod-standalone", "standalone", nil, "", ""),
+	}
+	// Populate 500 unrelated Pods to verify AttachContainerOwners never scans them.
+	for i := 0; i < 500; i++ {
+		uid := "unrelated-" + strconv.Itoa(i)
+		owners[uid] = biz.PodOwnerMeta{
+			PodUID: uid, Namespace: "other", Name: uid, Phase: string(corev1.PodRunning),
+			Owner: &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs-" + uid, UID: "rs-" + uid},
+		}
+	}
+
+	resolver := &wgStubOwnerResolver{
+		parents: map[string]OwnerResolution{
+			"rs-1":           {Parent: deployRef},
+			"lws-sts-worker": {Parent: lwsLeaderPod},
+			"lws-sts-leader": {Parent: lwsRoot},
+			"job-1":          {Parent: cronRef},
+		},
+	}
+
+	podRepo := &wgTestPodRepo{owners: owners}
+	nodeUC := biz.NewNodeUsecase(&wgTestNodeRepo{nodes: nodes, devices: []*biz.DeviceInfo{dev}}, log.DefaultLogger)
+	podUC := biz.NewPodUseCase(podRepo, log.DefaultLogger)
+	svc := NewWorkloadService(NewContainerService(nodeUC, podUC), biz.NewSchedulingUsecase(&schedulingTestRepository{}), resolver, nil)
+
+	rows := []*pb.ContainerReply{
+		{PodUid: "pod-dep-a", AppName: "dep-a", Name: "app", Namespace: "ml"},
+		{PodUid: "pod-dep-a", AppName: "dep-a", Name: "app-2", Namespace: "ml"},
+		{PodUid: "pod-dep-b", AppName: "dep-b", Name: "app", Namespace: "ml"},
+		{PodUid: "pod-lws-worker", AppName: "lws-0-1", Name: "app", Namespace: "ml"},
+		{PodUid: "pod-cron-job", AppName: "cron-run-1-abc", Name: "app", Namespace: "ml"},
+		{PodUid: "pod-standalone", AppName: "standalone", Name: "app", Namespace: "ml"},
+		{PodUid: "pod-missing", AppName: "gone", Name: "app", Namespace: "ml"},
+	}
+
+	svc.AttachContainerOwners(ctx, rows)
+
+	if got := podRepo.listCalls.Load(); got != 0 {
+		t.Fatalf("AttachContainerOwners called ListPodOwnerMeta %d times, want 0 (must stay UID-scoped)", got)
+	}
+	// 6 distinct requested Pod UIDs (including pod-missing) + on-demand LWS leader lookup (prewarm + resolve).
+	if got := podRepo.getCalls.Load(); got > 10 {
+		t.Fatalf("AttachContainerOwners called GetPodOwnerMeta %d times, expected bounded UID-scoped lookups (not 500 unrelated pods)", got)
+	}
+
+	// Build full workload groups to prove zero behavior drift between AttachContainerOwners and buildWorkloadGroups.
+	groups, _, err := svc.buildWorkloadGroups(ctx, nil, groupFilters{})
+	if err != nil {
+		t.Fatalf("buildWorkloadGroups: %v", err)
+	}
+	groupOwnerByPod := map[string]*pb.WorkloadOwner{}
+	for _, g := range groups {
+		for _, p := range g.effectivePods {
+			groupOwnerByPod[p.summary.PodUid] = g.owner
+		}
+	}
+	for _, row := range rows {
+		if row.PodUid == "pod-missing" {
+			if row.Owner != nil {
+				t.Fatalf("missing pod got unexpected owner %+v", row.Owner)
+			}
+			continue
+		}
+		want := groupOwnerByPod[row.PodUid]
+		if want == nil {
+			t.Fatalf("buildWorkloadGroups missing pod %s", row.PodUid)
+		}
+		if !proto.Equal(row.Owner, want) {
+			t.Fatalf("AttachContainerOwners(%s) = %+v, buildWorkloadGroups = %+v", row.PodUid, row.Owner, want)
+		}
+	}
+
+	// Sibling Pods sharing rs-1 must stay consistent even if a second lookup would fail.
+	flaky := &flakyOnceOwnerResolver{}
+	flakyRepo := &wgTestPodRepo{owners: map[string]biz.PodOwnerMeta{
+		"pod-dep-a": owners["pod-dep-a"],
+		"pod-dep-b": owners["pod-dep-b"],
+	}}
+	svcFlaky := NewWorkloadService(
+		NewContainerService(nodeUC, biz.NewPodUseCase(flakyRepo, log.DefaultLogger)),
+		biz.NewSchedulingUsecase(&schedulingTestRepository{}),
+		flaky,
+		nil,
+	)
+	sibRows := []*pb.ContainerReply{
+		{PodUid: "pod-dep-a", AppName: "dep-a", Name: "app", Namespace: "ml"},
+		{PodUid: "pod-dep-b", AppName: "dep-b", Name: "app", Namespace: "ml"},
+	}
+	svcFlaky.AttachContainerOwners(ctx, sibRows)
+	if sibRows[0].Owner.GetUid() != "dep-1" || sibRows[1].Owner.GetUid() != "dep-1" || flaky.calls != 1 {
+		t.Fatalf("sibling AttachContainerOwners = (%+v, %+v) resolverCalls=%d, want both dep-1 with 1 call", sibRows[0].Owner, sibRows[1].Owner, flaky.calls)
+	}
+
+	// Single-container lookup with owner lookup disabled (resolver==nil) touches exactly 1 UID and 0 List calls.
+	disabledRepo := &wgTestPodRepo{owners: owners}
+	svcDisabled := NewWorkloadService(
+		NewContainerService(nodeUC, biz.NewPodUseCase(disabledRepo, log.DefaultLogger)),
+		biz.NewSchedulingUsecase(&schedulingTestRepository{}),
+		nil,
+		nil,
+	)
+	single := []*pb.ContainerReply{{PodUid: "pod-dep-a", AppName: "dep-a", Name: "app", Namespace: "ml"}}
+	svcDisabled.AttachContainerOwners(ctx, single)
+	if disabledRepo.listCalls.Load() != 0 || disabledRepo.getCalls.Load() != 1 {
+		t.Fatalf("ownerLookup=false calls: list=%d get=%d, want 0 and 1", disabledRepo.listCalls.Load(), disabledRepo.getCalls.Load())
+	}
+	if single[0].Owner == nil || single[0].Owner.Kind != "ReplicaSet" || single[0].Owner.Uid != "rs-1" {
+		t.Fatalf("ownerLookup=false owner = %+v, want ReplicaSet/rs-1", single[0].Owner)
+	}
+
+	// Concurrent calls with prewarmOwners and on-demand LWS leader resolution must remain race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			batch := []*pb.ContainerReply{
+				{PodUid: "pod-dep-a", AppName: "dep-a", Name: "app", Namespace: "ml"},
+				{PodUid: "pod-lws-worker", AppName: "lws-0-1", Name: "app", Namespace: "ml"},
+				{PodUid: "pod-cron-job", AppName: "cron-run-1-abc", Name: "app", Namespace: "ml"},
+			}
+			svc.AttachContainerOwners(ctx, batch)
+			if batch[0].Owner.GetUid() != "deploy-1" || batch[1].Owner.GetUid() != "lws-1" || batch[2].Owner.GetUid() != "job-1" {
+				t.Errorf("concurrent AttachContainerOwners mismatch: %+v %+v %+v", batch[0].Owner, batch[1].Owner, batch[2].Owner)
+			}
+		}()
+	}
+	wg.Wait()
 }

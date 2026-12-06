@@ -21,6 +21,15 @@ type NodeAssignment struct {
 	reservedAt   int64
 }
 
+func (a NodeAssignment) equal(other NodeAssignment) bool {
+	return a.UID == other.UID &&
+		a.nodeBirth.Equal(other.nodeBirth) &&
+		a.boundBy.Equal(other.boundBy) &&
+		a.hasScheduleTime == other.hasScheduleTime &&
+		a.reservedNode == other.reservedNode &&
+		a.reservedAt == other.reservedAt
+}
+
 // Observe returns the accumulated evidence and whether this allocation conflicts
 // with the observed node. Pod creation alone says nothing about binding time.
 func (a NodeAssignment) Observe(pod *corev1.Pod, node *corev1.Node, allocations []AllocationSnapshot) (NodeAssignment, bool) {

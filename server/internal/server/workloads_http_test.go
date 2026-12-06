@@ -52,6 +52,10 @@ func (r *workloadsHTTPPodRepo) FindOne(_ context.Context, podUID, name string) (
 func (r *workloadsHTTPPodRepo) ListPodOwnerMeta(context.Context) (map[string]biz.PodOwnerMeta, error) {
 	return r.meta, nil
 }
+func (r *workloadsHTTPPodRepo) GetPodOwnerMeta(_ context.Context, podUID string) (biz.PodOwnerMeta, bool, error) {
+	meta, ok := r.meta[podUID]
+	return meta, ok, nil
+}
 
 func TestReleasedReplicaSetDoesNotRedirectToFormerDeployment(t *testing.T) {
 	ctx := context.Background()

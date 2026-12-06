@@ -81,6 +81,16 @@ func NewPodRepo(data *Data, logger log.Logger, config *conf.Bootstrap, catalog d
 	return repo, nil
 }
 
+const podUIDIndex = "pod-uid"
+
+func podUIDIndexFunc(obj interface{}) ([]string, error) {
+	p, ok := obj.(*corev1.Pod)
+	if !ok || p == nil || p.UID == "" {
+		return nil, nil
+	}
+	return []string{string(p.UID)}, nil
+}
+
 func (r *podRepo) init(catalog devicecatalog.Source) error {
 	// Pod events read their node, so the node cache is filled first.
 	r.nodeLister = r.data.informers.Core().V1().Nodes().Lister()
@@ -93,8 +103,11 @@ func (r *podRepo) init(catalog devicecatalog.Source) error {
 	// After the lister exists and before the first sync, so no configuration change is missed.
 	catalog.Subscribe(r.onCatalogChange)
 	informer := pods.Informer()
-	// An index on the existing informer, not another watch.
-	if err := informer.AddIndexers(cache.Indexers{schedulingGPUIndex: r.schedulingIndex}); err != nil {
+	// Indexes on the existing informer, not another watch.
+	if err := informer.AddIndexers(cache.Indexers{
+		schedulingGPUIndex: r.schedulingIndex,
+		podUIDIndex:        podUIDIndexFunc,
+	}); err != nil {
 		return fmt.Errorf("index pods: %w", err)
 	}
 	r.podIndexer = informer.GetIndexer()
@@ -144,15 +157,12 @@ func (r *podRepo) addPod(ctx context.Context, obj interface{}) {
 		return
 	}
 	pod, ok := obj.(*corev1.Pod)
-	if !ok {
+	if !ok || pod == nil {
 		r.log.Error("unknown add object type")
 		return
 	}
-	nodeID, ok := pod.Annotations[util.AssignedNodeAnnotations]
-	if !ok {
-		return
-	}
-	if biz.IsPodInTerminatedState(pod) {
+	nodeID := pod.Annotations[util.AssignedNodeAnnotations]
+	if nodeID == "" || biz.IsPodInTerminatedState(pod) {
 		r.delPod(pod)
 		return
 	}
@@ -380,10 +390,18 @@ func (r *podRepo) onDeletedPod(obj interface{}) {
 }
 
 func (r *podRepo) delPod(pod *corev1.Pod) {
+	if pod == nil {
+		return
+	}
+	r.mutex.RLock()
+	_, exists := r.pods[pod.UID]
+	r.mutex.RUnlock()
+	if !exists {
+		return
+	}
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
-	pi, ok := r.pods[pod.UID]
-	if ok {
+	if pi, ok := r.pods[pod.UID]; ok {
 		r.log.Infof("Deleted pod %s with node ID %s", pi.Name, pi.NodeID)
 		delete(r.pods, pod.UID)
 	}
@@ -799,25 +817,95 @@ func (r *podRepo) ListPodOwnerMeta(ctx context.Context) (map[string]biz.PodOwner
 	return out, nil
 }
 
+// GetPodOwnerMeta returns the lightweight ownership projection for a single Pod UID
+// from the local Pod informer index without scanning or decoding unrelated Pods.
+func (r *podRepo) GetPodOwnerMeta(ctx context.Context, podUID string) (biz.PodOwnerMeta, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return biz.PodOwnerMeta{}, false, err
+	}
+	if r == nil || podUID == "" {
+		return biz.PodOwnerMeta{}, false, nil
+	}
+	pod, ok, err := r.podByUID(podUID)
+	if err != nil || !ok {
+		return biz.PodOwnerMeta{}, false, err
+	}
+	return projectPodOwnerOnly(pod), true, nil
+}
+
+func (r *podRepo) podByUID(uid string) (*corev1.Pod, bool, error) {
+	if r.podIndexer != nil {
+		if objs, err := r.podIndexer.ByIndex(podUIDIndex, uid); err == nil {
+			for _, obj := range objs {
+				if pod, ok := obj.(*corev1.Pod); ok && pod != nil && string(pod.UID) == uid {
+					return pod, true, nil
+				}
+			}
+			return nil, false, nil
+		}
+	}
+	if r.podLister == nil {
+		return nil, false, nil
+	}
+	pods, err := r.podLister.List(labels.Everything())
+	if err != nil {
+		return nil, false, err
+	}
+	for _, pod := range pods {
+		if pod != nil && string(pod.UID) == uid {
+			return pod, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func projectPodOwnerOnly(pod *corev1.Pod) biz.PodOwnerMeta {
+	meta := biz.PodOwnerMeta{
+		PodUID:    string(pod.UID),
+		Namespace: pod.Namespace,
+		Name:      pod.Name,
+		NodeName:  pod.Spec.NodeName,
+		CreatedAt: pod.CreationTimestamp.Time,
+		Owner:     podControllingOwner(pod),
+	}
+	meta.Role, meta.RoleKind = podRole(pod.Labels)
+	return meta
+}
+
+func podControllingOwner(pod *corev1.Pod) *biz.WorkloadOwnerRef {
+	if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; isMirror {
+		return nil
+	}
+	for i := range pod.OwnerReferences {
+		ref := pod.OwnerReferences[i]
+		if ref.Controller != nil && *ref.Controller {
+			// Static/mirror Pods owned by Node must stay standalone Pod rows.
+			if ref.Kind == "Node" {
+				return nil
+			}
+			return &biz.WorkloadOwnerRef{
+				APIVersion: ref.APIVersion,
+				Kind:       ref.Kind,
+				Name:       ref.Name,
+				UID:        string(ref.UID),
+			}
+		}
+	}
+	return nil
+}
+
 func (r *podRepo) projectPodOwnerMeta(
 	pod *corev1.Pod,
 	recognized map[corev1.ResourceName]struct{},
 	ascendSnap *devicecatalog.Snapshot,
 ) biz.PodOwnerMeta {
-	meta := biz.PodOwnerMeta{
-		PodUID:          string(pod.UID),
-		Namespace:       pod.Namespace,
-		Name:            pod.Name,
-		NodeName:        pod.Spec.NodeName,
-		Phase:           string(pod.Status.Phase),
-		PodReason:       pod.Status.Reason,
-		PodMessage:      pod.Status.Message,
-		Deleting:        pod.DeletionTimestamp != nil,
-		CreatedAt:       pod.CreationTimestamp.Time,
-		CompletionIndex: pod.Labels["batch.kubernetes.io/job-completion-index"],
-		ReplicaIndex:    pod.Labels["training.kubeflow.org/replica-index"],
-	}
-	meta.Role, meta.RoleKind = podRole(pod.Labels)
+	meta := projectPodOwnerOnly(pod)
+	meta.Phase = string(pod.Status.Phase)
+	meta.PodReason = pod.Status.Reason
+	meta.PodMessage = pod.Status.Message
+	meta.Deleting = pod.DeletionTimestamp != nil
+	meta.CompletionIndex = pod.Labels["batch.kubernetes.io/job-completion-index"]
+	meta.ReplicaIndex = pod.Labels["training.kubeflow.org/replica-index"]
 	meta.Containers = buildPodContainerSummaries(pod, recognized, ascendSnap)
 
 	hasGPUReq := false
@@ -848,24 +936,6 @@ func (r *podRepo) projectPodOwnerMeta(
 			meta.PodReadyMessage = cond.Message
 			meta.PodReady = cond.Status == corev1.ConditionTrue
 			break
-		}
-	}
-	if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; !isMirror {
-		for i := range pod.OwnerReferences {
-			ref := pod.OwnerReferences[i]
-			if ref.Controller != nil && *ref.Controller {
-				// Static/mirror Pods owned by Node must stay standalone Pod rows.
-				if ref.Kind == "Node" {
-					break
-				}
-				meta.Owner = &biz.WorkloadOwnerRef{
-					APIVersion: ref.APIVersion,
-					Kind:       ref.Kind,
-					Name:       ref.Name,
-					UID:        string(ref.UID),
-				}
-				break
-			}
 		}
 	}
 	return meta

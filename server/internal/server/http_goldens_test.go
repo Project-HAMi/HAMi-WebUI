@@ -421,6 +421,10 @@ type workloadGoldenPodRepo struct {
 func (r *workloadGoldenPodRepo) ListPodOwnerMeta(context.Context) (map[string]biz.PodOwnerMeta, error) {
 	return r.owners, nil
 }
+func (r *workloadGoldenPodRepo) GetPodOwnerMeta(_ context.Context, podUID string) (biz.PodOwnerMeta, bool, error) {
+	meta, ok := r.owners[podUID]
+	return meta, ok, nil
+}
 
 type workloadGoldenSchedulingRepo struct {
 	pods []*biz.SchedulingPod

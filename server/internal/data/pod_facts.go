@@ -3,10 +3,12 @@ package data
 import (
 	"fmt"
 
+	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 
+	viewv1 "vgpu/api/observability/v1"
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/podfacts"
 	"vgpu/internal/resourceview"
@@ -96,6 +98,10 @@ func (r *podRepo) onFactsPod(obj interface{}) {
 	if !ok || pod == nil || r.facts == nil {
 		return
 	}
+	r.syncPodFacts(pod, nil)
+}
+
+func (r *podRepo) syncPodFacts(pod *corev1.Pod, beforeCommit func()) {
 	snapshot := r.factsCatalog.Snapshot()
 	nodeName := pod.Spec.NodeName
 	if nodeName == "" {
@@ -106,36 +112,60 @@ func (r *podRepo) onFactsPod(obj interface{}) {
 		node, _ = r.nodeLister.Get(nodeName)
 	}
 	evidence, options := r.hamiFactEvidence(pod, node, snapshot)
-	assignment, conflict := r.facts.NodeAssignment(pod.UID).Observe(pod, node, evidence.Allocations)
-	if conflict {
-		for i := range evidence.Allocations {
-			source := &evidence.Allocations[i]
-			source.Source.State, source.Source.Reason = resourceview.Unknown, "identity_conflict"
-			source.Source.Params = map[string]string{"identity": "node_uid_replaced"}
-			source.Complete = false
-			source.HasAllocationEvidence = source.HasAllocationEvidence || len(source.Records) > 0
-		}
-	}
-	facts, err := podfacts.Extract(pod, evidence, options)
-	if err != nil {
-		r.log.Warnf("Pod facts %s/%s: %v", pod.Namespace, pod.Name, err)
-		return
-	}
-	r.facts.PutWithRevision(facts, func() bool {
+	baseAllocations := evidence.Allocations
+	inputRevision := factInputRevision(snapshot, node)
+	current := func() bool {
 		if !r.isCachedVersion(pod) || r.factsCatalog.Snapshot() != snapshot {
 			return false
 		}
 		if nodeName != "" {
-			current, err := r.nodeLister.Get(nodeName)
+			cur, err := r.nodeLister.Get(nodeName)
 			if node == nil {
 				return err != nil
 			}
-			if err != nil || current.UID != node.UID || current.ResourceVersion != node.ResourceVersion {
+			if err != nil || cur.UID != node.UID || cur.ResourceVersion != node.ResourceVersion {
 				return false
 			}
 		}
 		return true
-	}, factInputRevision(snapshot, node), assignment)
+	}
+	for {
+		expected := r.facts.NodeAssignment(pod.UID)
+		assignment, conflict := expected.Observe(pod, node, baseAllocations)
+		if conflict {
+			evidence.Allocations = markIdentityConflict(baseAllocations)
+		} else {
+			evidence.Allocations = baseAllocations
+		}
+		facts, err := podfacts.Extract(pod, evidence, options)
+		if err != nil {
+			r.log.Warnf("Pod facts %s/%s: %v", pod.Namespace, pod.Name, err)
+			return
+		}
+		if beforeCommit != nil {
+			beforeCommit()
+		}
+		committed, assignmentChanged := r.facts.PutIfAssignmentUnchanged(facts, current, inputRevision, expected, assignment)
+		if committed || !assignmentChanged {
+			return
+		}
+	}
+}
+
+func markIdentityConflict(base []podfacts.AllocationSnapshot) []podfacts.AllocationSnapshot {
+	out := make([]podfacts.AllocationSnapshot, len(base))
+	for i, source := range base {
+		if source.Source != nil {
+			cloned := proto.Clone(source.Source).(*viewv1.SourceState)
+			cloned.State, cloned.Reason = resourceview.Unknown, "identity_conflict"
+			cloned.Params = map[string]string{"identity": "node_uid_replaced"}
+			source.Source = cloned
+		}
+		source.Complete = false
+		source.HasAllocationEvidence = source.HasAllocationEvidence || len(source.Records) > 0
+		out[i] = source
+	}
+	return out
 }
 
 func factInputRevision(catalog *devicecatalog.Snapshot, node *corev1.Node) string {

@@ -3,6 +3,8 @@ package data
 import (
 	"context"
 	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -434,4 +436,151 @@ func TestNVIDIAAllocationShapeUsesRecordsAndSourceEvidence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOnFactsPodAtomicSubmitPreventsLostNodeUID(t *testing.T) {
+	t.Run("missing_node_interleaved_with_node_add_and_delete", func(t *testing.T) {
+		catalog := &mutableCatalog{current: loadedTestCatalog(t)}
+		p := factTestPod()
+		p.Spec.InitContainers = nil
+		p.Spec.EphemeralContainers = nil
+		p.Annotations = map[string]string{
+			util.AssignedNodeAnnotations:             "node-a",
+			util.SupportDevices[util.NvidiaGPUDevice]: "GPU-a,NVIDIA,4096,20:;",
+		}
+
+		nodeIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		r := ascendTestRepo(t, catalog)
+		r.nodeLister = listers.NewNodeLister(nodeIndexer)
+		r.facts = podfacts.NewLedger()
+		r.factsCatalog = catalog
+		r.podIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+			cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+			factsNodeIndex: func(obj interface{}) ([]string, error) {
+				pod, ok := obj.(*corev1.Pod)
+				if !ok {
+					return nil, nil
+				}
+				return []string{pod.Spec.NodeName}, nil
+			},
+		})
+		r.podLister = listers.NewPodLister(r.podIndexer)
+		if err := r.podIndexer.Add(p); err != nil {
+			t.Fatal(err)
+		}
+
+		nodeOld := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:              "node-a",
+			UID:               "node-old",
+			ResourceVersion:   "1",
+			CreationTimestamp: metav1.NewTime(time.Unix(50, 0)),
+		}}
+
+		// Reproduce the exact race window: outer syncPodFacts observes node==nil and
+		// expected==NodeAssignment{}; before it commits, node-old appears, records its
+		// UID via onFactsNode, and disappears so outer current() still returns true.
+		var attempts atomic.Int32
+		r.syncPodFacts(p, func() {
+			if attempts.Add(1) == 1 {
+				if err := nodeIndexer.Add(nodeOld); err != nil {
+					t.Errorf("add nodeOld: %v", err)
+				}
+				r.onFactsNode(nodeOld)
+				if err := nodeIndexer.Delete(nodeOld); err != nil {
+					t.Errorf("delete nodeOld: %v", err)
+				}
+			}
+		})
+
+		if got := attempts.Load(); got < 2 {
+			t.Fatalf("syncPodFacts attempts = %d, want >= 2 CAS retry after concurrent assignment update", got)
+		}
+		entry, ok := r.facts.Get(p.UID)
+		if !ok {
+			t.Fatal("missing pod entry after atomic sync")
+		}
+		if entry.Assignment.UID != "node-old" {
+			t.Fatalf("stale missing-node commit dropped NodeAssignment UID: got %q, want %q", entry.Assignment.UID, "node-old")
+		}
+		if wantRev := factInputRevision(catalog.Snapshot(), nil); entry.InputRevision != wantRev {
+			t.Fatalf("InputRevision = %q, want %q", entry.InputRevision, wantRev)
+		}
+
+		// A subsequent replacement node with a new UID must trigger identity_conflict.
+		nodeNew := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:              "node-a",
+			UID:               "node-new",
+			ResourceVersion:   "2",
+			CreationTimestamp: metav1.NewTime(time.Unix(200, 0)),
+		}}
+		if err := nodeIndexer.Add(nodeNew); err != nil {
+			t.Fatal(err)
+		}
+		r.onFactsNode(nodeNew)
+		afterReplace, ok := r.facts.Get(p.UID)
+		if !ok {
+			t.Fatal("missing pod entry after replacement node")
+		}
+		if afterReplace.Assignment.UID != "node-old" {
+			t.Fatalf("replacement node overwrote NodeAssignment UID: got %q, want %q", afterReplace.Assignment.UID, "node-old")
+		}
+		if len(afterReplace.Occupancies) != 0 || afterReplace.Facts.Containers[0].Allocations[0].Source.Reason != "identity_conflict" {
+			t.Fatalf("replacement node did not trigger identity_conflict: occupancies=%+v source=%+v",
+				afterReplace.Occupancies, afterReplace.Facts.Containers[0].Allocations[0].Source)
+		}
+	})
+
+	t.Run("concurrent_node_pod_and_read_repair_race", func(t *testing.T) {
+		catalog := &mutableCatalog{current: loadedTestCatalog(t)}
+		p := factTestPod()
+		p.Spec.InitContainers = nil
+		p.Spec.EphemeralContainers = nil
+		p.Annotations = map[string]string{
+			util.AssignedNodeAnnotations:             "node-a",
+			util.SupportDevices[util.NvidiaGPUDevice]: "GPU-a,NVIDIA,4096,20:;",
+		}
+		nodeOld := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:              "node-a",
+			UID:               "node-old",
+			ResourceVersion:   "1",
+			CreationTimestamp: metav1.NewTime(time.Unix(50, 0)),
+		}}
+		client := newResourceTestClient(nodeOld, p)
+		r, _ := startResourceTestSource(t, client, catalog, map[string]string{"NVIDIA": ""})
+		awaitContinuity(t, func() bool {
+			return r.facts.NodeAssignment(p.UID).UID == "node-old"
+		})
+
+		nodeIndexer := r.data.informers.Core().V1().Nodes().Informer().GetIndexer()
+		var wg sync.WaitGroup
+		var lostUID atomic.Bool
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for j := 0; j < 60; j++ {
+					switch id {
+					case 0:
+						r.onFactsPod(p)
+					case 1:
+						r.onFactsNode(nodeOld)
+					case 2:
+						_, _ = r.ListPodOwnerMeta(context.Background())
+					case 3:
+						_ = nodeIndexer.Delete(nodeOld)
+						r.onFactsPod(p)
+						_ = nodeIndexer.Add(nodeOld)
+						r.onFactsNode(nodeOld)
+					}
+					if uid := r.facts.NodeAssignment(p.UID).UID; uid != "node-old" {
+						lostUID.Store(true)
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+		if lostUID.Load() || r.facts.NodeAssignment(p.UID).UID != "node-old" {
+			t.Fatalf("concurrent updates lost NodeAssignment UID: final=%+v", r.facts.NodeAssignment(p.UID))
+		}
+	})
 }
