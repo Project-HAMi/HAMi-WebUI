@@ -18,6 +18,7 @@ import {
   createGate,
   fulfillWorkloadFixture,
   mockLocalSearchLists,
+  settleTimerWindow,
   waitForSidebar,
   waitUntil,
   workloadGroupFixture,
@@ -1179,6 +1180,7 @@ test('PR 2 compact topology distinguishes 40/41 unready from 41/41 all ready and
     assert.match(compact40En, /1 member unready/)
     assert.doesNotMatch(compact40En, /All ready/)
     await setLang('zh-CN')
+    assert.equal((await page.locator('.topology-group__count').textContent()).trim(), '40/41')
     const compact40Zh = (await page.locator('.topology-group__compact').textContent()).trim()
     assert.match(compact40Zh, /1 个成员未就绪/)
     assert.doesNotMatch(compact40Zh, /全部就绪/)
@@ -1190,6 +1192,7 @@ test('PR 2 compact topology distinguishes 40/41 unready from 41/41 all ready and
     assert.equal(await page.locator('.topology-group__compact .is-unready').count(), 0)
     assert.match((await page.locator('.topology-group__compact').textContent()).trim(), /全部就绪/)
     await setLang('en')
+    assert.equal((await page.locator('.topology-group__count').textContent()).trim(), '41/41')
     assert.equal(await page.locator('.topology-group__compact .is-unready').count(), 0)
     assert.match((await page.locator('.topology-group__compact').textContent()).trim(), /All ready/)
 
@@ -1232,6 +1235,7 @@ test('PR 2 compact topology distinguishes 40/41 unready from 41/41 all ready and
 test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourceNames hint, neutral topology copy, and error guard', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
+    await page.clock.install()
     let oldRsCalls = 0
     let ptjCalls = 0
     let includeNvidiaCard = false
@@ -1339,9 +1343,20 @@ test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourc
       assert.match(scopedHref, /deviceId=GPU-dup/)
       assert.match(scopedHref, /nodeUid=uid-n2/)
 
+      const nodesReply = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/api/v1/nodes'))
+      const devicesReply = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/api/v1/devices'))
       await page.goto(`${target}${basePath}workloads?deviceId=GPU-dup`, { waitUntil: 'domcontentloaded' })
+      await Promise.all([nodesReply, devicesReply])
       const ambiguousLink = page.locator('.workload-table a.workload-group-name', { hasText: 'qwen-dup' })
       await ambiguousLink.waitFor()
+      // Prove the UI has consumed both nodes' device records before asserting the ambiguous ID omits nodeUid.
+      await page.locator('.workload-filters .filter-popover-trigger').click()
+      const dupPopover = page.locator('.filter-popover')
+      await dupPopover.waitFor()
+      await dupPopover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
+      await dupPopover.getByRole('option', { name: /GPU-dup.*node-1/ }).waitFor()
+      await dupPopover.getByRole('option', { name: /GPU-dup.*node-2/ }).waitFor()
+      await page.keyboard.press('Escape')
       const ambiguousHref = await ambiguousLink.getAttribute('href')
       assert.match(ambiguousHref, /deviceId=GPU-dup/)
       assert.doesNotMatch(ambiguousHref, /nodeUid=/)
@@ -1350,12 +1365,14 @@ test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourc
       await page.goto(`${target}${basePath}workloads/old-rs-uid`, { waitUntil: 'domcontentloaded' })
       await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
       await page.locator('.topology-canvas').waitFor()
-      await delay(50)
+      await settleTimerWindow(page)
       assert.equal(oldRsCalls, 1)
       assert.equal(ptjCalls, 0)
       await page.getByRole('button', { name: 'Refresh', exact: true }).click()
       await waitUntil(() => ptjCalls === 1, 'Retry/Refresh after redirect must fetch canonical UID ptj-1')
       await page.locator('.topology-canvas').waitFor()
+      await settleTimerWindow(page)
+      assert.equal(ptjCalls, 1)
 
       // F04: Neutral topology labels ("Accelerators", "Accelerators in Use", "1 card") + vendor-aware Card Inspector ("NPU details" / "GPU details").
       const colTitles = await page.locator('.topology-col__title').allTextContents()
@@ -1437,6 +1454,7 @@ test('PR 2 handles nodeUid forwarding, single-fetch redirectUid, pending resourc
 test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs terminating hints, FilterPopover keyboard flow, and Container Namespace facet', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
+    await page.clock.install()
     let oldRsCalls = 0
     let ptjCalls = 0
     const containerQueries = []
@@ -1539,7 +1557,7 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
     await qwenLink.click()
     await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1') && url.searchParams.get('deviceId') === 'GPU-dup' && url.searchParams.get('nodeUid') === 'uid-n2')
     await page.locator('.workload-inspector .inspector-section--split').waitFor()
-    await delay(50)
+    await settleTimerWindow(page)
     assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
     assert.equal(oldRsCalls, 1)
     assert.equal(ptjCalls, 0)
@@ -1549,7 +1567,7 @@ test('Round 1.5 covers filtered redirect back/revisit, Ascend memory-only vs ter
     await page.goto(`${target}${basePath}workloads/old-rs-uid?deviceId=GPU-dup&nodeUid=uid-n2`, { waitUntil: 'domcontentloaded' })
     await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1'))
     await page.locator('.workload-inspector .inspector-section--split').waitFor()
-    await delay(50)
+    await settleTimerWindow(page)
     assert.equal(await page.locator('.gpu-card.is-selected').count(), 1)
     assert.equal(oldRsCalls, 2)
     assert.equal(ptjCalls, 0)

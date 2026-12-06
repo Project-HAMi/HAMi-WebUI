@@ -196,6 +196,12 @@ export const waitForSidebar = (page) => page.locator('.page-aside').evaluate(asy
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
 })
 
+export async function settleTimerWindow(page, ms = 600) {
+  await page.clock.runFor(ms)
+  await page.clock.resume()
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+}
+
 export async function assertNoHorizontalOverflow(page, message = 'Page overflows horizontally') {
   const dimensions = await page.evaluate(() => ({
     document: document.documentElement.scrollWidth,
@@ -250,29 +256,24 @@ export async function captureTrendScreenshot(page, name) {
 
 export async function assertRefreshAnimation(page, button, originalIcon) {
   assert.ok(await originalIcon.evaluate((element) => element.isConnected), 'Refreshing must retain the same refresh SVG')
+  assert.equal(
+    await page.evaluate(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches),
+    false,
+    'assertRefreshAnimation requires reducedMotion: no-preference'
+  )
   const icon = button.locator('.refresh-button__icon')
   const animation = () => icon.evaluate((element) => {
     const style = getComputedStyle(element)
     return [style.animationName, style.animationDuration, style.animationTimingFunction, style.animationIterationCount]
   })
-  const wasReduced = await page.evaluate(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
-  if (wasReduced) {
-    await page.emulateMedia({ reducedMotion: 'no-preference' })
-  }
-  const [name, ...timing] = await waitUntil(async() => {
-    const current = await animation()
-    return /^refresh-button-spin/.test(current[0]) ? current : false
-  }, 'Normal motion must play the refresh rotation')
-  assert.match(name, /^refresh-button-spin/)
+  const [name, ...timing] = await animation()
+  assert.match(name, /^refresh-button-spin/, 'Normal motion must immediately play the refresh rotation once busy')
   assert.deepEqual(timing, ['0.9s', 'linear', 'infinite'])
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await waitUntil(async() => (await animation())[0] === 'none', 'Reduced motion must stop the refresh rotation')
   assert.equal(await button.getAttribute('aria-busy'), 'true', 'Reduced motion must retain the busy indication')
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await waitUntil(async() => (await animation())[0] === name, 'Normal motion must restore the shared rotation')
-  if (wasReduced) {
-    await page.emulateMedia({ reducedMotion: 'reduce' })
-  }
 }
 
 export async function waitForCanvasSettled(canvas, message = 'Canvas animation did not settle', timeout = 8_000) {

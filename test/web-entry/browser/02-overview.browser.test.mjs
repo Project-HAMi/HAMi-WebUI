@@ -14,6 +14,7 @@ import {
   findDonutSlicePoint,
   measureDonutOuterRadii,
   selectTrendRange,
+  settleTimerWindow,
   trackMonitorRequests,
   trackTrendRequests,
   waitForCanvasSettled,
@@ -316,6 +317,7 @@ test('overview issue status opens details only for unhealthy devices or unready 
 test('overview workload count aligns to /api/v1/workloads summary and matches the workload list total', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
+    await page.clock.install()
     const workloadQueries = []
     let containerRequests = 0
     let legacyContainerRequests = 0
@@ -391,6 +393,7 @@ test('overview workload count aligns to /api/v1/workloads summary and matches th
     ])
     await page.locator('.home-inventory').waitFor()
     assert.equal(await cardCount(), '3', 'Overview Workloads tab must render bare /api/v1/workloads total')
+    await settleTimerWindow(page)
     assert.equal(containerRequests, 0, 'Overview must not query /api/v1/containers for workload count')
     assert.equal(legacyContainerRequests, 0, 'Overview must not query /api/vgpu/v1/containers for workload count')
 
@@ -403,6 +406,7 @@ test('overview workload count aligns to /api/v1/workloads summary and matches th
       page.reload({ waitUntil: 'domcontentloaded' }),
     ])
     assert.equal(await cardCount(), '68')
+    await settleTimerWindow(page)
     assert.deepEqual(workloadQueries, [{ page: '1', page_size: '1' }])
     assert.equal(containerRequests, 0, 'The overview must not read /api/v1/containers')
     assert.equal(legacyContainerRequests, 0, 'The overview must not read the legacy container endpoint')

@@ -21,6 +21,7 @@ import {
   isWorkloadSummaryQuery,
   measureDonutOuterRadii,
   readWorkloadQuery,
+  settleTimerWindow,
   waitForCanvasSettled,
   waitForSidebar,
   waitUntil,
@@ -43,6 +44,7 @@ function pendingWorkloadFixture(pod) {
 test('workload rankings stay anchored independently of list filters and container expansion', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
+    await page.clock.install()
     const groups = [
       workloadGroupFixture({ uid: 'wl-research', name: 'llm-training-long-name', namespace: 'research', memoryMib: '65536', computeCores: 100 }),
       workloadGroupFixture({ uid: 'wl-production', name: 'vllm-gateway', namespace: 'production', memoryMib: '32768', computeCores: 60 }),
@@ -91,6 +93,7 @@ test('workload rankings stay anchored independently of list filters and containe
     const topItems = page.locator('.workload-top .tab-top-item')
     await topItems.first().waitFor()
     await page.locator('.workload-table tbody tr').first().waitFor()
+    await settleTimerWindow(page)
     assert.equal(computeTopRequests, 0, 'Compute Top5 must lazy-load only when switched')
     assert.equal(await topItems.count(), 3)
 
@@ -99,11 +102,15 @@ test('workload rankings stay anchored independently of list filters and containe
     await search.press('Enter')
     await waitUntil(() => filteredRequests > 0, 'Workload name filter did not issue a request')
     await waitUntil(async() => await page.locator('.workload-table tbody tr').count() === 1, 'Filtered workload rows did not replace the previous list')
+    await settleTimerWindow(page)
+    assert.equal(computeTopRequests, 0, 'Compute Top5 must remain unloaded before selecting Compute')
     assert.equal(await topItems.count(), 3, 'Top5 cards stay independent of table search')
 
     // Triggering lazy Compute Top5 while table search "embed" is active must still omit keyword.
     await page.locator('.workload-top__item .tab-top-switch').getByRole('button', { name: 'Compute', exact: true }).click()
     await waitUntil(() => computeTopRequests > 0, 'Compute Top5 did not lazy-load on switch')
+    await settleTimerWindow(page)
+    assert.equal(computeTopRequests, 1, 'Compute Top5 must fetch exactly once when selected')
     assert.ok(sortedSummaryRequests.every((req) => req.keyword === ''), `Sorted summary requests must omit table keyword: ${JSON.stringify(sortedSummaryRequests)}`)
 
     // Namespace buttons preserve native button role + aria-pressed inside listitem wrappers, and Top5 names are keyboard-reachable RouterLinks.

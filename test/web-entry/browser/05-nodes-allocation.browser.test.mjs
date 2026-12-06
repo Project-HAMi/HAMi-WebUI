@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { createBrowserSuite } from './support/harness.mjs'
 import { makeNode, makePhysicalInventory } from './support/fixtures.mjs'
@@ -104,6 +105,7 @@ test('node device allocation uses two node-scoped batches and shows at most four
       const cards = section.locator('article[data-device-id]:visible')
       assert.equal(await cards.count(), Math.min(count, 4), `Node with ${count} devices has the wrong initial visible count`)
       if (!count) await section.getByText('No device records for this node', { exact: true }).waitFor()
+      await delay(550)
       assertNodeAllocationRequests(requests.slice(start))
       const expand = section.getByRole('button', { name: `Show ${count - 4} more ${count === 5 ? 'device' : 'devices'}`, exact: true })
       assert.equal(await expand.count(), count > 4 ? 1 : 0)
@@ -118,6 +120,7 @@ test('node device allocation uses two node-scoped batches and shows at most four
         assert.equal(await cards.count(), count)
         await section.getByRole('button', { name: 'Show fewer', exact: true }).click()
         assert.equal(await cards.count(), 4)
+        await delay(550)
         assertNodeAllocationRequests(requests.slice(start))
       }
     }
@@ -818,8 +821,6 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
     })
 
     // 1. P1-07: confirmed unhealthy idle H100 displays Abnormal / 异常 alongside idle text, while omitted physical health stays unknown.
-    await page.goto(`${target}${basePath}nodes/node-h100`, { waitUntil: 'domcontentloaded' })
-    await page.locator('section.node-allocation[aria-busy="false"]').waitFor()
     for (const [locale, expectedBadge, sectionName, idleText] of [
       ['en', 'Abnormal', 'Device allocation', 'No allocations'],
       ['zh-CN', '异常', '设备分配', '暂无分配'],
@@ -829,6 +830,8 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
         await page.getByRole('button', { name: '中文', exact: true }).click()
         await page.locator('html[lang="zh-CN"]').waitFor()
       }
+      await page.goto(`${target}${basePath}nodes/node-h100`, { waitUntil: 'domcontentloaded' })
+      await page.locator('section.node-allocation[aria-busy="false"]').waitFor()
       const section = page.getByRole('region', { name: sectionName, exact: true })
       const badCard = section.locator('article[data-device-id="GPU-bad-h100"]')
       const missingCard = section.locator('article[data-device-id="GPU-missing-health"]')
@@ -872,30 +875,25 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
         en: { memoryTitle: 'Schedulable Accelerator Memory', trendTitles: ['Accelerator Compute Trend', 'Accelerator Memory Trend'] },
       }],
     ]
-    let currentLang = 'zh'
-    const switchLang = async(next) => {
-      if (currentLang === next) return
-      await page.getByRole('button', { name: next === 'zh' ? '中文' : 'English', exact: true }).click()
-      await page.locator(`html[lang="${next === 'zh' ? 'zh-CN' : 'en'}"]`).waitFor()
-      currentLang = next
-    }
     for (const [uid, expected] of wordingExpectations) {
       await page.goto(`${target}${basePath}nodes/${uid}`, { waitUntil: 'domcontentloaded' })
       await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
-      assert.deepEqual(await readNodeWording(), expected[currentLang], `${currentLang.toUpperCase()} wording mismatch for ${uid}`)
-      const otherLang = currentLang === 'zh' ? 'en' : 'zh'
-      await switchLang(otherLang)
-      assert.deepEqual(await readNodeWording(), expected[otherLang], `${otherLang.toUpperCase()} wording mismatch for ${uid}`)
+      assert.deepEqual(await readNodeWording(), expected.zh, `ZH wording mismatch for ${uid}`)
     }
-    await switchLang('en')
+    await page.getByRole('button', { name: 'English', exact: true }).click()
+    await page.locator('html[lang="en"]').waitFor()
+    for (const [uid, expected] of wordingExpectations) {
+      await page.goto(`${target}${basePath}nodes/${uid}`, { waitUntil: 'domcontentloaded' })
+      await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
+      assert.deepEqual(await readNodeWording(), expected.en, `EN wording mismatch for ${uid}`)
+    }
 
     // 3. P1-10: EN Not configured badge in accelerators list does not clip horizontally or vertically at width 150.
-    await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
-    const row = page.locator('.accelerator-table tbody tr', { has: page.getByRole('link', { name: 'ascend-910-unconf-0', exact: true }) })
-    await row.waitFor()
     for (const [width, height] of [[1440, 900], [1280, 800], [720, 800]]) {
       await page.setViewportSize({ width, height })
+      await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
+      const row = page.locator('.accelerator-table tbody tr', { has: page.getByRole('link', { name: 'ascend-910-unconf-0', exact: true }) })
+      await row.waitFor()
       const badgeGeometry = await row.evaluate((tr) => {
         const tag = tr.querySelector('.unconfigured-tag')
         const cell = tag?.closest('td')

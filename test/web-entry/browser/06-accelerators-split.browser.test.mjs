@@ -131,16 +131,23 @@ test('GPU resource cards stay compact across panel widths and languages', async(
           `${context}: resource card rows are vertically misaligned`)
       }
     }
-    await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'domcontentloaded' })
-    await page.locator('.resource-card-footer-metric').filter({ hasText: '512.3 GiB' }).waitFor()
-    assert.equal(
-      (await page.locator('.resource-card-footer-reading').nth(2).textContent()).trim().replace(/\s+/g, ' '),
-      '512.3 GiB (50%)'
-    )
-    await page.locator('.resource-overview-layout .workload-progress-ring').waitFor()
     for (const language of ['en', 'zh-CN']) {
-      if (language === 'zh-CN') await page.getByRole('button', { name: '中文', exact: true }).click()
+      if (language === 'zh-CN') {
+        deviceMode = 'hami-core'
+        longValues = false
+        await page.setViewportSize({ width: 1366, height: 900 })
+        await page.getByRole('button', { name: '中文', exact: true }).click()
+        await page.locator('html[lang="zh-CN"]').waitFor()
+      }
+      await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'domcontentloaded' })
       await page.locator(`html[lang="${language}"]`).waitFor()
+      await page.locator('.resource-card-footer-metric').filter({ hasText: '512.3 GiB' }).waitFor()
+      assert.equal(
+        (await page.locator('.resource-card-footer-reading').nth(2).textContent()).trim().replace(/\s+/g, ' '),
+        '512.3 GiB (50%)',
+        `${language}: regular allocated memory reading must stay 512.3 GiB (50%)`
+      )
+      await page.locator('.resource-overview-layout .workload-progress-ring').waitFor()
       for (const [width, height] of [[1024, 768], [1280, 800], [1366, 768], [1440, 900], [1920, 1080], [768, 900]]) {
         await page.setViewportSize({ width, height })
         await assertLayout(`${language}, ${width}px, expanded`)
@@ -168,13 +175,6 @@ test('GPU resource cards stay compact across panel widths and languages', async(
           await assertLayout(`${language}, ${mode}, ${width}px, collapsed, long values`)
         }
         await toggleSidebar(language === 'en' ? 'Expand sidebar' : '展开侧栏')
-      }
-      if (language === 'en') {
-        deviceMode = 'hami-core'
-        longValues = false
-        await page.setViewportSize({ width: 1366, height: 900 })
-        await page.goto(`${target}${basePath}accelerators/gpu-1`, { waitUntil: 'domcontentloaded' })
-        await page.locator('.resource-card-footer-metric').filter({ hasText: '512.3 GiB' }).waitFor()
       }
     }
   })

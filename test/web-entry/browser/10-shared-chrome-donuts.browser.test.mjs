@@ -21,6 +21,7 @@ import {
   trackTrendRequests,
   waitForCanvasSettled,
   waitForChartGeometry,
+  waitForChartPaint,
   waitForSidebar,
   waitUntil,
   workloadGroupFixture,
@@ -692,7 +693,7 @@ test('detail loading shells follow each page layout and container breakpoints', 
       charts: 2, legendCounts: [0, 0], shells: '.basic-info-block, .workload-overview', groups: { '.basic-info-cards > .basic-info-card': 4, '.workload-overview .row-card': 5 } },
   ]
   const viewports = [
-    { width: 1440 }, { width: 1024 }, { width: 600 }, { width: 375, collapsed: true },
+    { width: 1440 }, { width: 1280 }, { width: 1024 }, { width: 600 }, { width: 375, collapsed: true },
   ]
   for (const locale of ['en-US', 'zh-CN']) {
     for (const fixture of fixtures) {
@@ -792,6 +793,13 @@ test('detail loading shells follow each page layout and container breakpoints', 
             await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
             for (const [index, viewport] of viewports.entries()) {
               await configure(viewport)
+              if (viewport.width === 1440) {
+                await waitUntil(
+                  async() => await page.locator('.detail-page-state[data-detail-state="ready"] .metric-chart__body canvas').count() === fixture.charts,
+                  `${fixture.name}: ready charts did not mount all canvases`
+                )
+                await waitForChartPaint(page.locator('.detail-page-state[data-detail-state="ready"]'))
+              }
               if (fixture.name === 'card') {
                 const mode = page.locator('.fact__mode > span').filter({ hasText: 'HAMi-core' })
                 const lines = await mode.evaluate(el => el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight))
