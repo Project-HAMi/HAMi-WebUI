@@ -3,6 +3,7 @@
     :title="$t('task.group.container')"
     :name="workloadDisplayName"
     :status="headerStatusDisplay.label"
+    :fallback-to="{ name: 'workloads', query: { view: 'containers' } }"
   >
     <template #status>
       <WorkloadStatus v-if="detailStatus === REQUEST_STATUS.READY" :workload="detail" />
@@ -79,13 +80,10 @@
               <div class="basic-info-card-title">
                 <div v-if="gpuModelList.length === 0">--</div>
                 <div v-else class="gpu-model-container">
-                  <template v-for="(item, index) in gpuModelList" :key="`${item.model}-${index}`">
-                    <div class="gpu-model-item">
-                      <t-tag theme="default" size="medium" variant="light">{{ item.model }}</t-tag>
-                      <span class="gpu-count">× {{ item.count }}</span>
-                    </div>
-                    <span v-if="index < gpuModelList.length - 1" class="gpu-separator"></span>
-                  </template>
+                  <div v-for="(item, index) in gpuModelList" :key="`${item.model}-${index}`" class="gpu-model-item">
+                    <t-tag theme="default" size="medium" variant="light">{{ item.model }}</t-tag>
+                    <span class="gpu-count">× {{ item.count }}</span>
+                  </div>
                 </div>
               </div>
               <div class="basic-info-card-sub-title">{{ dt('task.gpuModel') }}</div>
@@ -93,25 +91,69 @@
             <div class="basic-info-card">
               <div class="basic-info-card-title">
                 <span class="related-gpu-count-text">{{ relatedGpuCountText }}</span>
-                <t-popup
-                  v-if="safeDeviceIds.length > 0"
-                  destroy-on-close
-                  theme="light"
-                  trigger="click"
-                  placement="bottom"
-                  show-arrow
-                  overlay-class-name="relative-gpu-tooltip"
+                <span
+                  v-if="distinctDeviceIds.length > 0"
+                  ref="relatedGpuPopoverRef"
+                  class="related-gpu-popover"
+                  @keydown.esc.stop="closeRelatedGpuPopup"
+                  @focusout="onRelatedGpuFocusout"
                 >
-                  <template #default>
-                    <svg-icon icon="related-gpu-eye" class="gpu-eye-icon" />
-                  </template>
-                  <template #content>
-                    <div class="relative-gpu-tooltip-content">
-                      <div class="popup-title">{{ dt('task.relatedGpu') }}：</div>
-                      <t-table row-key="uuid" :data="relatedGpuTableData" :columns="relatedGpuTableColumns" />
-                    </div>
-                  </template>
-                </t-popup>
+                  <t-popup
+                    v-model:visible="relatedGpuOpen"
+                    destroy-on-close
+                    theme="light"
+                    trigger="click"
+                    placement="bottom"
+                    show-arrow
+                    :attach="attachRelatedGpuPopup"
+                    :popper-options="RELATED_GPU_POPPER_OPTIONS"
+                    overlay-class-name="relative-gpu-tooltip"
+                  >
+                    <template #default>
+                      <button
+                        ref="relatedGpuTriggerRef"
+                        type="button"
+                        class="gpu-eye-trigger"
+                        :aria-label="dt('task.relatedGpu')"
+                        :aria-expanded="String(relatedGpuOpen)"
+                        aria-haspopup="true"
+                      >
+                        <svg-icon icon="related-gpu-eye" class="gpu-eye-icon" aria-hidden="true" />
+                      </button>
+                    </template>
+                    <template #content>
+                      <div class="relative-gpu-tooltip-content">
+                        <div class="popup-title">{{ dt('task.relatedGpu') }}</div>
+                        <table class="related-gpu-table">
+                          <thead>
+                            <tr>
+                              <th class="related-gpu-table__model">{{ dt('task.gpuModel') }}</th>
+                              <th class="related-gpu-table__uuid">{{ dt('card.detail.title') }}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr v-for="row in relatedGpuTableData" :key="row.uuid">
+                              <td class="related-gpu-table__model" :title="row.model">{{ row.model }}</td>
+                              <td class="related-gpu-table__uuid">
+                                <TTooltip v-if="row.to" :content="row.uuid" :overlay-inner-style="GPU_UUID_TOOLTIP_STYLE">
+                                  <RouterLink
+                                    class="node-link-container"
+                                    :to="row.to"
+                                    @click="relatedGpuOpen = false"
+                                  >
+                                    <span class="text">{{ row.uuid }}</span>
+                                    <svg-icon icon="jump" class="related-gpu-link-icon" aria-hidden="true" />
+                                  </RouterLink>
+                                </TTooltip>
+                                <span v-else>--</span>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </template>
+                  </t-popup>
+                </span>
               </div>
               <div class="basic-info-card-sub-title">{{ dt('task.relatedGpu') }}</div>
             </div>
@@ -207,8 +249,8 @@
         <div class="row-card-content">
           <div class="row-card-content-icon"><svg-icon icon="node-memory-total" /></div>
           <div class="row-card-content-info">
-            <div class="row-card-title">{{ resourceOverviewTexts.singleCardMemory }}</div>
-            <div class="row-card-sub-title">{{ $t('task.singleCardMemory') }}</div>
+            <div class="row-card-title">{{ resourceOverviewTexts.deviceMemory }}</div>
+            <div class="row-card-sub-title">{{ resourceOverviewTexts.deviceMemoryLabel }}</div>
           </div>
         </div>
       </div>
@@ -247,6 +289,7 @@
         :total-containers="split.totalContainers"
         :truncated="split.truncated"
         :status="split.status"
+        :show-chart="Boolean(getSplitModeKey(split.device?.mode))"
         :highlight="splitHighlight"
         @retry="loadDeviceSplit(split)"
       />
@@ -285,16 +328,16 @@
   </detail-page-state>
 </template>
 
-<script setup lang="jsx">
+<script setup>
 import PageHeader from '@/components/PageHeader.vue';
 import EllipsisText from '@/components/EllipsisText.vue';
 import TrendTimeFilter from '@/components/TrendTimeFilter.vue';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
-import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { RouterLink, useRoute } from 'vue-router';
 import { ref, watch, computed, onBeforeUnmount } from 'vue';
 import { Tooltip as TTooltip } from 'tdesign-vue-next';
 
-import apiClient from '@/api/client.mjs';
+import apiClient, { ApiClientError } from '@/api/client.mjs';
 import { useTelemetryTrends } from '@/hooks/useTelemetryTrends.mjs';
 import { timeParse, roundToDecimal } from '@/utils';
 import BlockBox from '@/components/BlockBox.vue';
@@ -310,8 +353,17 @@ import DetailPageState from '@/components/DetailPageState.vue';
 import LoadingValue from '@/components/LoadingValue.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
 import { deviceWording } from '@/components/device-copy.mjs';
-import { getAllocationShapeCopy, getCoresOnlyReasonKey, getShapeUnknownReasonKey, isUnreservedSoftSplit } from './allocation-display.mjs';
-import { getSplitIcon } from '@/components/split-mode.mjs';
+import {
+  buildContainerCardTypeMap,
+  getAllocationShapeCopy,
+  getCoresOnlyReasonKey,
+  getShapeUnknownReasonKey,
+  isUnreservedSoftSplit,
+  resolveContainerDeviceModels,
+  resolveContainerMemoryDisplay,
+  resolveContainerSplitDeviceIds,
+} from './allocation-display.mjs';
+import { getSplitIcon, getSplitModeKey } from '@/components/split-mode.mjs';
 import DeviceSplit from '@/components/DeviceSplit.vue';
 import {
   GPU_UUID_TOOLTIP_STYLE,
@@ -323,7 +375,6 @@ import { parseDeviceSplitPage } from '@/components/device-split.mjs';
 import { buildNodeDetailLocation } from '@/views/nodes/detail-location.mjs';
 
 const route = useRoute();
-const router = useRouter();
 const { t, locale } = useI18n();
 
 const routeParam = (value) => (typeof value === 'string' ? value.trim() : '');
@@ -397,24 +448,13 @@ const hasValidAllocationShape = computed(() => {
     safeDeviceIds.value.every(hasText)
   );
 });
-const gpuModelList = computed(() => {
-  if (!distinctDeviceIds.value.length) return [];
-  const grouped = new Map();
-  distinctDeviceIds.value.forEach((id) => {
-    const model = cardTypeById.value?.[id] || detail.value?.type || '--';
-    grouped.set(model, (grouped.get(model) || 0) + 1);
-  });
-  return Array.from(grouped.entries()).map(([model, count]) => ({ model, count }));
-});
+const deviceModels = computed(() => resolveContainerDeviceModels(detail.value, cardTypeById.value));
+const gpuModelList = computed(() => deviceModels.value.grouped);
 const allocationShapeText = computed(() => {
   const copy = detailStatus.value === REQUEST_STATUS.READY ? getAllocationShapeCopy(detail.value) : undefined;
   return copy ? t(copy.key, copy.params) : '';
 });
-// Plugins that register no split mode leave the allocation without a shape and nothing to lay out.
-const splitDeviceIds = computed(() => {
-  const devices = Array.isArray(detail.value?.devices) ? detail.value.devices : [];
-  return distinctDeviceIds.value.filter((uuid) => devices.some((device) => device.id === uuid && device.allocationShape));
-});
+const splitDeviceIds = computed(() => resolveContainerSplitDeviceIds(detail.value));
 const deviceSplits = ref([]);
 const splitHighlight = computed(() => ({ podUid: detail.value?.podUid, container: detail.value?.name }));
 let workloadSplitGeneration = 0;
@@ -436,21 +476,42 @@ const loadDeviceSplit = async (split, generation = workloadSplitGeneration) => {
   try {
     const scopeNodeUid = detail.value?.nodeUid || undefined;
     const [card, workloads] = await Promise.all([
-      apiClient.getDevice(split.uuid, { nodeUid: scopeNodeUid, signal: controller.signal }),
+      apiClient.getDevice(split.uuid, { nodeUid: scopeNodeUid, signal: controller.signal }).catch((error) => {
+        if (error instanceof ApiClientError && error.status === 404 && error.reason === 'RESOURCE_GPU_NOT_FOUND') {
+          return null;
+        }
+        throw error;
+      }),
       apiClient.listContainers(
         { deviceId: split.uuid, nodeUid: scopeNodeUid, page: 1, pageSize: 100 },
         { signal: controller.signal },
       ),
     ]);
     if (controller.signal.aborted || generation !== workloadSplitGeneration) return;
-    if (!card || typeof card !== 'object' || !card.uuid) {
-      throw new Error('Device not found');
-    }
-    if (scopeNodeUid && card.nodeUid && card.nodeUid !== scopeNodeUid) {
-      throw new Error('Device node mismatch');
+    if (card !== null) {
+      if (!card || typeof card !== 'object' || !card.uuid) {
+        throw new Error('Device not found');
+      }
+      if (scopeNodeUid && card.nodeUid && card.nodeUid !== scopeNodeUid) {
+        throw new Error('Device node mismatch');
+      }
     }
     const page = parseDeviceSplitPage(workloads, 100);
-    split.device = { ...card, uuid: split.uuid };
+    if (card) {
+      split.device = { ...card, uuid: split.uuid, nodeUid: card.nodeUid || scopeNodeUid };
+    } else {
+      const matchedContainer = page.items.find(
+        (item) => item?.podUid === detail.value?.podUid && item?.name === detail.value?.name,
+      ) || page.items[0];
+      split.device = {
+        uuid: split.uuid,
+        nodeUid: scopeNodeUid,
+        type: deviceModels.value.byId[split.uuid] || '',
+        vendor: matchedContainer?.vendor || detail.value?.vendor || '',
+        mode: '',
+        memoryTotal: 0,
+      };
+    }
     split.containers = page.items;
     split.totalContainers = page.totalContainers;
     split.truncated = page.truncated;
@@ -465,7 +526,7 @@ const loadDeviceSplit = async (split, generation = workloadSplitGeneration) => {
     }
   }
 };
-watch([() => detail.value?.podUid, splitDeviceIds], ([podUid, uuids]) => {
+watch([() => detail.value?.podUid, () => detail.value?.nodeUid, splitDeviceIds], ([podUid, _nodeUid, uuids]) => {
   const generation = ++workloadSplitGeneration;
   abortSplitRequests();
   deviceSplits.value = podUid
@@ -484,36 +545,45 @@ const coresUnknownReason = computed(() => {
   const key = detailStatus.value === REQUEST_STATUS.READY ? getCoresOnlyReasonKey(detail.value) : '';
   return key ? t(key) : '';
 });
+const relatedGpuOpen = ref(false);
+const relatedGpuPopoverRef = ref(null);
+const relatedGpuTriggerRef = ref(null);
+const RELATED_GPU_POPPER_OPTIONS = Object.freeze({ strategy: 'fixed' });
+const attachRelatedGpuPopup = () => relatedGpuPopoverRef.value || document.body;
+const closeRelatedGpuPopup = (event) => {
+  if (!relatedGpuOpen.value) return;
+  event?.preventDefault?.();
+  relatedGpuOpen.value = false;
+  relatedGpuTriggerRef.value?.focus?.({ preventScroll: true });
+};
+const onRelatedGpuFocusout = (event) => {
+  if (!relatedGpuOpen.value) return;
+  const nextTarget = event.relatedTarget;
+  if (nextTarget && !relatedGpuPopoverRef.value?.contains(nextTarget)) {
+    relatedGpuOpen.value = false;
+  }
+};
+watch(requestedIdentity, () => {
+  relatedGpuOpen.value = false;
+});
+const buildAcceleratorDetailLocation = (uuid) => (
+  uuid
+    ? {
+        name: 'accelerator-detail',
+        params: { uuid },
+        ...(nodeUid.value ? { query: { nodeUid: nodeUid.value } } : {}),
+      }
+    : null
+);
 const relatedGpuCountText = computed(() => {
   const count = distinctDeviceIds.value.length;
   return deviceWording(t('task.relatedGpuCards', { count }, count), detail.value?.vendor);
 });
 const relatedGpuTableData = computed(() => distinctDeviceIds.value.map((uuid) => ({
-  model: cardTypeById.value?.[uuid] || detail.value?.type || '--',
+  model: deviceModels.value.byId[uuid] || '--',
   uuid,
+  to: buildAcceleratorDetailLocation(uuid),
 })));
-const relatedGpuTableColumns = computed(() => [
-  {
-    colKey: 'model',
-    title: dt('task.gpuModel'),
-    width: 104,
-    ellipsis: true,
-  },
-  {
-    colKey: 'uuid',
-    title: dt('card.detail.title'),
-    width: 236,
-    ellipsis: true,
-    cell: (_h, { row }) => (
-      <TTooltip content={row.uuid} overlayInnerStyle={GPU_UUID_TOOLTIP_STYLE}>
-        <div class="node-link-container" onClick={() => handleGpuJump(row.uuid)}>
-          <div class="text">{row.uuid || '--'}</div>
-          <svg-icon icon="jump" class="related-gpu-link-icon" />
-        </div>
-      </TTooltip>
-    ),
-  },
-]);
 const extractImageList = (payload) => {
   const all = (Array.isArray(payload?.images) ? payload.images : [])
     .map((item) => (typeof item === 'string' ? item.trim() : ''))
@@ -554,7 +624,8 @@ const resourceOverviewTexts = computed(() => {
     return {
       gpuCards: '--',
       computeLimit: '--',
-      singleCardMemory: '--',
+      deviceMemory: '--',
+      deviceMemoryLabel: t('task.singleCardMemory'),
       cpuLimit: '--',
       memoryLimit: '--',
     };
@@ -562,7 +633,6 @@ const resourceOverviewTexts = computed(() => {
   const current = detail.value;
   const allocatedDevices = Number(current.allocatedDevices);
   const allocatedCores = Number(current.allocatedCores);
-  const allocatedMem = Number(current.allocatedMem);
   const gpuCards = Number.isFinite(allocatedDevices) && allocatedDevices > 0
     ? `${Math.round(allocatedDevices)}`
     : '--';
@@ -571,9 +641,7 @@ const resourceOverviewTexts = computed(() => {
     : current.allocatedCoresKnown !== false && Number.isFinite(allocatedCores)
       ? `${roundToDecimal(allocatedCores / 100, 2)}`
       : '--';
-  const singleCardMemory = Number.isFinite(allocatedDevices) && allocatedDevices > 0 && Number.isFinite(allocatedMem)
-    ? `${roundToDecimal(allocatedMem / allocatedDevices / 1024, 2)} GiB`
-    : '--';
+  const memoryDisplay = resolveContainerMemoryDisplay(current);
   const cpuLimit = formatPositiveNumber(
     current.cpuLimitCores,
     (cores) => `${roundToDecimal(cores, 3)} Core`,
@@ -582,17 +650,15 @@ const resourceOverviewTexts = computed(() => {
     current.memoryLimitBytes,
     (bytes) => `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GiB`,
   ) || t('common.notLimited');
-  return { gpuCards, computeLimit, singleCardMemory, cpuLimit, memoryLimit };
+  return {
+    gpuCards,
+    computeLimit,
+    deviceMemory: memoryDisplay.value,
+    deviceMemoryLabel: t(memoryDisplay.labelKey),
+    cpuLimit,
+    memoryLimit,
+  };
 });
-
-const handleGpuJump = (uuid) => {
-  if (!uuid) return;
-  router.push({
-    name: 'accelerator-detail',
-    params: { uuid },
-    ...(nodeUid.value ? { query: { nodeUid: nodeUid.value } } : {}),
-  });
-};
 
 const headerStatusDisplay = computed(() => (
   detailStatus.value === REQUEST_STATUS.READY
@@ -692,11 +758,10 @@ watch(
       try {
         const cards = await apiClient.listDevices({}, { signal: controller.signal });
         if (!isCurrent()) return;
-        cardTypeById.value = (cards?.list || []).reduce((acc, item) => {
-          if (item?.uuid && item?.type) acc[item.uuid] = item.type;
-          if (item?.id && item?.type) acc[item.id] = item.type;
-          return acc;
-        }, {});
+        cardTypeById.value = buildContainerCardTypeMap(cards?.list, {
+          nodeUid: currentDetail.nodeUid || currentDetail.node_uid,
+          nodeName: currentDetail.nodeName || currentDetail.node_name,
+        });
       } catch {
         // Device enrichment is optional; keep the core detail usable.
       }
@@ -767,9 +832,8 @@ watch(
   .gpu-model-container {
     display: flex;
     align-items: center;
-    gap: 8px;
-    flex-wrap: nowrap;
-    overflow: hidden;
+    gap: 6px 10px;
+    flex-wrap: wrap;
     width: 100%;
     min-width: 0;
   }
@@ -778,7 +842,8 @@ watch(
     display: flex;
     align-items: center;
     gap: 4px;
-    flex-shrink: 0;
+    max-width: 100%;
+    min-width: 0;
   }
 
   .gpu-count {
@@ -789,15 +854,10 @@ watch(
     white-space: nowrap;
   }
 
-  .gpu-separator {
-    width: 1px;
-    height: 22px;
-    background: #e4ebf1;
-    flex-shrink: 0;
-  }
-
   :deep(.t-tag) {
-    flex-shrink: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     margin: 0;
     font-size: 13px;
     font-weight: 500;
@@ -854,9 +914,39 @@ watch(
     }
   }
 
-  .gpu-eye-icon {
-    cursor: pointer;
+  .related-gpu-popover {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .gpu-eye-trigger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
     color: #697886;
+    cursor: pointer;
+    transition: color 0.2s ease, background-color 0.2s ease;
+
+    &:hover,
+    &:focus-visible {
+      color: var(--td-brand-color, #2563eb);
+      background: rgb(37 99 235 / 8%);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--td-brand-color, #2563eb);
+      outline-offset: 2px;
+    }
+  }
+
+  .gpu-eye-icon {
+    color: currentColor;
     font-size: 16px;
   }
 
@@ -1044,6 +1134,10 @@ watch(
   flex-direction: column;
   gap: 18px;
   padding: 16px 12px;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 22px;
+  text-align: left;
 }
 
 .popup-title {
@@ -1052,42 +1146,88 @@ watch(
   font-weight: 500;
 }
 
-.relative-gpu-tooltip-content :deep(.node-link-container) {
-  display: flex;
-  align-items: center;
-  cursor: pointer;
+.related-gpu-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
 }
 
-.relative-gpu-tooltip-content :deep(.node-link-container .text) {
-  width: 236px;
+.related-gpu-table__model {
+  width: 140px;
+}
+
+.related-gpu-table__uuid {
+  width: 220px;
+}
+
+.related-gpu-table thead th {
+  padding: 10px 12px;
+  background: #f5f7fa;
+  color: #939ea9;
+  font-size: 14px;
+  font-weight: 400;
+  text-align: left;
+}
+
+.related-gpu-table thead th:first-child {
+  border-top-left-radius: 8px;
+  border-bottom-left-radius: 8px;
+}
+
+.related-gpu-table thead th:last-child {
+  border-top-right-radius: 8px;
+  border-bottom-right-radius: 8px;
+}
+
+.related-gpu-table tbody td {
+  padding: 10px 12px;
+  color: #1d2b3a;
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.related-gpu-table tbody td.related-gpu-table__model {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.relative-gpu-tooltip-content :deep(.t-table__header th) {
-  background: #f5f7fa;
-  color: #939ea9;
-  font-size: 14px;
-  font-weight: 400;
-  border: none;
-}
-
-.relative-gpu-tooltip-content :deep(.t-table__header th:first-child) {
-  border-top-left-radius: 8px;
-  border-bottom-left-radius: 8px;
-}
-
-.relative-gpu-tooltip-content :deep(.t-table__header th:last-child) {
-  border-top-right-radius: 8px;
-  border-bottom-right-radius: 8px;
-}
-
-.relative-gpu-tooltip-content :deep(.t-table__body td) {
-  border: none;
+.relative-gpu-tooltip-content .node-link-container {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
   color: #1d2b3a;
-  font-size: 14px;
-  font-weight: 400;
+  text-decoration: none;
+  border-radius: 3px;
+  cursor: pointer;
+
+  &:hover,
+  &:focus-visible {
+    color: var(--td-brand-color, #2563eb);
+
+    .text {
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    .related-gpu-link-icon {
+      color: currentColor;
+    }
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--td-brand-color, #2563eb);
+    outline-offset: 2px;
+  }
+}
+
+.relative-gpu-tooltip-content .node-link-container .text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .related-gpu-link-icon {

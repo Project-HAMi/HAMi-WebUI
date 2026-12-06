@@ -42,11 +42,7 @@ const titleSeparator = computed(() => (
 
 const router = useRouter();
 
-const goBack = () => {
-  router.go(-1);
-};
-
-defineProps({
+const props = defineProps({
   title: {
     type: String,
     default: '',
@@ -63,7 +59,20 @@ defineProps({
     type: String,
     default: '',
   },
+  fallbackTo: {
+    type: [String, Object],
+    default: '/overview',
+  },
 });
+
+const goBack = () => {
+  const back = router.options?.history?.state?.back ?? window.history?.state?.back;
+  if (typeof back === 'string' && back.length > 0) {
+    router.back();
+    return;
+  }
+  router.push(props.fallbackTo || '/overview');
+};
 </script>
 
 <style scoped lang="scss">

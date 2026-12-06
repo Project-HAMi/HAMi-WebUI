@@ -5,6 +5,7 @@
       :name="headerName"
       :status="headerStatusDisplay.text"
       :status-icon="headerStatusDisplay.icon"
+      fallback-to="/nodes"
     >
       <template #titleSuffix>
         <metric-help

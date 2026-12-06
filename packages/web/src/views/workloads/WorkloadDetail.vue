@@ -1,6 +1,6 @@
 <template>
   <div ref="pageRef" class="workload-detail-page">
-    <PageHeader :title="ownerKind" :name="ownerName" :status="ready ? statusLabel : ''">
+    <PageHeader :title="ownerKind" :name="ownerName" :status="ready ? statusLabel : ''" fallback-to="/workloads">
       <template #status>
         <WorkloadGroupStatus :summary="summary" :representative="representative" />
       </template>
