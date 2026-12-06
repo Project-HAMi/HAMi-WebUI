@@ -1,0 +1,124 @@
+{
+  "summary": {
+    "owner": {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "name": "vllm",
+      "uid": "deploy-golden-vllm"
+    },
+    "namespace": "default",
+    "status": "success",
+    "pods": 1,
+    "readyPods": 1,
+    "pendingPods": 0,
+    "abnormalPods": 0,
+    "allocated": {
+      "hasAllocation": true,
+      "cardCount": 1,
+      "vgpuCount": 1,
+      "computeCores": 50,
+      "coresKnown": true,
+      "memoryMib": "20480"
+    },
+    "nodes": [
+      {
+        "uid": "node-uid-1",
+        "name": "node-1"
+      }
+    ],
+    "resolutionNote": "",
+    "statusDetail": null,
+    "scopedAllocated": null,
+    "representativePodUid": "",
+    "representativeContainer": "",
+    "source": null,
+    "createTime": "2023-11-14T21:13:20Z",
+    "scheduling": null
+  },
+  "pods": [
+    {
+      "podUid": "wl-pod-uid-1",
+      "name": "vllm-7f8d9c4b6-abcde",
+      "namespace": "default",
+      "nodeName": "node-1",
+      "nodeUid": "node-uid-1",
+      "ready": true,
+      "pending": false,
+      "status": "success",
+      "statusDetail": null,
+      "representativeContainer": "",
+      "createTime": "2023-11-14T22:08:20Z",
+      "allocated": {
+        "hasAllocation": true,
+        "cardCount": 1,
+        "vgpuCount": 1,
+        "computeCores": 50,
+        "coresKnown": true,
+        "memoryMib": "20480"
+      },
+      "scheduling": null,
+      "containers": [
+        {
+          "name": "vllm",
+          "kind": "regular",
+          "image": "registry.example.com/vllm:v0.7.0",
+          "status": "success",
+          "statusDetail": null,
+          "allocationState": "allocated",
+          "detailSupported": true,
+          "request": null,
+          "devices": [
+            {
+              "id": "GPU-1",
+              "type": "NVIDIA A100",
+              "allocatedCores": 50,
+              "allocatedCoresKnown": true,
+              "allocatedMem": 20480,
+              "allocationShape": "soft",
+              "template": "",
+              "allocationShapeReason": "",
+              "allocatedCoresReason": ""
+            }
+          ],
+          "allocatedMem": 20480,
+          "allocatedCores": 50,
+          "allocatedCoresKnown": true
+        }
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "deviceId": "GPU-1",
+      "nodeUid": "node-uid-1",
+      "nodeName": "node-1",
+      "vendor": "NVIDIA",
+      "model": "NVIDIA A100",
+      "memoryMib": "20480",
+      "podUids": [
+        "wl-pod-uid-1"
+      ],
+      "mode": "hami-core",
+      "memoryTotalMib": "81920",
+      "cardMemoryMib": "30720",
+      "otherWorkloadCount": 1,
+      "otherWorkloadCountComplete": true,
+      "cardMemoryComplete": true
+    }
+  ],
+  "redirectUid": "",
+  "groups": [
+    {
+      "key": "revision:rs-golden-vllm",
+      "kind": "revision",
+      "name": "vllm-7f8d9c4b6",
+      "imageTag": "",
+      "newest": false,
+      "podUids": [
+        "wl-pod-uid-1"
+      ],
+      "pendingPods": 0,
+      "abnormalPods": 0
+    }
+  ]
+}

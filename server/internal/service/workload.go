@@ -8,6 +8,7 @@ import (
 	"time"
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
+	"vgpu/internal/resourceview"
 
 	"google.golang.org/protobuf/proto"
 
@@ -24,46 +25,65 @@ var workloadStatusFilters = []string{workloadStatusPending, biz.ContainerStatusW
 type WorkloadService struct {
 	containers *ContainerService
 	scheduling *biz.SchedulingUsecase
+	owners     OwnerResolver
+	source     resourceview.SnapshotSource
 }
 
-func NewWorkloadService(containers *ContainerService, scheduling *biz.SchedulingUsecase) *WorkloadService {
-	return &WorkloadService{containers: containers, scheduling: scheduling}
-}
-
-// ListWorkloads joins allocations and GPU requests from the Pod cache. It never reads Events.
-func (s *WorkloadService) ListWorkloads(ctx context.Context, req *pb.ListWorkloadsRequest) (*pb.WorkloadsReply, error) {
-	filters := req.GetFilters()
-	if filters == nil {
-		filters = &pb.ListWorkloadsRequest_Filters{}
+func NewWorkloadService(
+	containers *ContainerService,
+	scheduling *biz.SchedulingUsecase,
+	owners OwnerResolver,
+	source *resourceview.ObservedSnapshotSource,
+) *WorkloadService {
+	var snapSource resourceview.SnapshotSource
+	if source != nil {
+		snapSource = source
 	}
-	allocated, err := s.containers.GetAllContainers(ctx, &pb.GetAllContainersReq{Filters: &pb.GetAllContainersReq_Filters{DeviceId: filters.DeviceId}})
+	return &WorkloadService{
+		containers: containers,
+		scheduling: scheduling,
+		owners:     owners,
+		source:     snapSource,
+	}
+}
+
+func (s *WorkloadService) listMergedWorkloads(ctx context.Context, deviceID, nodeUIDFilter string) (items, deviceItems []*pb.ContainerReply, err error) {
+	allocated, err := s.containers.GetAllContainers(ctx, &pb.GetAllContainersReq{Filters: &pb.GetAllContainersReq_Filters{DeviceId: deviceID}})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// The device filter also narrows each row's allocation to that GPU, so device counts,
 	// which ignore that filter, need the unfiltered allocations.
 	unscoped := allocated
-	if filters.DeviceId != "" {
+	if deviceID != "" {
 		if unscoped, err = s.containers.GetAllContainers(ctx, &pb.GetAllContainersReq{}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	// Read Pods after allocations so a newer pending snapshot wins.
 	pods, err := s.scheduling.ListSchedulingPods(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	items := mergeWorkloads(allocated.Items, pods)
-	deviceItems := items
-	if filters.DeviceId != "" {
+	items = mergeWorkloads(allocated.Items, pods)
+	deviceItems = items
+	if deviceID != "" {
 		deviceItems = mergeWorkloads(unscoped.Items, pods)
 	}
 	// Request-only bound rows get their node UID from the node cache.
 	needsNodeUID := false
-	for _, item := range append(items, deviceItems...) {
+	for _, item := range items {
 		if item.Request != nil && item.NodeName != "" {
 			needsNodeUID = true
 			break
+		}
+	}
+	if !needsNodeUID && deviceID != "" {
+		for _, item := range deviceItems {
+			if item.Request != nil && item.NodeName != "" {
+				needsNodeUID = true
+				break
+			}
 		}
 	}
 	if needsNodeUID {
@@ -74,15 +94,35 @@ func (s *WorkloadService) ListWorkloads(ctx context.Context, req *pb.ListWorkloa
 			for _, node := range nodes {
 				uids[node.Name] = node.Uid
 			}
-			for _, row := range append(items, deviceItems...) {
+			for _, row := range items {
 				if row.Request != nil {
 					row.NodeUid = uids[row.NodeName]
 				}
 			}
-		case filters.NodeUid != "":
+			if deviceID != "" {
+				for _, row := range deviceItems {
+					if row.Request != nil {
+						row.NodeUid = uids[row.NodeName]
+					}
+				}
+			}
+		case nodeUIDFilter != "":
 			// Otherwise the node UID filter would silently drop these rows.
-			return nil, err
+			return nil, nil, err
 		}
+	}
+	return items, deviceItems, nil
+}
+
+// ListWorkloads joins allocations and GPU requests from the Pod cache. It never reads Events.
+func (s *WorkloadService) ListWorkloads(ctx context.Context, req *pb.ListWorkloadsRequest) (*pb.WorkloadsReply, error) {
+	filters := req.GetFilters()
+	if filters == nil {
+		filters = &pb.ListWorkloadsRequest_Filters{}
+	}
+	items, deviceItems, err := s.listMergedWorkloads(ctx, filters.DeviceId, filters.NodeUid)
+	if err != nil {
+		return nil, err
 	}
 	filtered := make([]*pb.ContainerReply, 0, len(items))
 	counts := map[string]int32{}
@@ -132,6 +172,7 @@ func (s *WorkloadService) ListWorkloads(ctx context.Context, req *pb.ListWorkloa
 		end = int64(len(filtered))
 	}
 	result.Items = filtered[start:end]
+	s.AttachContainerOwners(ctx, result.Items)
 	return result, nil
 }
 

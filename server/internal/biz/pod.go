@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"math/big"
 	"time"
 
 	"github.com/go-kratos/kratos/v2/log"
@@ -108,6 +109,71 @@ func (h NodeHolders) UnreadableDeviceIDs(devices []*DeviceInfo, node, uid string
 type NodeHolderReader interface {
 	NodeHolders(ctx context.Context, name, uid string) (NodeHolders, error)
 }
+
+// WorkloadOwnerRef identifies the unique controlling ownerReference declared on a Pod.
+type WorkloadOwnerRef struct {
+	APIVersion string
+	Kind       string
+	Name       string
+	UID        string
+}
+
+// PodContainerSummary holds the spec-complete identity and evaluated health of one container
+// declared in pod.Spec.InitContainers or pod.Spec.Containers (both GPU and CPU containers).
+type PodContainerSummary struct {
+	Name         string
+	Kind         string // regular, init, or sidecar
+	Index        int
+	Image        string
+	Status       string
+	StatusDetail *ContainerStatusDetail
+	RequestedGPU bool
+	Request      *SchedulingContainerRequest
+}
+
+// PodOwnerMeta is a per-Pod ownership, readiness, lifecycle, and spec-complete container projection
+// keyed by Pod UID.
+type PodOwnerMeta struct {
+	PodUID                string
+	Namespace             string
+	Name                  string
+	Owner                 *WorkloadOwnerRef
+	PodReady              bool
+	HasReady              bool
+	PodReadyStatus        string
+	PodReadyReason        string
+	PodReadyMessage       string
+	NodeName              string
+	ConfirmedNodeUID      string
+	AllocationUnconfirmed bool
+	UnconfirmedDevices    map[string]bool
+	Role                  string
+	RoleKind              string
+	CompletionIndex       string
+	ReplicaIndex          string
+	Phase                 string
+	PodReason             string
+	PodMessage            string
+	Deleting              bool
+	CreatedAt             time.Time
+	HAMiAssigned          bool
+	InitUsageReleased     bool
+	// ContainerAllocations contains the decoded devices from this Pod revision, including
+	// historical records on terminal Pods. A nil map means no revision-bound projection.
+	ContainerAllocations map[string]ContainerDevices
+	Containers           []PodContainerSummary
+}
+
+const (
+	PodRoleKindRole         = "role"
+	PodRoleKindReplicaGroup = "replica_group"
+)
+
+// PodOwnerReader reads controller ownership, PodReady, and spec-complete container metadata from the Pod cache.
+type PodOwnerReader interface {
+	ListPodOwnerMeta(ctx context.Context) (map[string]PodOwnerMeta, error)
+}
+
 type PodRepo interface {
 	NodeHolderReader
 	ListAll(context.Context) ([]*Container, error)
@@ -125,6 +191,16 @@ func NewPodUseCase(repo PodRepo, logger log.Logger) *PodUseCase {
 
 func (uc *PodUseCase) NodeHolders(ctx context.Context, name, uid string) (NodeHolders, error) {
 	return uc.repo.NodeHolders(ctx, name, uid)
+}
+
+func (uc *PodUseCase) ListPodOwnerMeta(ctx context.Context) (map[string]PodOwnerMeta, error) {
+	if uc == nil || uc.repo == nil {
+		return map[string]PodOwnerMeta{}, nil
+	}
+	if reader, ok := uc.repo.(PodOwnerReader); ok {
+		return reader.ListPodOwnerMeta(ctx)
+	}
+	return map[string]PodOwnerMeta{}, nil
 }
 
 func (uc *PodUseCase) ListAllContainers(ctx context.Context) ([]*Container, error) {
@@ -161,7 +237,15 @@ type DeviceReservationKey struct {
 // AggregateDeviceReservations totals container allocations across all device
 // aliases in a single O(C) pass.
 func AggregateDeviceReservations(containers []*Container) map[DeviceReservationKey]DeviceReservation {
+	res, _ := AggregateDeviceReservationsExact(containers)
+	return res
+}
+
+// AggregateDeviceReservationsExact totals container allocations across all device
+// aliases and returns per-device exact rational core totals alongside rounded Reservations.
+func AggregateDeviceReservationsExact(containers []*Container) (map[DeviceReservationKey]DeviceReservation, map[DeviceReservationKey]*big.Rat) {
 	res := make(map[DeviceReservationKey]DeviceReservation)
+	coreRats := make(map[DeviceReservationKey]*big.Rat)
 	for _, ctr := range containers {
 		if ctr == nil {
 			continue
@@ -173,16 +257,27 @@ func AggregateDeviceReservations(containers []*Container) map[DeviceReservationK
 			key := DeviceReservationKey{NodeUID: ctr.NodeUID, DeviceID: cd.UUID}
 			entry := res[key]
 			entry.Slots++
-			entry.Cores += cd.Usedcores
 			entry.MemoryMiB += cd.Usedmem
 			if cd.CoreAllocationUnknown {
 				entry.CoreUnknown = true
 				entry.CoreUnknownCount++
 			}
 			res[key] = entry
+
+			rat := coreRats[key]
+			if rat == nil {
+				rat = new(big.Rat)
+				coreRats[key] = rat
+			}
+			rat.Add(rat, ExactDeviceCoreRat(cd))
 		}
 	}
-	return res
+	for key, rat := range coreRats {
+		entry := res[key]
+		entry.Cores = RoundRatHalfUpInt32(rat)
+		res[key] = entry
+	}
+	return res, coreRats
 }
 
 // ContainersStatisticsInfo totals allocations for a registered device alias.
@@ -191,7 +286,8 @@ func ContainersStatisticsInfo(containers []*Container, deviceID string) (int32, 
 	if deviceID == "" {
 		return 0, 0, 0, false
 	}
-	var vGPU, core, memory int32
+	var vGPU, memory int32
+	coreRat := new(big.Rat)
 	coreKnown := true
 	for _, t := range containers {
 		for _, cd := range t.ContainerDevices {
@@ -199,12 +295,12 @@ func ContainersStatisticsInfo(containers []*Container, deviceID string) (int32, 
 				continue
 			}
 			vGPU = vGPU + 1
-			core = core + cd.Usedcores
+			coreRat.Add(coreRat, ExactDeviceCoreRat(cd))
 			memory = memory + cd.Usedmem
 			if cd.CoreAllocationUnknown {
 				coreKnown = false
 			}
 		}
 	}
-	return vGPU, core, memory, coreKnown
+	return vGPU, RoundRatHalfUpInt32(coreRat), memory, coreKnown
 }

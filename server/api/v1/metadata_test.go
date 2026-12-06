@@ -22,6 +22,8 @@ func TestPublicOperationSummaries(t *testing.T) {
 		"api.v1.Resources.GetSchedulingPod":     "Get pod scheduling diagnostics",
 		"api.v1.Resources.GetDeviceConfig":      "Read the HAMi device configuration WebUI uses",
 		"api.v1.Resources.GetAbout":             "Read the WebUI build and the versions of the components it depends on",
+		"api.v1.Resources.ListWorkloadGroups":   "List workload groups",
+		"api.v1.Resources.GetWorkloadGroup":     "Get workload group details",
 	}
 
 	dtoOnlyFiles := []protoreflect.FileDescriptor{

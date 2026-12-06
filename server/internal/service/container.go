@@ -2,11 +2,12 @@ package service
 
 import (
 	"context"
-
-	kratoserrors "github.com/go-kratos/kratos/v2/errors"
+	"math/big"
 	"sort"
 	"strings"
 	"time"
+
+	kratoserrors "github.com/go-kratos/kratos/v2/errors"
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 )
@@ -173,6 +174,7 @@ func (s *ContainerService) GetAllContainers(ctx context.Context, req *pb.GetAllC
 		containerReply.CpuLimitCores = container.CPULimitCores
 		containerReply.MemoryLimitBytes = container.MemoryLimitBytes
 		allocatedCoresKnown := true
+		allocatedCoresRat := new(big.Rat)
 		var selected biz.ContainerDevices
 		var vendors []string
 		for _, containerDevice := range container.ContainerDevices {
@@ -198,7 +200,7 @@ func (s *ContainerService) GetAllContainers(ctx context.Context, req *pb.GetAllC
 			selected = append(selected, containerDevice)
 			vendors = append(vendors, vendor)
 			containerReply.DeviceIds = append(containerReply.DeviceIds, deviceID)
-			containerReply.AllocatedCores = containerReply.AllocatedCores + containerDevice.Usedcores
+			allocatedCoresRat.Add(allocatedCoresRat, biz.ExactDeviceCoreRat(containerDevice))
 			if containerDevice.CoreAllocationUnknown {
 				allocatedCoresKnown = false
 			}
@@ -209,6 +211,7 @@ func (s *ContainerService) GetAllContainers(ctx context.Context, req *pb.GetAllC
 		if containerReply.DeviceIds == nil {
 			continue
 		}
+		containerReply.AllocatedCores = biz.RoundRatHalfUpInt32(allocatedCoresRat)
 		containerReply.AllocatedCoresKnown = &allocatedCoresKnown
 		containerReply.AllocationShape, containerReply.Template, containerReply.AllocatedCoresReason = describeAllocation(selected)
 		containerReply.AllocationShapeReason = shapeReason(selected, containerReply.AllocationShape)
@@ -271,6 +274,7 @@ func (s *ContainerService) GetContainer(ctx context.Context, req *pb.GetContaine
 	}
 	var selected biz.ContainerDevices
 	var vendors []string
+	allocatedCoresRat := new(big.Rat)
 	for _, containerDevice := range container.ContainerDevices {
 		deviceID, vendor := containerDevice.UUID, containerDevice.Vendor
 		if device, err := s.node.FindDeviceByAliasId(containerDevice.UUID); err == nil {
@@ -282,7 +286,7 @@ func (s *ContainerService) GetContainer(ctx context.Context, req *pb.GetContaine
 		selected = append(selected, containerDevice)
 		ctrReply.DeviceIds = append(ctrReply.DeviceIds, deviceID)
 		vendors = append(vendors, vendor)
-		ctrReply.AllocatedCores = ctrReply.AllocatedCores + containerDevice.Usedcores
+		allocatedCoresRat.Add(allocatedCoresRat, biz.ExactDeviceCoreRat(containerDevice))
 		if containerDevice.CoreAllocationUnknown {
 			allocatedCoresKnown = false
 		}
@@ -290,6 +294,7 @@ func (s *ContainerService) GetContainer(ctx context.Context, req *pb.GetContaine
 		ctrReply.Type = containerDevice.Type
 		ctrReply.AllocatedDevices++
 	}
+	ctrReply.AllocatedCores = biz.RoundRatHalfUpInt32(allocatedCoresRat)
 	ctrReply.AllocatedCoresKnown = &allocatedCoresKnown
 	ctrReply.AllocationShape, ctrReply.Template, ctrReply.AllocatedCoresReason = describeAllocation(selected)
 	ctrReply.AllocationShapeReason = shapeReason(selected, ctrReply.AllocationShape)

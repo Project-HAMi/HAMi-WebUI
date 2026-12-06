@@ -265,6 +265,15 @@ metricsExporter:
   # Hard cap on a single refresh cycle. Should be >= externalPrometheus.timeout and < interval * 2.
   timeout: "60s"
 
+# Controller-level workload grouping. Bounded metadata-only GETs climb from Pods through
+# built-in ReplicaSets, Deployments, StatefulSets and Jobs; opt-in frameworks climb through
+# RayCluster (ray) or JobSet (jobset) CRs.
+workloads:
+  ownerLookup: true
+  frameworks:
+    ray: false
+    jobset: false
+
 # The browser API timeout (default 60000ms) is compiled into the JavaScript
 # bundle from VITE_APP_REQUEST_TIMEOUT. Changing it requires rebuilding the
 # unified image; it cannot be tuned through this values file.

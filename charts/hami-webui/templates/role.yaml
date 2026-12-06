@@ -1,8 +1,12 @@
+{{- $workloads := default (dict) .Values.workloads -}}
+{{- $ownerLookup := true -}}
+{{- if and (hasKey $workloads "ownerLookup") (kindIs "bool" (index $workloads "ownerLookup")) -}}
+{{- $ownerLookup = index $workloads "ownerLookup" -}}
+{{- end -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: hami-webui-reader
-  namespace: {{ include "hami-webui.namespace" . }}
   labels:
     {{- include "hami-webui.labels" . | nindent 4 }}
     app.kubernetes.io/component: "hami-webui"
@@ -16,3 +20,22 @@ rules:
   - apiGroups: [ "" ]
     resources: [ "events" ]
     verbs: [ "list" ]
+  {{- if $ownerLookup }}
+  - apiGroups: [ "apps" ]
+    resources: [ "replicasets", "deployments", "statefulsets" ]
+    verbs: [ "get" ]
+  - apiGroups: [ "batch" ]
+    resources: [ "jobs" ]
+    verbs: [ "get" ]
+  {{- $frameworks := default (dict) (get $workloads "frameworks") }}
+  {{- if and (kindIs "map" $frameworks) (hasKey $frameworks "ray") (index $frameworks "ray") }}
+  - apiGroups: [ "ray.io" ]
+    resources: [ "rayclusters" ]
+    verbs: [ "get" ]
+  {{- end }}
+  {{- if and (kindIs "map" $frameworks) (hasKey $frameworks "jobset") (index $frameworks "jobset") }}
+  - apiGroups: [ "jobset.x-k8s.io" ]
+    resources: [ "jobsets" ]
+    verbs: [ "get" ]
+  {{- end }}
+  {{- end }}

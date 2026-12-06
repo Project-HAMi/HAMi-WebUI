@@ -13,6 +13,16 @@ message Bootstrap {
   Scheduling scheduling = 5;
   DeviceConfig device_config = 6;
   Ascend ascend = 7;
+  Workloads workloads = 8;
+}
+
+// Workloads controls how controller-level workloads are identified.
+message Workloads {
+  // Climb ownerReferences through ReplicaSets, Deployments, StatefulSets and Jobs with
+  // read-only GETs. Without it, a workload is the Pod's direct controller.
+  bool owner_lookup = 1;
+  // Opt-in framework kinds to climb through: ray (RayCluster), jobset (JobSet).
+  repeated string frameworks = 2;
 }
 
 // HAMi's device configuration ConfigMap, shared by its scheduler and device plugins.

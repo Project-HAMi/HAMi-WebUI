@@ -1,0 +1,191 @@
+{
+  "items": [
+    {
+      "owner": {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "name": "eval-pending",
+        "uid": "job-golden-eval"
+      },
+      "namespace": "batch",
+      "status": "pending",
+      "pods": 1,
+      "readyPods": 0,
+      "pendingPods": 1,
+      "abnormalPods": 0,
+      "allocated": {
+        "hasAllocation": false,
+        "cardCount": 0,
+        "vgpuCount": 0,
+        "coresKnown": true,
+        "memoryMib": "0"
+      },
+      "nodes": [],
+      "resolutionNote": "",
+      "statusDetail": {
+        "containerState": "",
+        "reason": "",
+        "message": "",
+        "restartCount": 0,
+        "podPhase": "Pending",
+        "podReady": "",
+        "podReadyReason": "",
+        "podReadyMessage": "",
+        "restartPending": false,
+        "lastTerminationReason": "",
+        "lastTerminationMessage": "",
+        "podReason": "",
+        "podMessage": ""
+      },
+      "scopedAllocated": null,
+      "representativePodUid": "wl-pod-uid-2",
+      "representativeContainer": "eval",
+      "source": null,
+      "createTime": "2023-11-14T22:03:20Z",
+      "scheduling": {
+        "name": "eval-pending-0",
+        "namespace": "batch",
+        "uid": "wl-pod-uid-2",
+        "createdAt": "2023-11-14T22:13:20Z",
+        "schedulerName": "hami-scheduler",
+        "nodeName": "",
+        "stage": "waiting",
+        "reasonCodes": [
+          "CardInsufficientMemory"
+        ],
+        "reasonSource": "hami",
+        "condition": null,
+        "requests": [
+          {
+            "container": "eval",
+            "containerKind": "regular",
+            "resources": [
+              {
+                "name": "nvidia.com/gpu",
+                "value": "1",
+                "unit": "count",
+                "kind": "count",
+                "vendor": "NVIDIA"
+              }
+            ]
+          }
+        ],
+        "gates": [],
+        "constraints": [],
+        "preallocated": false,
+        "allocatedContainers": []
+      }
+    },
+    {
+      "owner": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "name": "vllm",
+        "uid": "deploy-golden-vllm"
+      },
+      "namespace": "default",
+      "status": "success",
+      "pods": 1,
+      "readyPods": 1,
+      "pendingPods": 0,
+      "abnormalPods": 0,
+      "allocated": {
+        "hasAllocation": true,
+        "cardCount": 1,
+        "vgpuCount": 1,
+        "computeCores": 50,
+        "coresKnown": true,
+        "memoryMib": "20480"
+      },
+      "nodes": [
+        {
+          "uid": "node-uid-1",
+          "name": "node-1"
+        }
+      ],
+      "resolutionNote": "",
+      "statusDetail": null,
+      "scopedAllocated": null,
+      "representativePodUid": "",
+      "representativeContainer": "",
+      "source": null,
+      "createTime": "2023-11-14T21:13:20Z",
+      "scheduling": null
+    },
+    {
+      "owner": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "canary-0",
+        "uid": "wl-pod-uid-3"
+      },
+      "namespace": "serving",
+      "status": "success",
+      "pods": 1,
+      "readyPods": 1,
+      "pendingPods": 0,
+      "abnormalPods": 0,
+      "allocated": {
+        "hasAllocation": true,
+        "cardCount": 1,
+        "vgpuCount": 1,
+        "computeCores": 25,
+        "coresKnown": true,
+        "memoryMib": "10240"
+      },
+      "nodes": [
+        {
+          "uid": "node-uid-1",
+          "name": "node-1"
+        }
+      ],
+      "resolutionNote": "",
+      "statusDetail": null,
+      "scopedAllocated": null,
+      "representativePodUid": "",
+      "representativeContainer": "",
+      "source": null,
+      "createTime": "2023-11-14T22:08:20Z",
+      "scheduling": null
+    }
+  ],
+  "total": 3,
+  "statusCounts": {
+    "all": 3,
+    "pending": 1,
+    "success": 2
+  },
+  "namespaceCounts": {
+    "batch": 1,
+    "default": 1,
+    "serving": 1
+  },
+  "nodeCounts": {
+    "node-1": 2
+  },
+  "deviceCounts": {
+    "GPU-1": 2
+  },
+  "namespaceAllocations": [
+    {
+      "namespace": "default",
+      "workloads": 1,
+      "memoryMib": "20480",
+      "computeCores": 50,
+      "coresKnown": true,
+      "memoryKnown": true
+    },
+    {
+      "namespace": "serving",
+      "workloads": 1,
+      "memoryMib": "10240",
+      "computeCores": 25,
+      "coresKnown": true,
+      "memoryKnown": true
+    }
+  ],
+  "clusterCapacity": {
+    "memoryMib": "81920",
+    "computeCores": 100
+  }
+}

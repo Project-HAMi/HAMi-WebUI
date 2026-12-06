@@ -180,6 +180,9 @@ The command removes all the Kubernetes components associated with the chart and 
 | vendorNodeSelectors.MLU | string | `"mlu=on"` | Node-label selector used for MLU device discovery. |
 | vendorNodeSelectors.Metax | string | `"metax-tech.com/gpu.installed=true"` | Node-label selector used for Metax device discovery. |
 | vendorNodeSelectors.NVIDIA | string | `"gpu=on"` | Node-label selector used for NVIDIA device discovery. |
+| workloads.frameworks.jobset | bool | `false` | Grant `get` on `jobset.x-k8s.io` `jobsets` (requested by the WebUI client as `PartialObjectMetadata`) when `workloads.ownerLookup` is enabled. |
+| workloads.frameworks.ray | bool | `false` | Grant `get` on `ray.io` `rayclusters` (requested by the WebUI client as `PartialObjectMetadata`) when `workloads.ownerLookup` is enabled. |
+| workloads.ownerLookup | bool | `true` | Grant `get` (never `list` or `watch`) on `apps` (`replicasets`, `deployments`, `statefulsets`) and `batch` (`jobs`) so the WebUI client can request `PartialObjectMetadata` for controller-level workload grouping. |
 
 ## Configuration Guide for HAMi-WebUI Helm Chart
 
@@ -231,3 +234,21 @@ ServiceMonitor label/namespace selectors. The self-contained path creates
 cluster-scoped resources. Raw scraping, reuse of an existing Operator, HTTPS
 trust and authentication, duplicate-target prevention, and verification queries are documented in
 the [installation guide](../../docs/installation/helm/index.md#select-a-prometheus-ownership-mode).
+
+### 3. About `ClusterRole` (`hami-webui-reader`) and `workloads.*` Permissions
+
+The Chart creates a cluster-scoped `ClusterRole` named `hami-webui-reader` and a
+cluster-scoped `ClusterRoleBinding` targeting the release `ServiceAccount` in
+the release namespace:
+
+- Core discovery grants `get`, `list`, and `watch` on `nodes` and `pods`, plus
+  `list` on `events`.
+- When `workloads.ownerLookup` is `true` (default), `hami-webui-reader` grants
+  `get` (never `list` or `watch`) on `apps` (`replicasets`, `deployments`,
+  `statefulsets`) and `batch` (`jobs`); the WebUI client requests
+  `PartialObjectMetadata` (`metadata-only` projection) so Pods are grouped under
+  their root controller. Set `workloads.ownerLookup=false` to omit these rules.
+- Framework CR lookups are disabled by default. Set `workloads.frameworks.ray=true`
+  to grant `get` on `ray.io` `rayclusters`, or `workloads.frameworks.jobset=true`
+  to grant `get` on `jobset.x-k8s.io` `jobsets` (both requested as
+  `PartialObjectMetadata`; requires `workloads.ownerLookup=true`).

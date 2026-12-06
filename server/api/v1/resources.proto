@@ -91,6 +91,20 @@ service Resources {
       summary: "Read the WebUI build and the versions of the components it depends on";
     };
   }
+
+  rpc ListWorkloadGroups (ListWorkloadGroupsRequest) returns (WorkloadGroupsReply) {
+    option (google.api.http) = { get: "/api/v1/workloads" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List workload groups";
+    };
+  }
+
+  rpc GetWorkloadGroup (GetWorkloadGroupRequest) returns (WorkloadGroupDetailReply) {
+    option (google.api.http) = { get: "/api/v1/workloads/{uid}" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get workload group details";
+    };
+  }
 }
 
 message ListNodesRequest {
