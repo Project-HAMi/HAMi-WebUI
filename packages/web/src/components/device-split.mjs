@@ -233,17 +233,23 @@ export const parseDeviceSplitPage = (result, pageSize = 100) => {
 
 export const hasIncompleteOccupancy = (device = {}, holders = [], truncated = false) => {
   const holderMemory = holders.reduce((sum, holder) => sum + positive(holder.memoryMiB), 0);
-  const holderCores = holders.reduce(
-    (sum, holder) => (holder.coresKnown ? sum + positive(holder.cores) : sum),
-    0,
-  );
+  let holderCores = 0;
+  let knownCoreCount = 0;
+  for (const holder of holders) {
+    if (!holder.coresKnown) continue;
+    holderCores += positive(holder.cores);
+    knownCoreCount += 1;
+  }
+  // Per-holder and aggregate integer core percentages can each round by up to 0.5.
+  const coreRoundingSlack = knownCoreCount > 0 ? 0.5 * (knownCoreCount + 1) : 0;
   return Boolean(
     truncated
       || device.hasInitReservation === true
       || device.nodeAllocationComplete === false
       || positive(device.vgpuUsed) > holders.length
       || positive(device.memoryUsed) > holderMemory
-      || ((device.coreUsedKnown !== false || holders.length === 0) && positive(device.coreUsed) > holderCores),
+      || ((device.coreUsedKnown !== false || holders.length === 0)
+        && positive(device.coreUsed) > holderCores + coreRoundingSlack),
   );
 };
 

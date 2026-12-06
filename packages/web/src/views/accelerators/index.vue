@@ -284,7 +284,7 @@ const baseColumns = computed(() => [
   {
     title: t('task.status'),
     dataIndex: 'health',
-    width: 160,
+    width: 150,
     render: (row) => {
       const { icon, text } = cardHealthDisplay(row, t);
       return (

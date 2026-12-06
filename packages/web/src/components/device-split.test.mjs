@@ -352,6 +352,26 @@ test('equal holder counts still mark incomplete when device memory or known core
     containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
   });
   assert.equal(exact.incomplete, false);
+
+  // Two Ascend910A vir04 holders report 13% each (round(4/30*100)) while device coreUsed reports 27% (round(8/30*100)).
+  const roundedHolders = [
+    container('p1', 'worker-a', [{ id: 'npu-0', allocationShape: 'template', template: 'vir04', allocatedMem: 8192, allocatedCores: 13, allocatedCoresKnown: true }]),
+    container('p2', 'worker-b', [{ id: 'npu-0', allocationShape: 'template', template: 'vir04', allocatedMem: 8192, allocatedCores: 13, allocatedCoresKnown: true }]),
+  ];
+  const roundedExact = buildDeviceSplit({
+    device: { uuid: 'npu-0', mode: 'template', vgpuUsed: 2, memoryUsed: 16384, memoryTotal: 32768, coreUsed: 27, coreUsedKnown: true },
+    containers: roundedHolders,
+  });
+  assert.equal(roundedExact.incomplete, false);
+  assert.equal(roundedExact.freeKnown, true);
+  assert.equal(roundedExact.free, 16384);
+
+  const missingCoreBeyondRounding = buildDeviceSplit({
+    device: { uuid: 'npu-0', mode: 'template', vgpuUsed: 2, memoryUsed: 16384, memoryTotal: 32768, coreUsed: 40, coreUsedKnown: true },
+    containers: roundedHolders,
+  });
+  assert.equal(missingCoreBeyondRounding.incomplete, true);
+  assert.equal(missingCoreBeyondRounding.freeKnown, false);
 });
 
 test('holderSecondaryIdentity distinguishes pods and containers sharing one owner without repeating the owner name', () => {

@@ -11211,8 +11211,8 @@ test('PR-UX-A fixes node unhealthy badges, Ascend vs neutral node wording, and u
       assert.deepEqual(await readNodeWording(), expected.en, `EN wording mismatch for ${uid}`)
     }
 
-    // 3. P1-10: EN Not configured badge in accelerators list does not clip horizontally or vertically.
-    for (const [width, height] of [[1440, 900], [1280, 800]]) {
+    // 3. P1-10: EN Not configured badge in accelerators list does not clip horizontally or vertically at width 150.
+    for (const [width, height] of [[1440, 900], [1280, 800], [720, 800]]) {
       await page.setViewportSize({ width, height })
       await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
       const row = page.locator('.accelerator-table tbody tr', { has: page.getByRole('link', { name: 'ascend-910-unconf-0', exact: true }) })
