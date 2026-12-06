@@ -1,4 +1,4 @@
-import { buildDeviceSplit } from '../../components/device-split.mjs';
+import { buildDeviceSplit, coreRoundingTolerance } from '../../components/device-split.mjs';
 import { resolveNodeDeviceHealth } from '../../api/physical-inventory.mjs';
 import { cardHealth } from '../accelerators/card-health.mjs';
 
@@ -61,9 +61,11 @@ const completeAllocation = (device, records) => {
     memory += allocatedMemory;
     cores += allocatedCores;
   }
+  const deviceCores = readAllocationNumber(device.coreUsed);
   return device.coreUsedKnown === true
     && readAllocationNumber(device.memoryUsed) === memory
-    && readAllocationNumber(device.coreUsed) === cores;
+    && deviceCores !== undefined
+    && Math.abs(deviceCores - cores) <= coreRoundingTolerance(records.length);
 };
 
 export const buildNodeDeviceAllocations = ({
@@ -121,6 +123,20 @@ export const buildNodeDeviceAllocations = ({
     });
 };
 
+const applyNodeDeviceHealth = (entries, physicalInventory) => {
+  const confirmedHealth = resolveNodeDeviceHealth(entries.map((entry) => entry.device), physicalInventory);
+  let changed = false;
+  const next = entries.map((entry) => {
+    const health = cardHealth({
+      health: confirmedHealth.has(entry.device.uuid) ? confirmedHealth.get(entry.device.uuid) : undefined,
+    });
+    if (health === entry.health) return entry;
+    changed = true;
+    return { ...entry, health };
+  });
+  return changed ? next : null;
+};
+
 // Inventory and holders are separate snapshots. A missing reservation must not
 // turn into a free slice when the node-filtered holder list lags the inventory.
 export const createNodeDeviceAllocationLoader = ({ getDevices, getContainers, getInventory, onChange }) => {
@@ -144,28 +160,41 @@ export const createNodeDeviceAllocationLoader = ({ getDevices, getContainers, ge
     const requestController = new AbortController();
     controller = requestController;
     onChange({ entries: [], status: 'loading' });
-    const [devicesResult, containersResult, inventoryResult] = await Promise.allSettled([
+    let physicalInventory = null;
+    let inventorySettled = !getInventory;
+    const inventoryPromise = getInventory
+      ? Promise.resolve()
+        .then(() => getInventory(requestController.signal))
+        .then((value) => { physicalInventory = value ?? null; })
+        .catch(() => {})
+        .finally(() => { inventorySettled = true; })
+      : null;
+    const [devicesResult, containersResult] = await Promise.allSettled([
       Promise.resolve().then(() => getDevices(node, requestController.signal)),
       Promise.resolve().then(() => getContainers(node, requestController.signal)),
-      getInventory ? Promise.resolve().then(() => getInventory(requestController.signal)) : Promise.resolve(null),
     ]);
     if (disposed || current !== generation) return;
     if (devicesResult.status !== 'fulfilled' || !validInventory(devicesResult.value?.list, node)) {
+      requestController.abort();
       onChange({ entries: [], status: 'error' });
       return;
     }
     const containersAvailable = containersResult.status === 'fulfilled' && Array.isArray(containersResult.value?.items);
-    const physicalInventory = inventoryResult.status === 'fulfilled' ? inventoryResult.value : null;
-    onChange({
-      entries: buildNodeDeviceAllocations({
-        node,
-        devices: devicesResult.value.list,
-        containers: containersAvailable ? containersResult.value.items : [],
-        containersAvailable,
-        physicalInventory,
-      }),
-      status: 'ready',
+    const entries = buildNodeDeviceAllocations({
+      node,
+      devices: devicesResult.value.list,
+      containers: containersAvailable ? containersResult.value.items : [],
+      containersAvailable,
+      physicalInventory,
     });
+    onChange({ entries, status: 'ready' });
+    if (inventoryPromise && !inventorySettled) {
+      inventoryPromise.then(() => {
+        if (disposed || current !== generation || !physicalInventory) return;
+        const hydrated = applyNodeDeviceHealth(entries, physicalInventory);
+        if (hydrated) onChange({ entries: hydrated, status: 'ready' });
+      });
+    }
   };
   return {
     load,

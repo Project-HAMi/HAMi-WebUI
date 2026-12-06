@@ -134,7 +134,8 @@ const props = defineProps({ node: { type: Object, default: null } });
 const { t } = useI18n();
 const { entries, status, retry } = useNodeDeviceAllocation(computed(() => props.node));
 const expanded = ref(false);
-const selected = ref(null);
+const selectedDeviceId = ref('');
+const selected = computed(() => entries.value.find((entry) => entry.device.uuid === selectedDeviceId.value) || null);
 const section = ref(null);
 const expandButton = ref(null);
 const drawerContent = ref(null);
@@ -193,12 +194,12 @@ const toggleExpanded = async (event) => {
 };
 const openOccupancy = async (entry, event) => {
   opener = event.currentTarget;
-  selected.value = entry;
+  selectedDeviceId.value = entry.device.uuid;
   await nextTick();
   drawerContent.value?.closest('[role="dialog"]')?.focus();
 };
 const closeOccupancy = async () => {
-  selected.value = null;
+  selectedDeviceId.value = '';
   await nextTick();
   requestAnimationFrame(() => {
     if (!selected.value && opener?.isConnected) opener.focus({ preventScroll: true });
@@ -228,7 +229,7 @@ const onDialogKeydown = (event) => {
 };
 watch(() => props.node?.uid, () => {
   expanded.value = false;
-  selected.value = null;
+  selectedDeviceId.value = '';
   opener = null;
 });
 </script>

@@ -231,6 +231,9 @@ export const parseDeviceSplitPage = (result, pageSize = 100) => {
   return { items, totalContainers, truncated };
 };
 
+// Backend integer core percentages use half-up rounding, so k shares can differ from the aggregate by at most floor(k / 2).
+export const coreRoundingTolerance = (count) => Math.floor(Math.max(0, Number(count) || 0) / 2);
+
 export const hasIncompleteOccupancy = (device = {}, holders = [], truncated = false) => {
   const holderMemory = holders.reduce((sum, holder) => sum + positive(holder.memoryMiB), 0);
   let holderCores = 0;
@@ -240,8 +243,7 @@ export const hasIncompleteOccupancy = (device = {}, holders = [], truncated = fa
     holderCores += positive(holder.cores);
     knownCoreCount += 1;
   }
-  // Per-holder and aggregate integer core percentages can each round by up to 0.5.
-  const coreRoundingSlack = knownCoreCount > 0 ? 0.5 * (knownCoreCount + 1) : 0;
+  const coreTolerance = coreRoundingTolerance(knownCoreCount);
   return Boolean(
     truncated
       || device.hasInitReservation === true
@@ -249,7 +251,7 @@ export const hasIncompleteOccupancy = (device = {}, holders = [], truncated = fa
       || positive(device.vgpuUsed) > holders.length
       || positive(device.memoryUsed) > holderMemory
       || ((device.coreUsedKnown !== false || holders.length === 0)
-        && positive(device.coreUsed) > holderCores + coreRoundingSlack),
+        && positive(device.coreUsed) > holderCores + coreTolerance),
   );
 };
 

@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   buildDeviceSplit,
   collectHolders,
+  coreRoundingTolerance,
   hasIncompleteOccupancy,
   holderSecondaryIdentity,
   parseDeviceSplitPage,
@@ -346,6 +347,14 @@ test('equal holder counts still mark incomplete when device memory or known core
     containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
   });
   assert.equal(coreMismatch.incomplete, true);
+
+  // Single-holder integer rounding cannot drift: 26% vs 25% must flag incomplete.
+  assert.deepEqual([0, 1, 2, 3, 4].map(coreRoundingTolerance), [0, 0, 1, 1, 2]);
+  const singleHolderDrift = buildDeviceSplit({
+    device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 8192, memoryTotal: 65536, coreUsed: 26, coreUsedKnown: true },
+    containers: [container('p1', 'worker', [{ id: 'k100', allocatedMem: 8192, allocatedCores: 25, allocatedCoresKnown: true }])],
+  });
+  assert.equal(singleHolderDrift.incomplete, true);
 
   const exact = buildDeviceSplit({
     device: { uuid: 'k100', mode: '', vgpuUsed: 1, memoryUsed: 8192, memoryTotal: 65536, coreUsed: 25, coreUsedKnown: true },

@@ -338,3 +338,123 @@ test('node device health requires confirmed physical health or Ascend910C module
   assert.equal(states.at(-1).entries[0].health, 'unknown');
   loader.dispose();
 });
+
+test('node device allocation publishes before global inventory settles, hydrates health in place, and drops stale replies', async () => {
+  const firstInventory = deferred();
+  const secondInventory = deferred();
+  let inventoryCalls = 0;
+  const states = [];
+  const nextNode = { uid: 'node-b-uid', name: 'node-b' };
+
+  const loader = createNodeDeviceAllocationLoader({
+    getDevices: async (target) => ({
+      list: [device({
+        uuid: target.uid === node.uid ? 'gpu-a' : 'gpu-b',
+        nodeUid: target.uid,
+        nodeName: target.name,
+        vendor: 'NVIDIA',
+        type: 'H100',
+        health: false,
+        vgpuUsed: 0,
+        memoryUsed: 0,
+        coreUsed: 0,
+      })],
+    }),
+    getContainers: async () => ({ items: [] }),
+    getInventory: () => {
+      inventoryCalls += 1;
+      return inventoryCalls === 1 ? firstInventory.promise : secondInventory.promise;
+    },
+    onChange: (state) => states.push(state),
+  });
+
+  // First load settles immediately while global physical inventory is still pending.
+  await loader.load(node);
+  assert.deepEqual(states.map((state) => state.status), ['loading', 'ready']);
+  assert.equal(states.at(-1).entries[0].device.uuid, 'gpu-a');
+  assert.equal(states.at(-1).entries[0].health, 'unknown');
+
+  // Late inventory on the same generation hydrates health without re-entering loading.
+  firstInventory.resolve({
+    nodes: [{ name: node.name, uid: node.uid }],
+    devices: [{ node: node.name, provider: 'NVIDIA', deviceId: 'gpu-a', healthy: false }],
+  });
+  await flush();
+  assert.deepEqual(states.map((state) => state.status), ['loading', 'ready', 'ready']);
+  assert.equal(states.at(-1).entries[0].health, 'unhealthy');
+
+  // Switching nodes ignores late stale-generation inventory replies.
+  const staleInventory = deferred();
+  const staleStates = [];
+  let staleCalls = 0;
+  const staleLoader = createNodeDeviceAllocationLoader({
+    getDevices: async (target) => ({
+      list: [device({
+        uuid: target.uid === node.uid ? 'gpu-a' : 'gpu-b',
+        nodeUid: target.uid,
+        nodeName: target.name,
+        vendor: 'NVIDIA',
+        type: 'H100',
+        health: false,
+        vgpuUsed: 0,
+        memoryUsed: 0,
+        coreUsed: 0,
+      })],
+    }),
+    getContainers: async () => ({ items: [] }),
+    getInventory: () => {
+      staleCalls += 1;
+      return staleCalls === 1 ? staleInventory.promise : secondInventory.promise;
+    },
+    onChange: (state) => staleStates.push(state),
+  });
+  await staleLoader.load(node);
+  await staleLoader.load(nextNode);
+  assert.equal(staleStates.at(-1).entries[0].device.uuid, 'gpu-b');
+  assert.equal(staleStates.at(-1).entries[0].health, 'unknown');
+
+  staleInventory.resolve({
+    nodes: [{ name: nextNode.name, uid: nextNode.uid }],
+    devices: [{ node: nextNode.name, provider: 'NVIDIA', deviceId: 'gpu-b', healthy: false }],
+  });
+  await flush();
+  assert.equal(staleStates.at(-1).entries[0].device.uuid, 'gpu-b');
+  assert.equal(staleStates.at(-1).entries[0].health, 'unknown');
+
+  secondInventory.resolve({
+    nodes: [{ name: nextNode.name, uid: nextNode.uid }],
+    devices: [{ node: nextNode.name, provider: 'NVIDIA', deviceId: 'gpu-b', healthy: true }],
+  });
+  await flush();
+  assert.equal(staleStates.at(-1).entries[0].health, 'healthy');
+
+  loader.dispose();
+  staleLoader.dispose();
+});
+
+test('node allocation shares tight integer core rounding tolerance with device split', () => {
+  // Single holder cannot drift: 26% vs 25% stays partial.
+  const [singleDrift] = build(
+    [device({ vgpuUsed: 1, memoryUsed: 4096, coreUsed: 26 })],
+    [container({ devices: [allocation({ allocatedMem: 4096, allocatedCores: 25 })] })],
+  );
+  assert.equal(singleDrift.allocationStatus, 'partial');
+
+  // Two Ascend910A vir04 holders (13% + 13% = 26%) vs aggregate 27% stay complete.
+  const twoHolders = [
+    container({ podUid: 'pod-1', devices: [allocation({ allocationShape: 'template', template: 'vir04', allocatedMem: 8192, allocatedCores: 13 })] }),
+    container({ podUid: 'pod-2', devices: [allocation({ allocationShape: 'template', template: 'vir04', allocatedMem: 8192, allocatedCores: 13 })] }),
+  ];
+  const [roundedComplete] = build(
+    [device({ mode: 'template', vgpuUsed: 2, memoryTotal: 32768, memoryUsed: 16384, coreUsed: 27 })],
+    twoHolders,
+  );
+  assert.equal(roundedComplete.allocationStatus, 'complete');
+  assert.equal(roundedComplete.split.free, 16384);
+
+  const [beyondTolerance] = build(
+    [device({ mode: 'template', vgpuUsed: 2, memoryTotal: 32768, memoryUsed: 16384, coreUsed: 40 })],
+    twoHolders,
+  );
+  assert.equal(beyondTolerance.allocationStatus, 'partial');
+});
