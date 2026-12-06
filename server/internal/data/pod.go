@@ -84,7 +84,9 @@ func NewPodRepo(data *Data, logger log.Logger, config *conf.Bootstrap, catalog d
 func (r *podRepo) init(catalog devicecatalog.Source) error {
 	// Pod events read their node, so the node cache is filled first.
 	r.nodeLister = r.data.informers.Core().V1().Nodes().Lister()
-	r.data.startInformers()
+	if err := r.data.startInformers(); err != nil {
+		return err
+	}
 
 	pods := r.data.informers.Core().V1().Pods()
 	r.podLister = pods.Lister()
@@ -106,7 +108,9 @@ func (r *podRepo) init(catalog devicecatalog.Source) error {
 	}); err != nil {
 		return fmt.Errorf("watch pods: %w", err)
 	}
-	r.data.startInformers()
+	if err := r.data.startInformers(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -131,7 +135,14 @@ func (r *podRepo) recoverEvent(event string, obj interface{}) {
 }
 
 func (r *podRepo) onAddPod(obj interface{}) {
+	r.addPod(r.data.context(), obj)
+}
+
+func (r *podRepo) addPod(ctx context.Context, obj interface{}) {
 	defer r.recoverEvent("add", obj)
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
 		r.log.Error("unknown add object type")
@@ -145,7 +156,10 @@ func (r *podRepo) onAddPod(obj interface{}) {
 		r.delPod(pod)
 		return
 	}
-	node := r.assignedNode(pod)
+	node := r.assignedNode(ctx, pod)
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	info := r.decodePodInfo(pod, node, r.ascend.Snapshot())
 	r.mutex.Lock()
 	r.pods[pod.UID] = info
@@ -297,8 +311,22 @@ func (r *podRepo) interpretContainer(snapshot *devicecatalog.Snapshot, container
 	return &interpreted
 }
 
+func (r *podRepo) catalogContext() context.Context {
+	if catalog, ok := r.ascend.Catalog.(*deviceCatalog); ok && catalog.ctx != nil {
+		return catalog.ctx
+	}
+	if catalog, ok := r.factsCatalog.(*deviceCatalog); ok && catalog.ctx != nil {
+		return catalog.ctx
+	}
+	return r.data.context()
+}
+
 // Only newly configured words without the Ascend prefix were skipped when decoding.
 func (r *podRepo) onCatalogChange(previous, current *devicecatalog.Snapshot) {
+	ctx := r.catalogContext()
+	if ctx.Err() != nil {
+		return
+	}
 	var added []string
 	for _, word := range current.AscendCommonWords() {
 		if _, known := previous.AscendModel(word); !known && !strings.HasPrefix(word, "Ascend") {
@@ -314,9 +342,12 @@ func (r *podRepo) onCatalogChange(previous, current *devicecatalog.Snapshot) {
 		return
 	}
 	for _, pod := range pods {
+		if ctx.Err() != nil {
+			return
+		}
 		for _, word := range added {
 			if _, ok := pod.Annotations["hami.io/"+word+"-devices-allocated"]; ok {
-				r.onAddPod(pod)
+				r.addPod(ctx, pod)
 				break
 			}
 		}
@@ -448,17 +479,26 @@ func containerResourceLimits(limits corev1.ResourceList) (*float64, *int64) {
 const nodeReadTimeout = 10 * time.Second
 
 // assignedNode reads the Pod's node from the shared cache, so Pod events cost no API requests.
-func (r *podRepo) assignedNode(pod *corev1.Pod) *corev1.Node {
+func (r *podRepo) assignedNode(ctx context.Context, pod *corev1.Pod) *corev1.Node {
 	if pod.Spec.NodeName == "" {
 		return nil
 	}
 	node, err := r.nodeLister.Get(pod.Spec.NodeName)
 	if apierrors.IsNotFound(err) {
+		if ctx == nil {
+			ctx = r.data.context()
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
 		// The node watch can lag the Pod watch on the initial decode.
 		// Read directly as a detached object; never write fallback Nodes back into the informer cache.
-		ctx, cancel := context.WithTimeout(context.Background(), nodeReadTimeout)
-		node, err = r.data.k8sCl.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+		readCtx, cancel := context.WithTimeout(ctx, nodeReadTimeout)
+		node, err = r.data.k8sCl.CoreV1().Nodes().Get(readCtx, pod.Spec.NodeName, metav1.GetOptions{})
 		cancel()
+		if ctx.Err() != nil {
+			return nil
+		}
 	}
 	if err != nil {
 		r.log.Warnf("cannot read node %s for pod %s/%s: %v", pod.Spec.NodeName, pod.Namespace, pod.Name, err)

@@ -1,6 +1,7 @@
 package data
 
 import (
+	"context"
 	"io"
 	"math"
 	"sync"
@@ -95,10 +96,10 @@ func TestNodeInventoryCarriesMIGProfiles(t *testing.T) {
 	if err := indexer.Add(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-node", UID: "node-1"}}); err != nil {
 		t.Fatal(err)
 	}
-	stopCh := make(chan struct{})
-	defer close(stopCh)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	repo := &nodeRepo{
-		data:       &Data{stopCh: stopCh},
+		data:       &Data{ctx: ctx},
 		nodeNotify: make(chan struct{}, 1),
 		nodes:      map[k8stypes.UID]*biz.Node{},
 		nodeLister: listerscorev1.NewNodeLister(indexer),
@@ -167,14 +168,14 @@ func TestNodeInformerCallbacksNeverBlockAndCoalesceBurst(t *testing.T) {
 	if err := indexer.Add(baseNode); err != nil {
 		t.Fatal(err)
 	}
-	stopCh := make(chan struct{})
-	defer close(stopCh)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	provider := &blockingNodeProvider{
 		started: make(chan struct{}),
 		release: make(chan struct{}),
 	}
 	repo := &nodeRepo{
-		data:       &Data{stopCh: stopCh},
+		data:       &Data{ctx: ctx},
 		nodeNotify: make(chan struct{}, 1),
 		nodes:      map[k8stypes.UID]*biz.Node{},
 		nodeLister: listerscorev1.NewNodeLister(indexer),
@@ -234,7 +235,7 @@ func TestNodeInformerCallbacksNeverBlockAndCoalesceBurst(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Close stopCh via defer so worker exits cleanly.
+	// Cancel ctx via defer so worker exits cleanly.
 }
 
 func TestNodeUpdateFiltersHeartbeatOnlyChurn(t *testing.T) {
@@ -293,11 +294,11 @@ func TestNodeUpdateFiltersHeartbeatOnlyChurn(t *testing.T) {
 
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	_ = indexer.Add(base)
-	stopCh := make(chan struct{})
-	defer close(stopCh)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	provider := &blockingNodeProvider{}
 	repo := &nodeRepo{
-		data:       &Data{stopCh: stopCh},
+		data:       &Data{ctx: ctx},
 		nodeNotify: make(chan struct{}, 1),
 		nodes:      map[k8stypes.UID]*biz.Node{},
 		nodeLister: listerscorev1.NewNodeLister(indexer),
@@ -320,10 +321,10 @@ func TestNodeRepoStopsWorkerOnShutdownAndRefreshesOnTicker(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	stopCh := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
 	provider := &blockingNodeProvider{}
 	repo := &nodeRepo{
-		data:            &Data{stopCh: stopCh},
+		data:            &Data{ctx: ctx},
 		nodeNotify:      make(chan struct{}, 1),
 		refreshInterval: 15 * time.Millisecond,
 		nodes:           map[k8stypes.UID]*biz.Node{},
@@ -340,16 +341,16 @@ func TestNodeRepoStopsWorkerOnShutdownAndRefreshesOnTicker(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for provider.calls.Load() < 2 {
 		if time.Now().After(deadline) {
-			close(stopCh)
+			cancel()
 			t.Fatalf("expected ticker-driven periodic refreshes, got calls=%d", provider.calls.Load())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	close(stopCh)
+	cancel()
 	select {
 	case <-workerDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("updateLocalNodes worker did not exit after stopCh closed")
+		t.Fatal("updateLocalNodes worker did not exit after ctx canceled")
 	}
 }

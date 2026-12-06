@@ -99,7 +99,7 @@ func (r *nodeRepo) stopChan() <-chan struct{} {
 	if r.data == nil {
 		return nil
 	}
-	return r.data.stopCh
+	return r.data.done()
 }
 
 func (r *nodeRepo) updateLocalNodes() {
@@ -231,8 +231,10 @@ func (r *nodeRepo) init() error {
 	}); err != nil {
 		return fmt.Errorf("watch nodes: %w", err)
 	}
+	if err := r.data.startInformers(); err != nil {
+		return err
+	}
 	go r.updateLocalNodes()
-	r.data.startInformers()
 	r.notifyNodeChange()
 	return nil
 }

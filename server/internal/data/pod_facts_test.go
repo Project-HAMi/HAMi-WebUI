@@ -176,9 +176,9 @@ func TestFactProductionUsesSharedInformerAndTracksCPU(t *testing.T) {
 	cpu.UID = "cpu-uid"
 	cpu.Annotations = nil
 	client := fake.NewSimpleClientset(p, cpu, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid", ResourceVersion: "1"}})
-	stop := make(chan struct{})
-	defer close(stop)
-	data := &Data{k8sCl: client, informers: informers.NewSharedInformerFactory(client, 0), stopCh: stop}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	data := &Data{k8sCl: client, informers: informers.NewSharedInformerFactory(client, 0), ctx: ctx}
 	catalog := &mutableCatalog{current: loadedTestCatalog(t)}
 	r, err := NewPodRepo(data, log.NewStdLogger(io.Discard), &conf.Bootstrap{}, catalog)
 	if err != nil {
@@ -301,9 +301,9 @@ func TestFactAdapterAscendModesAndExactShares(t *testing.T) {
 func TestFactNodeReplayUpdatesModeWithoutPodEvent(t *testing.T) {
 	p := factTestPod()
 	client := fake.NewSimpleClientset(p, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid", ResourceVersion: "1"}})
-	stop := make(chan struct{})
-	defer close(stop)
-	data := &Data{k8sCl: client, informers: informers.NewSharedInformerFactory(client, 0), stopCh: stop}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	data := &Data{k8sCl: client, informers: informers.NewSharedInformerFactory(client, 0), ctx: ctx}
 	r, err := NewPodRepo(data, log.NewStdLogger(io.Discard), &conf.Bootstrap{}, &mutableCatalog{current: loadedTestCatalog(t)})
 	if err != nil {
 		t.Fatal(err)

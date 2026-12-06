@@ -54,10 +54,10 @@ func newInformerContinuity(resource ...string) *informerContinuity {
 	}
 	return s
 }
-func newTrackedInformerFactory(client kubernetes.Interface, resync time.Duration) (informers.SharedInformerFactory, *sharedContinuity) {
+func newTrackedInformerFactory(ctx context.Context, client kubernetes.Interface, resync time.Duration) (informers.SharedInformerFactory, *sharedContinuity) {
 	state := &sharedContinuity{pods: newInformerContinuity("pods"), nodes: newInformerContinuity("nodes")}
 	return informers.NewSharedInformerFactoryWithOptions(
-		trackedInformerClient{Interface: client, state: state},
+		trackedInformerClient{Interface: client, state: state, ctx: ctx},
 		resync,
 		informers.WithTransform(trimInformerObject),
 	), state
@@ -369,40 +369,64 @@ func (w *continuityWatch) run(ctx context.Context, lifetime time.Duration) {
 	}
 }
 
+func informerCallContext(callCtx, lifecycleCtx context.Context) context.Context {
+	if callCtx != nil && callCtx.Done() != nil {
+		return callCtx
+	}
+	if lifecycleCtx != nil {
+		return lifecycleCtx
+	}
+	if callCtx != nil {
+		return callCtx
+	}
+	return context.Background()
+}
+
 type trackedInformerClient struct {
 	kubernetes.Interface
 	state *sharedContinuity
+	ctx   context.Context
 }
 
 func (c trackedInformerClient) CoreV1() typedcore.CoreV1Interface {
-	return trackedCore{CoreV1Interface: c.Interface.CoreV1(), state: c.state}
+	return trackedCore{CoreV1Interface: c.Interface.CoreV1(), state: c.state, ctx: c.ctx}
 }
 
 type trackedCore struct {
 	typedcore.CoreV1Interface
 	state *sharedContinuity
+	ctx   context.Context
 }
 
 func (c trackedCore) Pods(namespace string) typedcore.PodInterface {
-	return trackedPods{PodInterface: c.CoreV1Interface.Pods(namespace), state: c.state.pods, namespace: namespace}
+	return trackedPods{PodInterface: c.CoreV1Interface.Pods(namespace), state: c.state.pods, ctx: c.ctx, namespace: namespace}
 }
 func (c trackedCore) Nodes() typedcore.NodeInterface {
-	return trackedNodes{NodeInterface: c.CoreV1Interface.Nodes(), state: c.state.nodes}
+	return trackedNodes{NodeInterface: c.CoreV1Interface.Nodes(), state: c.state.nodes, ctx: c.ctx}
 }
 
 type trackedPods struct {
 	typedcore.PodInterface
 	state     *informerContinuity
+	ctx       context.Context
 	namespace string
 }
 
 func (c trackedPods) List(ctx context.Context, o metav1.ListOptions) (*corev1.PodList, error) {
+	ctx = informerCallContext(ctx, c.ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.state.beginList(o)
 	v, e := c.PodInterface.List(ctx, o)
 	c.state.listResult(o, v, e, c.namespace == metav1.NamespaceAll)
 	return v, e
 }
 func (c trackedPods) Watch(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
+	ctx = informerCallContext(ctx, c.ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if e := c.state.allowWatch(o, c.namespace == metav1.NamespaceAll); e != nil {
 		return nil, e
 	}
@@ -413,15 +437,24 @@ func (c trackedPods) Watch(ctx context.Context, o metav1.ListOptions) (watch.Int
 type trackedNodes struct {
 	typedcore.NodeInterface
 	state *informerContinuity
+	ctx   context.Context
 }
 
 func (c trackedNodes) List(ctx context.Context, o metav1.ListOptions) (*corev1.NodeList, error) {
+	ctx = informerCallContext(ctx, c.ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.state.beginList(o)
 	v, e := c.NodeInterface.List(ctx, o)
 	c.state.listResult(o, v, e, true)
 	return v, e
 }
 func (c trackedNodes) Watch(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
+	ctx = informerCallContext(ctx, c.ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if e := c.state.allowWatch(o, true); e != nil {
 		return nil, e
 	}

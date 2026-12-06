@@ -159,12 +159,12 @@ func TestTrackedFactoryActuallyRelistsAfterClosedWatch(t *testing.T) {
 		streams <- w
 		return true, w, err
 	})
-	factory, state := newTrackedInformerFactory(client, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	factory, state := newTrackedInformerFactory(ctx, client, 0)
 	informer := factory.Core().V1().Pods().Informer()
-	stop := make(chan struct{})
-	defer close(stop)
-	factory.Start(stop)
-	factory.WaitForCacheSync(stop)
+	factory.Start(ctx.Done())
+	factory.WaitForCacheSync(ctx.Done())
 	awaitContinuity(t, func() bool { return state.pods.snapshot().ready })
 	if lists.Load() != 1 || watches.Load() != 1 {
 		t.Fatalf("startup requests list=%d watch=%d", lists.Load(), watches.Load())
