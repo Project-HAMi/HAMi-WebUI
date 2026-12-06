@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 
 import { createBrowserSuite } from './support/harness.mjs'
 import {
@@ -15,8 +14,16 @@ import {
   trendRangeButton,
   waitUntil,
 } from './support/helpers.mjs'
+import { assertSingleTrendBatch, waitForTrendBatch } from './support/trends-helpers.mjs'
 
 const suite = createBrowserSuite()
+
+async function openTrendPage(page, url, seriesCount = overviewTrendCount) {
+  const requests = trackTrendRequests(page)
+  await page.goto(url, { waitUntil: 'domcontentloaded' })
+  await waitForTrendBatch(page, requests, seriesCount)
+  return requests
+}
 
 // Read local picker values in the browser's zone, independently of the query formatter.
 async function localRangeAsUTC(page, values) {
@@ -51,11 +58,10 @@ async function customTimestampFieldsFit(filter) {
 async function withCalendarDraftProbe(run) {
   const target = await suite.getTarget()
   await suite.withPage({
-    locale: 'en-US', timezoneId: 'UTC', viewport: { width: 1440, height: 900 }
+    locale: 'en-US', timezoneId: 'UTC', viewport: { width: 1440, height: 900 }, reducedMotion: 'no-preference'
   }, async(page) => {
     await page.clock.install({ time: new Date('2026-10-07T12:00:00Z') })
-    const requests = trackTrendRequests(page)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click()
     await selectTrendRange(page, 'custom')
     const filter = page.locator('.trend-time-filter')
@@ -113,10 +119,9 @@ test('local custom ranges preserve UTC instants through refresh and cancellation
   for (const fixture of cases) {
     for (const [route, seriesCount] of [trendPages[0], trendPages[3]]) {
       await t.test(`${fixture.timezoneId} ${fixture.now}: ${route}`, async() => {
-        await suite.withPage({ locale: 'en-US', timezoneId: fixture.timezoneId }, async(page) => {
+        await suite.withPage({ locale: 'en-US', timezoneId: fixture.timezoneId, reducedMotion: 'reduce' }, async(page) => {
           await page.clock.install({ time: new Date(fixture.now) })
-          const requests = trackTrendRequests(page)
-          await page.goto(`${target}${basePath}${route}`, { waitUntil: 'networkidle' })
+          const requests = await openTrendPage(page, `${target}${basePath}${route}`, seriesCount)
           await selectTrendRange(page, 'custom')
           const filter = page.locator('.trend-time-filter')
           const start = filter.getByRole('textbox', { name: 'Start Time', exact: true })
@@ -127,8 +132,7 @@ test('local custom ranges preserve UTC instants through refresh and cancellation
           await end.click()
           await end.fill(fixture.local[1])
           await end.press('Enter')
-          await page.waitForLoadState('networkidle')
-          assert.equal(requests.length, seriesCount * 2)
+          await assertSingleTrendBatch(page, requests, seriesCount * 2, 'Custom Enter must apply once')
           assert.deepEqual([await start.inputValue(), await end.inputValue()], fixture.local)
           for (const request of requests.slice(seriesCount)) {
             assert.deepEqual([request.range.start, request.range.end], fixture.utc)
@@ -143,9 +147,8 @@ test('local custom ranges preserve UTC instants through refresh and cancellation
           await start.click()
           await start.fill('2025-01-01 01:02:03')
           await filter.getByRole('button', { name: 'Refresh trends', exact: true }).click()
-          await page.waitForLoadState('networkidle')
+          await assertSingleTrendBatch(page, requests, seriesCount * 3, 'Custom refresh must discard the draft and query once')
           assert.deepEqual([await start.inputValue(), await end.inputValue()], fixture.local)
-          assert.equal(requests.length, seriesCount * 3, 'Custom refresh must discard the draft and query once')
           for (const request of requests.slice(seriesCount * 2)) {
             assert.deepEqual([request.range.start, request.range.end], fixture.utc)
           }
@@ -159,8 +162,7 @@ test('explicit custom refresh cancels drafts, preserves applied dates and can re
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 900 }, timezoneId: 'UTC' }, async(page) => {
     await page.clock.install({ time: new Date('2026-10-07T12:00:00Z') })
-    const requests = trackTrendRequests(page)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     const filter = page.locator('.trend-time-filter')
     const refresh = filter.getByRole('button', { name: 'Refresh trends', exact: true })
     await selectTrendRange(page, 'custom')
@@ -172,8 +174,7 @@ test('explicit custom refresh cancels drafts, preserves applied dates and can re
     await end.click()
     await end.fill(applied[1])
     await end.press('Enter')
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 2)
+    await waitForTrendBatch(page, requests, overviewTrendCount * 2)
     for (const width of [960, 1000, 1024]) {
       await filter.evaluate(async(element, width) => {
         element.style.width = `${width}px`
@@ -189,8 +190,7 @@ test('explicit custom refresh cancels drafts, preserves applied dates and can re
     await start.fill('2026-10-02 01:02:03')
     await refresh.click()
     await page.locator('.trend-time-filter-popup:visible').waitFor({ state: 'hidden' })
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 3, 'Refreshing a custom range must request once without applying the draft')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 3, 'Refreshing a custom range must request once without applying the draft')
     assert.deepEqual([await start.inputValue(), await end.inputValue()], applied)
     assert.equal(await trendRangeButton(page, 'custom').getAttribute('aria-pressed'), 'true')
     assert.equal(await page.locator('.t-message').count(), 0)
@@ -202,13 +202,11 @@ test('explicit custom refresh cancels drafts, preserves applied dates and can re
       : route.continue())
     await refresh.press('Enter')
     await page.locator('.metric-chart__refresh--error').first().waitFor()
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 4)
+    await waitForTrendBatch(page, requests, overviewTrendCount * 4)
     assert.equal(await refresh.isEnabled(), true, 'A failed refresh must allow another attempt')
     fail = false
     await refresh.press('Space')
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 5, 'Retry must request exactly one batch')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 5, 'Retry must request exactly one batch')
     assert.equal(await page.locator('.metric-chart__refresh--error').count(), 0)
     await waitUntil(() => refresh.isEnabled(), 'A completed retry must enable refresh again')
     assert.deepEqual([await start.inputValue(), await end.inputValue()], applied)
@@ -221,8 +219,7 @@ test('narrow trend presets preserve selection, keyboard focus and exactly one re
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 900 }, timezoneId: 'UTC' }, async(page) => {
     await page.clock.install({ time: new Date('2026-10-07T12:00:00Z') })
-    const requests = trackTrendRequests(page)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     const filter = page.locator('.trend-time-filter')
     const selected = trendRangeButton(page, '1h')
     const presets = filter.getByRole('group', { name: 'Time range', exact: true })
@@ -262,15 +259,13 @@ test('narrow trend presets preserve selection, keyboard focus and exactly one re
     await options.first().waitFor()
     for (let index = 0; index < 4; index += 1) await input.press('ArrowDown')
     await input.press('Enter')
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 2, 'A keyboard selection must publish once')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 2, 'A keyboard selection must publish once')
     assert.equal(new Date(requests.at(-1).range.end) - new Date(requests.at(-1).range.start), 24 * 60 * 60 * 1000)
 
     const initialEnd = requests.at(-1).range.end
     await page.clock.setSystemTime(new Date('2026-10-07T12:01:01Z'))
     await selectTrendRange(page, '24h')
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 3, 'Reselecting the current dropdown item must refresh once')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 3, 'Reselecting the current dropdown item must refresh once')
     assert.notEqual(requests.at(-1).range.end, initialEnd)
     await filter.evaluate((element) => { element.style.width = '900px' })
     await trendRangeButton(page, '24h').waitFor()
@@ -306,18 +301,16 @@ test('narrow trend presets preserve selection, keyboard focus and exactly one re
     assert.ok(Math.abs(refreshBounds.x + refreshBounds.width - filterBounds.x - filterBounds.width) <= 1, 'Compact refresh must stay at the right edge')
     await page.clock.setSystemTime(new Date('2026-10-07T12:02:02Z'))
     await refresh.click()
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 4, 'Compact refresh must publish exactly once')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 4, 'Compact refresh must publish exactly once')
     assert.deepEqual([requests.at(-1).range.start, requests.at(-1).range.end], ['2026-10-06T12:02:02Z', '2026-10-07T12:02:02Z'])
   })
 })
 
 test('custom trend drafts survive resizing and narrow calendars keep confirmation reachable', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
-  await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 900 }, timezoneId: 'UTC' }, async(page) => {
+  await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 900 }, timezoneId: 'UTC', reducedMotion: 'no-preference' }, async(page) => {
     await page.clock.install({ time: new Date('2026-10-07T12:00:00Z') })
-    const requests = trackTrendRequests(page)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click()
     const filter = page.locator('.trend-time-filter')
     await selectTrendRange(page, 'custom')
@@ -378,9 +371,8 @@ test('custom trend drafts survive resizing and narrow calendars keep confirmatio
     assert.equal(requests.length, overviewTrendCount, 'Narrow calendar drafts must not submit early')
     await confirm.click()
     await panel.waitFor({ state: 'hidden' })
-    await page.waitForLoadState('networkidle')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 2, 'Narrow confirmation must apply exactly once')
     assert.deepEqual([requests.at(-1).range.start, requests.at(-1).range.end], await localRangeAsUTC(page, selected))
-    assert.equal(requests.length, overviewTrendCount * 2, 'Narrow confirmation must apply exactly once')
     assert.ok(await end.evaluate((element) => element === document.activeElement))
     await waitUntil(async() => await end.evaluate((element) => getComputedStyle(element.closest('.t-input')).backgroundColor) === 'rgb(242, 243, 255)', 'Narrow focused input must retain the accepted light-blue fill')
     assert.ok(await customTimestampFieldsFit(filter), 'Narrow fields must show complete timestamps without horizontal scrolling')
@@ -396,16 +388,16 @@ test('custom trend drafts survive resizing and narrow calendars keep confirmatio
     assert.ok(Number.isFinite(new Date(afterWheel).getTime()))
     assert.equal(requests.length, overviewTrendCount * 2, 'Wheel editing must not submit before confirmation')
     await confirm.click()
-    await waitUntil(() => requests.length === overviewTrendCount * 3, 'Confirming a wheel edit must fetch exactly once')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 3, 'Confirming a wheel edit must fetch exactly once')
     assert.equal(requests.at(-1).range.end, (await localRangeAsUTC(page, [afterWheel]))[0])
   })
 })
 
 test('custom trend dates apply exact input and restore the applied range on cancellation or invalid input', async() => {
   const target = await suite.getTarget()
-  await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 }, timezoneId: 'America/Argentina/Buenos_Aires' }, async(page) => {
-    const requests = trackTrendRequests(page)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+  await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 }, timezoneId: 'America/Argentina/Buenos_Aires', reducedMotion: 'no-preference' }, async(page) => {
+    await page.clock.install()
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     const filter = page.locator('.trend-time-filter')
     await selectTrendRange(page, 'custom')
     const start = filter.getByRole('textbox', { name: 'Start Time', exact: true })
@@ -465,7 +457,7 @@ test('custom trend dates apply exact input and restore the applied range on canc
 
     await start.click()
     await end.press('Enter')
-    await page.waitForLoadState('networkidle')
+    await page.clock.runFor(500)
     assert.equal(requests.length, overviewTrendCount, 'Confirming unchanged visible seconds must not refetch')
 
     const selected = ['2025-09-01 10:12:34', '2025-09-01 11:23:45']
@@ -474,7 +466,7 @@ test('custom trend dates apply exact input and restore the applied range on canc
     await end.click()
     await end.fill(selected[1])
     await end.press('Enter')
-    await page.waitForLoadState('networkidle')
+    await waitForTrendBatch(page, requests, overviewTrendCount * 2)
     assert.deepEqual([await start.inputValue(), await end.inputValue()], selected)
     assert.equal(requests.length, overviewTrendCount * 2)
     assert.equal(await page.locator('.t-message').count(), 0, 'Valid Enter must not show a warning')
@@ -503,12 +495,18 @@ test('custom trend dates apply exact input and restore the applied range on canc
 
     await start.fill('2025-10-01 00:00:00')
     await end.press('Enter')
-    await page.locator('.t-message').filter({ hasText: 'End time must be after start time. The previous range has been restored.' }).waitFor()
+    const orderWarning = page.locator('.t-message').filter({ hasText: 'End time must be after start time. The previous range has been restored.' })
+    await orderWarning.waitFor()
     assert.deepEqual([await start.inputValue(), await end.inputValue()], selected)
     assert.equal(requests.length, overviewTrendCount * 2)
 
-    await selectTrendRange(page, '3h')
-    await page.waitForLoadState('networkidle')
+    // A preset change clears the visible warning before its five-second expiry.
+    assert.ok(await orderWarning.isVisible(), 'The warning must still be visible when changing presets')
+    await Promise.all([
+      orderWarning.waitFor({ state: 'detached', timeout: 1000 }),
+      selectTrendRange(page, '3h')
+    ])
+    await waitForTrendBatch(page, requests, overviewTrendCount * 3)
     assert.equal(await page.locator('.t-message').count(), 0, 'Changing presets must clear the range warning')
     assert.equal(await filter.getByRole('status').textContent(), '')
     await selectTrendRange(page, 'custom')
@@ -545,8 +543,7 @@ test('custom trend Enter rejects empty and malformed input with one warning and 
     await t.test(name, async() => {
       await suite.withPage({ locale: 'en-US' }, async(page) => {
         await page.clock.install({ time: new Date('2026-10-06T12:00:00.123Z') })
-        const requests = trackTrendRequests(page)
-        await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+        const requests = await openTrendPage(page, `${target}${deepRoute}`)
         const filter = page.locator('.trend-time-filter')
         await selectTrendRange(page, 'custom')
         const start = filter.getByRole('textbox', { name: 'Start Time', exact: true })
@@ -562,7 +559,7 @@ test('custom trend Enter rejects empty and malformed input with one warning and 
         await input.fill(name === 'malformed start' ? 'not-a-date' : '')
         await input.press('Enter')
         await panel.waitFor({ state: 'hidden' })
-        await page.waitForLoadState('networkidle')
+        await page.clock.runFor(500)
         assert.deepEqual([await start.inputValue(), await end.inputValue()], applied)
         assert.equal(requests.length, overviewTrendCount, 'Invalid Enter must not change the chart range')
         const warning = page.locator('.t-message')
@@ -591,8 +588,7 @@ test('custom trend warnings preserve aligned controls and chart position in both
   for (const locale of ['en-US', 'zh-CN']) {
     await t.test(locale, async() => {
       await suite.withPage({ locale, viewport: { width: 1440, height: 900 } }, async(page) => {
-        const requests = trackTrendRequests(page)
-        await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+        const requests = await openTrendPage(page, `${target}${deepRoute}`)
         const filter = page.locator('.trend-time-filter')
         const chinese = locale === 'zh-CN'
         await selectTrendRange(page, 'custom')
@@ -667,10 +663,9 @@ test('custom trend warnings preserve aligned controls and chart position in both
 
 test('custom trend warnings repeat without stacking and ignore composing or repeated Enter', async() => {
   const target = await suite.getTarget()
-  await suite.withPage({ locale: 'en-US' }, async(page) => {
+  await suite.withPage({ locale: 'en-US', reducedMotion: 'no-preference' }, async(page) => {
     await page.clock.install({ time: Date.now() })
-    const requests = trackTrendRequests(page)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     const filter = page.locator('.trend-time-filter')
     await selectTrendRange(page, 'custom')
     const start = filter.getByRole('textbox', { name: 'Start Time', exact: true })
@@ -714,28 +709,33 @@ test('custom trend warnings repeat without stacking and ignore composing or repe
 
 test('custom trend calendar hover preserves continuous range colors and disabled dates', async() => {
   const target = await suite.getTarget()
-  await suite.withPage({ locale: 'en-US', timezoneId: 'UTC' }, async(page) => {
+  await suite.withPage({ locale: 'en-US', timezoneId: 'UTC', reducedMotion: 'no-preference' }, async(page) => {
     await page.clock.install({ time: new Date('2026-10-07T12:00:00Z') })
-    const requests = trackMonitorRequests(page)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    const monitorRequests = trackMonitorRequests(page)
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     const filter = page.locator('.trend-time-filter')
     await selectTrendRange(page, 'custom')
     const start = filter.getByRole('textbox', { name: 'Start Time', exact: true })
     const end = filter.getByRole('textbox', { name: 'End Time', exact: true })
     const panel = page.locator('.trend-time-filter-popup:visible')
     const cells = panel.locator('.t-date-picker__cell:not(.t-date-picker__cell--additional)')
-    const readCells = () => cells.evaluateAll((elements) => elements.map((cell) => {
-      const inner = cell.querySelector('.t-date-picker__cell-inner')
-      const { x, y, width, height } = inner.getBoundingClientRect()
-      const before = getComputedStyle(cell, '::before')
-      const after = getComputedStyle(cell, '::after')
-      return {
-        day: cell.textContent.trim(), classes: cell.className, hovered: cell.matches(':hover'),
-        bounds: { x, y, width, height }, fill: getComputedStyle(inner).backgroundColor,
-        outline: getComputedStyle(inner).boxShadow, color: getComputedStyle(inner).color,
-        before: before.backgroundColor, after: after.backgroundColor, opacity: after.opacity
-      }
-    }))
+    const readCells = async() => {
+      // Include transitions on the cells' pseudo-elements and the popup itself.
+      await stablePopupBounds(panel)
+      return cells.evaluateAll((elements) => elements.map((cell) => {
+        const inner = cell.querySelector('.t-date-picker__cell-inner')
+        const { x, y, width, height } = inner.getBoundingClientRect()
+        const before = getComputedStyle(cell, '::before')
+        const after = getComputedStyle(cell, '::after')
+        return {
+          day: cell.textContent.trim(), classes: cell.className, hovered: cell.matches(':hover'),
+          bounds: { x, y, width, height }, fill: getComputedStyle(inner).backgroundColor,
+          outline: getComputedStyle(inner).boxShadow, color: getComputedStyle(inner).color,
+          before: before.backgroundColor, after: after.backgroundColor, opacity: after.opacity
+        }
+      }))
+    }
+    let appliedRequestCount = overviewTrendCount
     for (const [range, hovers] of [
       [['2026-10-03 10:00:00', '2026-10-06 11:00:00'], [['start', '2'], ['start', '3'], ['end', '7'], ['end', '8']]],
       [['2026-10-03 10:00:00', '2026-10-03 11:00:00'], [['start', '2']]],
@@ -746,17 +746,16 @@ test('custom trend calendar hover preserves continuous range colors and disabled
       await end.click()
       await end.fill(range[1])
       await end.press('Enter')
-      await page.waitForLoadState('networkidle')
+      appliedRequestCount += overviewTrendCount
+      await waitForTrendBatch(page, requests, appliedRequestCount)
       assert.deepEqual([await start.inputValue(), await end.inputValue()], range)
-      const appliedRequestCount = requests.length
+      const appliedMonitorCount = monitorRequests.length
       for (const [editing, date] of hovers) {
         await (editing === 'start' ? start : end).click()
         await panel.waitFor()
-        await delay(250) // Opening the other input also transitions endpoint colors.
         const resting = await readCells()
         const day = cells.filter({ hasText: new RegExp(`^${date}$`) })
         await day.hover()
-        await delay(250) // Let the range opacity and hover fill settle.
         const hovered = await readCells()
         const hoveredDay = hovered.find((cell) => cell.day === date)
         assert.ok(hoveredDay.hovered, 'The pointer must actually hover the requested day')
@@ -783,13 +782,13 @@ test('custom trend calendar hover preserves continuous range colors and disabled
             assert.equal(cell.opacity, '1')
           }
         }
-        assert.equal(requests.length, appliedRequestCount, 'Hover or a disabled click submitted a range')
         await panel.locator('.t-date-picker__header').hover()
-        await delay(250)
         assert.deepEqual((await readCells()).map((cell) => cell.fill), resting.map((cell) => cell.fill), 'Leaving the calendar must restore the resting fills')
         await page.locator('.home-page-title').click()
         await panel.waitFor({ state: 'hidden' })
         assert.deepEqual([await start.inputValue(), await end.inputValue()], range)
+        assert.equal(requests.length, appliedRequestCount, 'Hover or a disabled click submitted a range')
+        assert.equal(monitorRequests.length, appliedMonitorCount, 'Hover or a disabled click queried monitoring')
       }
     }
   })
@@ -798,9 +797,8 @@ test('custom trend calendar hover preserves continuous range colors and disabled
 test('calendar confirmation applies one range and canceled calendar edits keep it', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 900 } }, async(page) => {
-    const requests = trackTrendRequests(page)
     await page.clock.install({ time: new Date('2026-10-06T12:00:00.123Z') })
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     const filter = page.locator('.trend-time-filter')
     await selectTrendRange(page, 'custom')
     const start = filter.getByRole('textbox', { name: 'Start Time', exact: true })
@@ -819,8 +817,7 @@ test('calendar confirmation applies one range and canceled calendar edits keep i
     assert.ok(selected[0].startsWith('2026-10-01 '), JSON.stringify(selected))
     assert.ok(selected[1].startsWith('2026-10-02 '), JSON.stringify(selected))
     await panel.getByRole('button', { name: 'Confirm', exact: true }).click()
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 2)
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 2, 'Calendar confirmation must apply once')
     assert.deepEqual([requests.at(-1).range.start, requests.at(-1).range.end], await localRangeAsUTC(page, selected))
     assert.equal(await panel.count(), 0, 'Confirm must finish editing and close the calendar')
     assert.ok(await end.evaluate((element) => element === document.activeElement), 'Confirm must return keyboard focus to the date input')
@@ -844,8 +841,7 @@ test('calendar confirmation applies one range and canceled calendar edits keep i
     const nextSelected = [await start.inputValue(), await end.inputValue()]
     assert.ok(nextSelected[1].startsWith('2026-10-03 '), JSON.stringify(nextSelected))
     await panel.getByRole('button', { name: 'Confirm', exact: true }).click()
-    await page.waitForLoadState('networkidle')
-    assert.equal(requests.length, overviewTrendCount * 3, 'A new calendar range after Confirm must apply once')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 3, 'A new calendar range after Confirm must apply once')
     assert.deepEqual([requests.at(-1).range.start, requests.at(-1).range.end], await localRangeAsUTC(page, nextSelected))
     assert.equal(await panel.count(), 0)
 
@@ -861,9 +857,8 @@ test('calendar confirmation applies one range and canceled calendar edits keep i
 test('custom trend end days start at the visible start and reversed or future submits are rejected', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 900 }, timezoneId: 'UTC' }, async(page) => {
-    const requests = trackTrendRequests(page)
     await page.clock.install({ time: new Date('2026-10-06T12:30:20Z') })
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    const requests = await openTrendPage(page, `${target}${deepRoute}`)
     const filter = page.locator('.trend-time-filter')
     await selectTrendRange(page, 'custom')
     const start = filter.getByRole('textbox', { name: 'Start Time', exact: true })
@@ -881,7 +876,7 @@ test('custom trend end days start at the visible start and reversed or future su
     await start.fill(applied[0])
     await end.fill(applied[1])
     await end.press('Enter')
-    await page.waitForLoadState('networkidle')
+    await waitForTrendBatch(page, requests, overviewTrendCount * 2)
     assert.deepEqual(await inputs(), applied)
     let count = requests.length
 
@@ -917,7 +912,7 @@ test('custom trend end days start at the visible start and reversed or future su
     assert.equal(requests.length, count)
     await day('6').click()
     await confirm()
-    await page.waitForLoadState('networkidle')
+    await waitForTrendBatch(page, requests, count + overviewTrendCount)
     applied = ['2026-10-05 10:00:00', '2026-10-06 12:00:00']
     assert.deepEqual(await inputs(), applied)
     assert.deepEqual([requests.at(-1).range.start, requests.at(-1).range.end], ['2026-10-05T10:00:00Z', '2026-10-06T12:00:00Z'])
@@ -1011,9 +1006,8 @@ test('a complete early calendar draft submits its own values exactly once after 
 
     await panel.getByRole('button', { name: 'Confirm', exact: true }).click()
     await panel.waitFor({ state: 'hidden' })
-    await page.waitForLoadState('networkidle')
+    await assertSingleTrendBatch(page, requests, overviewTrendCount * 2, 'Confirmation must publish exactly one range-query batch')
     const expected = await localRangeAsUTC(page, selected)
-    assert.equal(requests.length, overviewTrendCount * 2, 'Confirmation must publish exactly one range-query batch')
     for (const request of requests.slice(overviewTrendCount)) {
       assert.deepEqual([request.range.start, request.range.end], expected, 'Confirmed requests must use the typed range, not stale applied dates')
     }
