@@ -9,16 +9,6 @@ export const escapeTooltipHtmlText = (value) =>
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
 
-// Series names carry cluster data: node, workload and model names reach a
-// tooltip, so every value is escaped before it becomes HTML.
-export const buildPieTooltipFormatter = ({ unit = '' } = {}) => ({ name, value }) => {
-  const suffix = unit ? ` ${escapeTooltipHtmlText(unit)}` : '';
-
-  return `${escapeTooltipHtmlText(name)}: ${escapeTooltipHtmlText(
-    value,
-  )}${suffix}`;
-};
-
 const tooltipRow = (color, name, value) => `
   <div style="display:flex;align-items:center;font-size:14px;line-height:22px;">
     <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background-color:${escapeTooltipHtmlText(

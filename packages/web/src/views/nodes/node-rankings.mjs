@@ -22,6 +22,14 @@ function topFiveNodes(nodes, field) {
     .slice(0, 5);
 }
 
+const uniqueNodeProviders = (node) => [
+  ...new Set(
+    (Array.isArray(node?.providers) ? node.providers : [])
+      .map((provider) => (typeof provider === 'string' ? provider.trim() : ''))
+      .filter(Boolean),
+  ),
+];
+
 /**
  * Compute node vendor distribution from physical node providers.
  * @param {Array<{ providers?: string[] }>} nodes
@@ -29,18 +37,25 @@ function topFiveNodes(nodes, field) {
 export function buildNodeVendorDistribution(nodes = []) {
   const counts = new Map();
   for (const node of Array.isArray(nodes) ? nodes : []) {
-    const uniqueProviders = new Set(
-      (Array.isArray(node?.providers) ? node.providers : [])
-        .map((provider) => (typeof provider === 'string' ? provider.trim() : ''))
-        .filter(Boolean),
-    );
-    for (const provider of uniqueProviders) {
+    for (const provider of uniqueNodeProviders(node)) {
       counts.set(provider, (counts.get(provider) ?? 0) + 1);
     }
   }
   return [...counts.entries()]
     .map(([name, value]) => ({ name, vendor: name, value }))
     .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name));
+}
+
+/**
+ * Count distinct nodes that report at least one vendor provider.
+ * @param {Array<{ providers?: string[] }>} nodes
+ */
+export function countVendorNodes(nodes = []) {
+  let total = 0;
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    if (uniqueNodeProviders(node).length > 0) total += 1;
+  }
+  return total;
 }
 
 /**

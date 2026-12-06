@@ -258,11 +258,11 @@ export default {
     deviceUsageHelpLabel: 'GPU 使用分布读图说明',
     deviceUsageHelp: '横轴表示每张卡最近一次上报的使用率。点表示一个读数，同值的卡合在一点。读数密集或超过 {limit} 张卡有读数时，柱高表示每 10 个百分点内的卡数。\n点击点或柱可查看每张卡的数值。',
     nodeDeviceIssues: '异常节点与设备',
-    modelDistributionColumns: { model: '型号', count: '数量', share: '占比' },
+    modelCount: '{count} 种型号',
+    vendorCount: '{count} 家厂商',
     unknownModel: '未知型号',
     nodeStatus: '节点状态',
     nodeCount: '节点数量',
-    modelDistributionPartial: '清单不完整；占比仅按已观测到的物理 GPU 计算。',
     resourceSummary: {
       autoRotate: '自动轮播',
       chooseResource: '选择资源状态',

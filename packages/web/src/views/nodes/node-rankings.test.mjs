@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildNodeRankings, buildNodeVendorDistribution } from './node-rankings.mjs';
+import { buildNodeRankings, buildNodeVendorDistribution, countVendorNodes } from './node-rankings.mjs';
 
-test('buildNodeVendorDistribution counts unique providers per node', () => {
+test('buildNodeVendorDistribution counts unique providers per node and countVendorNodes deduplicates hybrid nodes', () => {
   const nodes = [
     { name: 'n1', uid: 'u1', providers: ['NVIDIA', 'NVIDIA'] },
     { name: 'n2', uid: 'u2', providers: ['Hygon', 'NVIDIA'] },
@@ -12,6 +12,8 @@ test('buildNodeVendorDistribution counts unique providers per node', () => {
     { name: 'NVIDIA', vendor: 'NVIDIA', value: 2 },
     { name: 'Hygon', vendor: 'Hygon', value: 1 },
   ]);
+  assert.equal(countVendorNodes(nodes), 2);
+  assert.equal(countVendorNodes([{ name: 'hybrid', uid: 'u4', providers: ['Hygon', 'NVIDIA'] }]), 1);
 });
 
 test('buildNodeRankings sorts descending, omits missing values, and breaks ties by name then uid', () => {

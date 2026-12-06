@@ -36,10 +36,12 @@
                 :autoresize="true"
                 @click="onChartClick"
                 @mouseover="onChartMouseOver"
+                @mousemove="onChartMouseOver"
                 @mouseout="onChartMouseOut"
+                @globalout="onChartMouseOut"
               />
-              <div class="ns-dist__center" aria-hidden="true">
-                <strong class="ns-dist__center-main" :class="{ 'is-over': isOvercommitted }">{{ centerPrimary }}</strong>
+              <div class="ns-dist__center">
+                <strong class="ns-dist__center-main" :class="{ 'is-over': isOvercommitted }" :title="summaryHeadline">{{ centerPrimary }}</strong>
                 <span class="ns-dist__center-sub" :title="summaryHeadline">{{ centerSecondary }}</span>
               </div>
             </div>
@@ -147,7 +149,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import VChart from 'vue-echarts';
@@ -156,6 +158,7 @@ import BlockBox from '@/components/BlockBox.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
 import SegmentedControl from '@/components/SegmentedControl/index.vue';
 import TabTop from '@/components/TabTop.vue';
+import { buildDonutDistributionOption, syncDonutHighlight } from '@/components/donut-distribution.mjs';
 import { formatRankingValue } from '@/components/tab-top-state.mjs';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
 import { buildWorkloadGroupLocation, readClusterCapacity } from './workload-group-display.mjs';
@@ -178,19 +181,17 @@ const computeStatus = ref(REQUEST_STATUS.LOADING);
 const activeAllocationTab = ref('memory');
 const computeLoaded = ref(false);
 const nsMetric = ref('memory');
-const hoveredNs = ref('');
-const hoveredSlice = ref('');
+const rowHoveredNs = ref('');
+const chartHoveredNs = ref('');
+const rowHoveredSlice = ref('');
+const chartHoveredSlice = ref('');
+const hoveredNs = computed(() => chartHoveredNs.value || rowHoveredNs.value);
+const hoveredSlice = computed(() => chartHoveredSlice.value || rowHoveredSlice.value);
 let memoryController = null;
 let computeController = null;
 
 // Balanced palette aligned with WebUI 2.0's primary allocation blue & usage green.
 const NS_PALETTE = ['#5b8ff9', '#42c090', '#f59e0b', '#8b7ce8', '#38bdf8', '#94a3b8'];
-
-const escapeHtml = (value) => String(value ?? '')
-  .replace(/&/g, '&amp;')
-  .replace(/</g, '&lt;')
-  .replace(/>/g, '&gt;')
-  .replace(/"/g, '&quot;');
 
 const toRows = (items, value, predicate = () => true) => items
   .filter((item) => item.allocated?.hasAllocation && predicate(item))
@@ -371,14 +372,14 @@ const summaryPercent = computed(() => {
 });
 
 const centerPrimary = computed(() => (
-  summaryPercent.value || formatMetricAmount(allocatedSum.value, activeUnit.value, hasPartial.value)
+  summaryPercent.value || formatMetricAmount(allocatedSum.value, '', hasPartial.value)
 ));
 const centerSecondary = computed(() => {
   if (hasClusterCapacity.value) {
     const used = formatMetricAmount(allocatedSum.value, '', hasPartial.value);
     return `${used} / ${formatRankingValue(activeCapacity.value, activeUnit.value)}`;
   }
-  return t('task.group.allocatedTotalOnly', { value: '' }).trim();
+  return activeUnit.value;
 });
 
 const footerState = computed(() => {
@@ -390,6 +391,7 @@ const footerState = computed(() => {
 });
 
 const highlightedNs = computed(() => hoveredNs.value || props.selectedNamespace);
+const activeHighlight = computed(() => hoveredSlice.value || props.selectedNamespace || '');
 
 const remainderSlice = (name, value, tooltipTitle, tooltipDetail, color, hoverColor) => ({
   name,
@@ -436,48 +438,7 @@ const donutData = computed(() => {
   return items;
 });
 
-const donutOption = computed(() => ({
-  animationDuration: 360,
-  animationDurationUpdate: 220,
-  tooltip: {
-    trigger: 'item',
-    appendToBody: true,
-    confine: true,
-    backgroundColor: '#fff',
-    borderColor: '#e6ecf2',
-    borderWidth: 1,
-    padding: [8, 10],
-    textStyle: { color: '#1d2b3a', fontSize: 12 },
-    formatter: (params) => {
-      const data = params?.data || {};
-      const dot = `<span style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:${escapeHtml(params.color)}"></span>`;
-      const title = escapeHtml(data.tooltipTitle || params.name);
-      const detail = data.tooltipDetail ? `<div style="margin-top:2px;color:#526477;font-variant-numeric:tabular-nums">${escapeHtml(data.tooltipDetail)}</div>` : '';
-      return `<div>${dot}<strong style="font-weight:600">${title}</strong>${detail}</div>`;
-    },
-  },
-  series: [
-    {
-      type: 'pie',
-      radius: ['66%', '88%'],
-      center: ['50%', '50%'],
-      minAngle: 3,
-      avoidLabelOverlap: false,
-      label: { show: false },
-      labelLine: { show: false },
-      itemStyle: {
-        borderRadius: 4,
-        borderColor: '#fff',
-        borderWidth: 2,
-      },
-      emphasis: {
-        scale: true,
-        scaleSize: 4,
-      },
-      data: donutData.value,
-    },
-  ],
-}));
+const donutOption = computed(() => buildDonutDistributionOption(donutData.value));
 
 const toggleNamespace = (ns) => {
   if (!ns) return;
@@ -489,36 +450,56 @@ const onChartClick = (params) => {
   if (ns) toggleNamespace(ns);
 };
 const onChartMouseOver = (params) => {
-  const ns = params?.data?.namespace;
-  hoveredNs.value = ns || '';
-  hoveredSlice.value = params?.name || '';
+  const ns = params?.data?.namespace || '';
+  const slice = params?.name || '';
+  if (chartHoveredNs.value !== ns) chartHoveredNs.value = ns;
+  if (chartHoveredSlice.value !== slice) chartHoveredSlice.value = slice;
 };
 const onChartMouseOut = () => {
-  hoveredNs.value = '';
-  hoveredSlice.value = '';
+  if (chartHoveredNs.value) chartHoveredNs.value = '';
+  if (chartHoveredSlice.value) chartHoveredSlice.value = '';
 };
 const onRowEnter = (row) => {
-  hoveredNs.value = row.namespace;
-  hoveredSlice.value = row.namespace;
-  if (row.value > 0) {
-    chartRef.value?.dispatchAction({ type: 'highlight', seriesIndex: 0, name: row.namespace });
-  }
+  rowHoveredNs.value = row.namespace;
+  rowHoveredSlice.value = row.namespace;
 };
 const onRowLeave = (row) => {
-  hoveredNs.value = '';
-  hoveredSlice.value = '';
-  if (row.value > 0) {
-    chartRef.value?.dispatchAction({ type: 'downplay', seriesIndex: 0, name: row.namespace });
-  }
+  if (rowHoveredNs.value === row.namespace) rowHoveredNs.value = '';
+  if (rowHoveredSlice.value === row.namespace) rowHoveredSlice.value = '';
 };
 const onSpecialEnter = (name) => {
-  hoveredSlice.value = name;
-  chartRef.value?.dispatchAction({ type: 'highlight', seriesIndex: 0, name });
+  rowHoveredSlice.value = name;
 };
 const onSpecialLeave = (name) => {
-  hoveredSlice.value = '';
-  chartRef.value?.dispatchAction({ type: 'downplay', seriesIndex: 0, name });
+  if (rowHoveredSlice.value === name) rowHoveredSlice.value = '';
 };
+
+watch(
+  [activeHighlight, chartHoveredSlice, donutData, chartRef],
+  () => {
+    nextTick(() => {
+      syncDonutHighlight(chartRef.value, activeHighlight.value);
+    });
+  },
+  { flush: 'post' },
+);
+
+watch(nsRows, (next) => {
+  if (rowHoveredNs.value && !next.some((row) => row.namespace === rowHoveredNs.value)) {
+    rowHoveredNs.value = '';
+  }
+  if (chartHoveredNs.value && !next.some((row) => row.namespace === chartHoveredNs.value)) {
+    chartHoveredNs.value = '';
+  }
+});
+watch(donutData, (next) => {
+  if (rowHoveredSlice.value && !next.some((item) => item.name === rowHoveredSlice.value)) {
+    rowHoveredSlice.value = '';
+  }
+  if (chartHoveredSlice.value && !next.some((item) => item.name === chartHoveredSlice.value)) {
+    chartHoveredSlice.value = '';
+  }
+});
 
 const groupLocation = (item) => (item?.group ? buildWorkloadGroupLocation(item.group) : null);
 const openDetail = ({ data }) => {
@@ -608,10 +589,12 @@ const skeletonRows = [
 }
 
 .ns-dist {
+  container-type: inline-size;
   flex: 1;
   display: flex;
   flex-direction: column;
   justify-content: center;
+  min-width: 0;
   min-height: 230px;
 
   &__skeleton {
@@ -646,18 +629,21 @@ const skeletonRows = [
     align-items: center;
     justify-content: center;
     gap: 2px;
-    padding: 0 18px;
+    padding: 0 34px;
     text-align: center;
     pointer-events: none;
   }
 
   &__center-main {
+    max-width: 100%;
+    overflow: hidden;
     color: #1d2b3a;
-    font-size: 20px;
+    font-size: 18px;
     font-weight: 600;
-    line-height: 24px;
+    line-height: 22px;
     letter-spacing: -0.02em;
     font-variant-numeric: tabular-nums;
+    text-overflow: ellipsis;
     white-space: nowrap;
 
     &.is-over {
@@ -802,14 +788,23 @@ const skeletonRows = [
 
   &__foot-row {
     display: flex;
-    align-items: center;
-    gap: 10px;
+    align-items: flex-start;
+    gap: 8px 10px;
     padding: 5px 10px;
     border-radius: 6px;
     color: #697886;
     font-size: 12px;
-    line-height: 18px;
+    line-height: 1.4;
     transition: background-color 140ms ease, color 140ms ease;
+
+    .ns-dist__swatch {
+      flex: none;
+      margin-top: 4px;
+    }
+
+    .ns-dist__share {
+      flex: none;
+    }
 
     &.is-hovered {
       background: #f5f8fc;
@@ -825,9 +820,9 @@ const skeletonRows = [
   &__foot-label {
     flex: 1;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    white-space: normal;
+    line-height: 1.4;
+    overflow-wrap: break-word;
   }
 
   &__error {
@@ -851,31 +846,114 @@ const skeletonRows = [
   }
 }
 
-@media (max-width: 1120px) {
+@container (max-width: 559px) {
   .ns-dist__content {
-    grid-template-columns: 156px minmax(0, 1fr);
-    gap: 14px;
+    grid-template-columns: 140px minmax(0, 1fr);
+    gap: 12px;
   }
 
   .ns-dist__chart {
-    width: 156px;
-    height: 156px;
+    width: 140px;
+    height: 140px;
+  }
+
+  .ns-dist__center {
+    padding: 0 28px;
   }
 
   .ns-dist__center-main {
-    font-size: 18px;
-    line-height: 22px;
+    font-size: 16px;
+    line-height: 20px;
+  }
+
+  .ns-dist__list {
+    max-height: 196px;
+  }
+
+  .ns-dist__row {
+    grid-template-columns: 8px minmax(0, 1fr) auto 46px;
+    gap: 8px;
+    padding: 6px 8px;
+  }
+
+  .ns-dist__identity {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+  }
+
+  .ns-dist__ns {
+    max-width: 100%;
+    line-height: 18px;
+  }
+
+  .ns-dist__count {
+    font-size: 11px;
+    line-height: 14px;
+  }
+
+  .ns-dist__foot-row {
+    padding: 5px 8px;
+    gap: 8px;
+  }
+}
+
+@container (max-width: 360px) {
+  .ns-dist__content {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .ns-dist__chart {
+    width: min(140px, 100%);
+    height: auto;
+    aspect-ratio: 1;
+  }
+
+  .ns-dist__row {
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+    row-gap: 2px;
+    column-gap: 8px;
+    padding: 6px 8px;
+  }
+
+  .ns-dist__swatch {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .ns-dist__identity {
+    display: contents;
+  }
+
+  .ns-dist__ns {
+    grid-column: 2;
+    grid-row: 1;
+    max-width: 100%;
+  }
+
+  .ns-dist__share {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .ns-dist__count {
+    grid-column: 2;
+    grid-row: 2;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ns-dist__value {
+    grid-column: 3;
+    grid-row: 2;
+    font-size: 12px;
   }
 }
 
 @media (max-width: 960px) {
   .workload-top {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 560px) {
-  .ns-dist__content {
     grid-template-columns: minmax(0, 1fr);
   }
 }

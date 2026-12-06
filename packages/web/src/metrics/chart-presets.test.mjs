@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { REQUEST_STATUS } from '../hooks/request-state.mjs';
-import { buildDonutOptions, buildTimeSeriesOptions } from './chart-presets.mjs';
-import { CHART_COLORS, categoricalColor } from './chart-colors.mjs';
+import { buildTimeSeriesOptions } from './chart-presets.mjs';
 import { formatTimeAxisTooltip, layoutTimeSeriesOptions } from './time-axis.mjs';
 
 const plottedValues = (series) => series.data.map((point) => point.value ?? point);
@@ -123,18 +122,4 @@ test('a failed line does not remove the ready line timestamp coordinates', () =>
   });
   assert.deepEqual(plottedValues(option.series[0]), []);
   assert.deepEqual(plottedValues(option.series[1]), points(1, 2).map(({ timestamp, value }) => [timestamp, value]));
-});
-
-test('a donut tooltip prints cluster names as text', () => {
-  const option = buildDonutOptions({ data: [{ name: 'A100<b>', value: 2 }], unit: 'cards' });
-  assert.equal(option.tooltip.formatter({ name: 'A100<b>', value: 2 }), 'A100&lt;b&gt;: 2 cards');
-});
-
-test('a legend past the palette repeats the colours the donut draws', () => {
-  const palette = buildDonutOptions().color;
-  assert.deepEqual(palette, CHART_COLORS.categorical);
-  const colors = Array.from({ length: palette.length + 2 }, (_, i) => categoricalColor(i));
-  assert.ok(colors.every(Boolean));
-  assert.equal(colors[palette.length], palette[0]);
-  assert.equal(colors[palette.length + 1], palette[1]);
 });

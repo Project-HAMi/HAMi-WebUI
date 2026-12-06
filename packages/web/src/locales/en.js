@@ -260,11 +260,11 @@ export default {
     deviceUsageHelpLabel: 'How to read GPU usage distribution',
     deviceUsageHelp: 'Position shows each GPU’s latest reported percentage. A dot groups GPUs with the same reading. For close readings or more than {limit} reporting GPUs with different readings, bars count GPUs in 10-point ranges.\nSelect a dot or bar to see individual readings.',
     nodeDeviceIssues: 'Node and Device Issues',
-    modelDistributionColumns: { model: 'Model', count: 'Count', share: 'Share' },
+    modelCount: '{count} model | {count} models',
+    vendorCount: '{count} vendor | {count} vendors',
     unknownModel: 'Unknown model',
     nodeStatus: 'Node status',
     nodeCount: 'Nodes',
-    modelDistributionPartial: 'The inventory is incomplete. Percentages are based on observed physical GPUs only.',
     resourceSummary: {
       autoRotate: 'Auto-rotate',
       chooseResource: 'Choose resource status',

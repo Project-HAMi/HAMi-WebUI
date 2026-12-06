@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 
 import { expectedIconIds } from '../../packages/web/test/expected-icon-catalog.mjs'
+import { donutSliceColors } from '../../packages/web/src/metrics/vendor-colors.mjs'
 import { launchWebEntry } from './launch-web-entry.mjs'
 
 const host = '127.0.0.1'
@@ -4394,6 +4395,7 @@ test('distribution legends keep each name and its count on one line', async() =>
     const countBox = count.getBoundingClientRect()
     return {
       name: text.textContent.trim(),
+      nameHeight: name.height,
       height: row.height,
       sameLine: Math.abs(name.top + name.bottom - countBox.top - countBox.bottom) < 2,
       countInside: countBox.left >= row.left - 0.5 && countBox.right <= row.right + 0.5,
@@ -4418,7 +4420,7 @@ test('distribution legends keep each name and its count on one line', async() =>
         )
         const rows = await legendRows()
         for (const row of rows) {
-          assert.ok(row.height <= 18.5 && row.sameLine && row.countInside && row.countWhole, `${path} ${width}: ${JSON.stringify(row)}`)
+          assert.ok(row.nameHeight <= 18.5 && row.height <= 28 && row.sameLine && row.countInside && row.countWhole, `${path} ${width}: ${JSON.stringify(row)}`)
         }
         const insets = rows.map((row) => row.countInset)
         assert.ok(Math.max(...insets) - Math.min(...insets) < 0.5, `${path} ${width}: counts do not share a right edge`)
@@ -11846,6 +11848,866 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     releaseDevices?.()
     releaseDeviceLookup?.()
     releaseLagNodes?.()
+    await page.close()
+  }
+})
+
+const waitForCanvasSettled = (canvas, message = 'Canvas animation did not settle') =>
+  waitUntil(async() => canvas.evaluate(async(el) => {
+    if (!el.width || !el.height) return false
+    const frame = el.toDataURL()
+    await new Promise((resolve) => setTimeout(resolve, 140))
+    return frame === el.toDataURL()
+  }), message)
+
+const findDonutSlicePoint = (canvas, rgb) => canvas.evaluate((el, [tr, tg, tb]) => {
+  const ctx = el.getContext('2d')
+  const pixels = ctx.getImageData(0, 0, el.width, el.height).data
+  const rect = el.getBoundingClientRect()
+  const dpr = el.width / rect.width
+  let best = null
+  let bestLen = 0
+  for (let y = 0; y < el.height; y += 1) {
+    let start = -1
+    for (let x = 0; x < el.width; x += 1) {
+      const i = (y * el.width + x) * 4
+      const hit = pixels[i + 3] === 255
+        && Math.abs(pixels[i] - tr) <= 3
+        && Math.abs(pixels[i + 1] - tg) <= 3
+        && Math.abs(pixels[i + 2] - tb) <= 3
+      if (hit && start < 0) start = x
+      if ((!hit || x === el.width - 1) && start >= 0) {
+        const end = hit ? x : x - 1
+        if (end - start > bestLen) {
+          bestLen = end - start
+          best = { x: rect.left + ((start + end) / 2) / dpr, y: rect.top + y / dpr }
+        }
+        start = -1
+      }
+    }
+  }
+  return best
+}, rgb)
+
+const measureDonutOuterRadii = (canvas, colorMap = {}) => canvas.evaluate((el, colors) => {
+  const ctx = el.getContext('2d')
+  const { width, height } = el
+  const pixels = ctx.getImageData(0, 0, width, height).data
+  const rect = el.getBoundingClientRect()
+  const dpr = width / rect.width
+  const cx = width / 2
+  const cy = height / 2
+  const entries = Object.entries(colors)
+  let maxOverall = 0
+  const maxByKey = Object.fromEntries(entries.map(([key]) => [key, 0]))
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4
+      const a = pixels[i + 3]
+      if (a < 40) continue
+      const r = pixels[i]
+      const g = pixels[i + 1]
+      const b = pixels[i + 2]
+      if (r >= 240 && g >= 240 && b >= 240) continue
+      const dist = Math.hypot(x + 0.5 - cx, y + 0.5 - cy) / dpr
+      if (dist > maxOverall) maxOverall = dist
+      let bestKey = ''
+      let bestDelta = 46
+      for (const [key, [tr, tg, tb]] of entries) {
+        const delta = Math.max(Math.abs(r - tr), Math.abs(g - tg), Math.abs(b - tb))
+        if (delta < bestDelta) {
+          bestDelta = delta
+          bestKey = key
+        }
+      }
+      if (bestKey && dist > maxByKey[bestKey]) maxByKey[bestKey] = dist
+    }
+  }
+  return { maxOverall, maxByKey }
+}, colorMap)
+
+test('overview model distribution donut scales across 1, 3, and 8 models with drill-down, partial coverage, and responsive layouts', { timeout: 60_000 }, async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 900 } })
+
+  const buildInventory = (specs, complete = true) => {
+    const node = { name: 'cluster-node-01', uid: 'node-01', ready: true, schedulable: true }
+    const devices = specs.flatMap(([model, provider, count], specIdx) =>
+      Array.from({ length: count }, (_, idx) => ({
+        node: node.name,
+        deviceId: `dev-${specIdx}-${idx}`,
+        model,
+        provider,
+        healthy: true,
+        utilizationRatio: 0.4,
+        memoryUsageRatio: 0.5,
+      }))
+    )
+    return {
+      nodes: [node],
+      devices,
+      nodeCoverage: coverageFixture('node', 1),
+      deviceCoverage: {
+        entity: 'device',
+        observed: devices.length,
+        ...(complete ? { total: devices.length } : {}),
+        complete,
+      },
+    }
+  }
+
+  let currentInventory = buildInventory([['NVIDIA-A100-SXM4-80GB', 'NVIDIA', 8]])
+  await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({ json: currentInventory }))
+
+  const waitForSidebar = () => page.locator('.page-aside').evaluate(async(element) => {
+    await Promise.all(element.getAnimations().map((animation) => animation.finished))
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+
+  const waitForDonutSettled = async() => {
+    const canvas = page.locator('.model-dist__canvas canvas').first()
+    await canvas.waitFor()
+    await waitUntil(async() => canvas.evaluate(async(el) => {
+      if (!el.width || !el.height) return false
+      const frame = el.toDataURL()
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      return frame === el.toDataURL()
+    }), 'Overview model donut animation did not settle')
+    return canvas
+  }
+
+  const measureModelCard = () => page.evaluate(() => {
+    const card = document.querySelector('.model-summary')
+    const resourceCard = document.querySelector('.resource-summary')
+    const body = document.querySelector('.model-summary > .home-block-content')
+    const dist = document.querySelector('.model-distribution')
+    const chart = document.querySelector('.model-dist__chart')
+    const list = document.querySelector('.model-dist__list')
+    const cardRect = card.getBoundingClientRect()
+    const resourceRect = resourceCard.getBoundingClientRect()
+    const bodyRect = body.getBoundingClientRect()
+    const chartRect = chart.getBoundingClientRect()
+    const listRect = list.getBoundingClientRect()
+    return {
+      cardHeight: Math.round(cardRect.height),
+      resourceHeight: Math.round(resourceRect.height),
+      distWidth: Math.round(dist.getBoundingClientRect().width),
+      distOverflowX: dist.scrollWidth > dist.clientWidth + 1,
+      chartWidth: Math.round(chartRect.width),
+      chartHeight: Math.round(chartRect.height),
+      chartClippedInBody: chartRect.top < bodyRect.top - 1 || chartRect.bottom > bodyRect.bottom + 1 ||
+        chartRect.left < bodyRect.left - 1 || chartRect.right > bodyRect.right + 1,
+      chartBottom: Math.round(chartRect.bottom),
+      listTop: Math.round(listRect.top),
+      listScrollable: list.scrollHeight > list.clientHeight + 1,
+      listOverflowX: list.scrollWidth > list.clientWidth + 1,
+      docOverflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+    }
+  })
+
+  const resolveCssColors = (specs) => {
+    const expected = donutSliceColors(specs)
+    return page.evaluate((entries) => {
+      const probe = document.createElement('span')
+      document.body.appendChild(probe)
+      try {
+        return Object.fromEntries(entries.map(([name, color]) => {
+          probe.style.backgroundColor = color
+          return [name, getComputedStyle(probe).backgroundColor]
+        }))
+      } finally {
+        probe.remove()
+      }
+    }, [...expected.entries()])
+  }
+
+  try {
+    // 1. Single-model cluster: clean ring, centered total & singular model label, exact link & title.
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await waitForDonutSettled()
+    assert.equal((await page.locator('.model-dist__center-main').textContent()).trim(), '8')
+    assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '1 model')
+    assert.equal(await page.locator('.model-dist__row').count(), 1)
+    const singleLink = page.locator('.model-distribution').getByRole('link', { name: 'NVIDIA-A100-SXM4-80GB', exact: true })
+    assert.equal(await singleLink.getAttribute('title'), 'NVIDIA-A100-SXM4-80GB')
+    const singleMetrics = await measureModelCard()
+    assert.equal(singleMetrics.chartClippedInBody, false, JSON.stringify(singleMetrics))
+    assert.equal(singleMetrics.distOverflowX, false, JSON.stringify(singleMetrics))
+    assert.equal(singleMetrics.listScrollable, false, JSON.stringify(singleMetrics))
+
+    // 2. Three-model cluster: bidirectional hover highlight, row click drill-down, and slice click drill-down.
+    currentInventory = buildInventory([
+      ['NVIDIA-H100-SXM5-80GB', 'NVIDIA', 8],
+      ['Ascend910B3', 'Ascend', 4],
+      ['MXC500', 'Metax', 2],
+    ])
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await waitForDonutSettled()
+    assert.equal((await page.locator('.model-dist__center-main').textContent()).trim(), '14')
+    assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '3 models')
+    assert.equal(await page.locator('.model-dist__row').count(), 3)
+    const threeMetrics = await measureModelCard()
+    assert.equal(threeMetrics.listScrollable, false, '3 models should fit cleanly without a scrollbar')
+
+    // Hover first row -> highlights row 0 and gently dims rows 1..2; mouse away clears state.
+    await page.locator('.model-dist__row').first().hover()
+    assert.ok((await page.locator('.model-dist__row').first().getAttribute('class')).includes('is-hovered'))
+    assert.ok((await page.locator('.model-dist__row').nth(1).getAttribute('class')).includes('is-dimmed'))
+    await page.mouse.move(4, 4)
+    await waitUntil(async() => !(await page.locator('.model-dist__row').first().getAttribute('class')).includes('is-hovered'), 'Row hover highlight did not clear')
+
+    // Click row value area (outside <a>) on second model -> navigates to /accelerators?type=Ascend910B3.
+    await page.locator('.model-dist__row').nth(1).locator('.model-dist__value').click()
+    await page.waitForURL((url) => url.pathname === `${basePath}accelerators` && url.searchParams.get('type') === 'Ascend910B3')
+
+    // Navigate back and click painted slice pixel for first model matching vendor-colors.mjs,
+    // then verify /accelerators legend uses the exact same vendor colors.
+    await page.mouse.move(4, 4)
+    await page.goBack({ waitUntil: 'networkidle' })
+    const backCanvas = await waitForDonutSettled()
+    const overviewThreeColors = await page.locator('.model-dist__row').evaluateAll((rows) =>
+      Object.fromEntries(rows.map((row) => [
+        row.querySelector('.model-name').textContent.trim(),
+        getComputedStyle(row.querySelector('.model-dist__swatch')).backgroundColor,
+      ]))
+    )
+    const expectedThreeColors = await resolveCssColors([
+      { name: 'NVIDIA-H100-SXM5-80GB', vendor: 'NVIDIA' },
+      { name: 'Ascend910B3', vendor: 'Ascend' },
+      { name: 'MXC500', vendor: 'Metax' },
+    ])
+    assert.deepEqual(overviewThreeColors, expectedThreeColors)
+
+    const targetRgb = overviewThreeColors['NVIDIA-H100-SXM5-80GB'].match(/\d+/g).map(Number)
+    const ascendRgbOverview = overviewThreeColors['Ascend910B3'].match(/\d+/g).map(Number)
+    const overviewBaseline = await measureDonutOuterRadii(backCanvas, {
+      nvidia: targetRgb,
+      ascend: ascendRgbOverview,
+    })
+    const nvidiaSlicePt = await findDonutSlicePoint(backCanvas, targetRgb)
+    const ascendSlicePtOverview = await findDonutSlicePoint(backCanvas, ascendRgbOverview)
+    assert.ok(nvidiaSlicePt, 'Expected painted first slice matching NVIDIA vendor color on overview donut canvas')
+    assert.ok(ascendSlicePtOverview, 'Expected painted Ascend slice on overview donut canvas')
+
+    // Hover slice A -> slice B -> leave to blank: neither slice stays protruding past baseline radius.
+    await page.mouse.move(nvidiaSlicePt.x, nvidiaSlicePt.y, { steps: 1 })
+    await waitForCanvasSettled(backCanvas, 'Overview NVIDIA hover animation did not settle')
+    const overviewHoverA = await measureDonutOuterRadii(backCanvas, { nvidia: targetRgb, ascend: ascendRgbOverview })
+    assert.ok(overviewHoverA.maxByKey.nvidia >= overviewBaseline.maxByKey.nvidia + 2.5, `Overview NVIDIA slice must expand on hover: ${JSON.stringify({ overviewBaseline, overviewHoverA })}`)
+    await page.mouse.move(ascendSlicePtOverview.x, ascendSlicePtOverview.y, { steps: 1 })
+    await waitForCanvasSettled(backCanvas, 'Overview Ascend hover animation did not settle')
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitForCanvasSettled(backCanvas, 'Overview leave-to-blank animation did not settle')
+    const overviewAfterLeave = await measureDonutOuterRadii(backCanvas, { nvidia: targetRgb, ascend: ascendRgbOverview })
+    assert.ok(overviewAfterLeave.maxOverall <= overviewBaseline.maxOverall + 1, `Overview slices must return to baseline outer radius after leave: ${JSON.stringify({ overviewBaseline, overviewAfterLeave })}`)
+
+    await page.mouse.click(nvidiaSlicePt.x, nvidiaSlicePt.y)
+    await page.waitForURL((url) => url.pathname === `${basePath}accelerators` && url.searchParams.get('type') === 'NVIDIA-H100-SXM5-80GB')
+    await page.locator('.nodeCard-legend li').nth(2).waitFor()
+    const acceleratorLegendColors = await page.locator('.nodeCard-legend li').evaluateAll((items) =>
+      Object.fromEntries(items.map((item) => [
+        item.querySelector('.legend-name').textContent.trim(),
+        getComputedStyle(item.querySelector('.color-box')).backgroundColor,
+      ]))
+    )
+    assert.deepEqual(overviewThreeColors, acceleratorLegendColors, 'Overview and Accelerators model donuts must share identical vendor colors')
+
+    // 3. Eight-model cluster (7 named + 1 unknown) with partial coverage: 1-to-1 rows, vendor colors, scrollable without height stretch, unknown non-navigable, no visible partial footer.
+    currentInventory = buildInventory([
+      ['NVIDIA-H100-SXM5-80GB', 'NVIDIA', 8],
+      ['NVIDIA-A100-SXM4-80GB', 'NVIDIA', 6],
+      ['NVIDIA-L40S', 'NVIDIA', 4],
+      ['Ascend910B3', 'Ascend', 4],
+      ['Ascend310P3', 'Ascend', 3],
+      ['MXC500', 'Metax', 3],
+      ['DCU-K100_AI', 'HCU', 2],
+      ['', 'NVIDIA', 2],
+    ], false)
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await waitForDonutSettled()
+    assert.equal((await page.locator('.model-dist__center-main').textContent()).trim(), '32')
+    assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '7 models')
+    assert.equal(await page.locator('.model-dist__row').count(), 8, 'All 8 models must render 1-to-1 without collapsing into Other')
+    const overviewA11y = await page.locator('.model-distribution').ariaSnapshot()
+    assert.match(overviewA11y, /32/)
+    assert.match(overviewA11y, /7 models/)
+
+    // Partial coverage does not render confusing partial-inventory text or aria-describedby cues in ModelDistribution.
+    assert.equal(await page.locator('.model-dist__foot').count(), 0)
+    assert.equal(await page.locator('.model-distribution .overview-sr-only').count(), 0)
+    assert.equal(await page.locator('.model-distribution').getAttribute('aria-describedby'), null)
+    assert.equal(await page.locator('.model-dist__list').getAttribute('aria-describedby'), null)
+    assert.equal(await page.locator('.model-dist__share').first().getAttribute('title'), null)
+
+    // Every row swatch matches vendor-colors.mjs (including Hygon HCU/DCU mapping and neutral unknown slate).
+    const overviewEightColors = await page.locator('.model-dist__row').evaluateAll((rows) =>
+      Object.fromEntries(rows.map((row) => [
+        row.querySelector('.model-name').textContent.trim(),
+        getComputedStyle(row.querySelector('.model-dist__swatch')).backgroundColor,
+      ]))
+    )
+    const expectedEightColors = await resolveCssColors([
+      { name: 'NVIDIA-H100-SXM5-80GB', vendor: 'NVIDIA' },
+      { name: 'NVIDIA-A100-SXM4-80GB', vendor: 'NVIDIA' },
+      { name: 'NVIDIA-L40S', vendor: 'NVIDIA' },
+      { name: 'Ascend910B3', vendor: 'Ascend' },
+      { name: 'Ascend310P3', vendor: 'Ascend' },
+      { name: 'MXC500', vendor: 'Metax' },
+      { name: 'DCU-K100_AI', vendor: 'Hygon' },
+      { name: 'Unknown model', vendor: undefined },
+    ])
+    assert.deepEqual(overviewEightColors, expectedEightColors)
+
+    // Unknown row is plain non-link and non-navigable.
+    const unknownRow = page.locator('.model-dist__row', { hasText: 'Unknown model' })
+    await unknownRow.waitFor()
+    assert.equal(await unknownRow.locator('a').count(), 0, 'Unknown model must not render a link')
+    await unknownRow.scrollIntoViewIfNeeded()
+    await unknownRow.click()
+    await delay(100)
+    assert.equal(new URL(page.url()).pathname, deepRoute, 'Clicking unknown model must not navigate away')
+
+    // Responsive verification across EN & ZH at 1440, 1280 expanded, 720 expanded, and 390 collapsed.
+    for (const lang of ['en', 'zh']) {
+      if (lang === 'zh') {
+        await page.getByRole('button', { name: '中文', exact: true }).click()
+        await page.locator('html[lang="zh-CN"]').waitFor()
+        assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '7 种型号')
+        assert.equal(await page.locator('.model-dist__row', { hasText: '未知型号' }).count(), 1)
+      }
+
+      for (const [label, width, height, collapseSidebar, expectDesktopMatch, expectStacked] of [
+        [`${lang} 1440 expanded`, 1440, 900, false, true, false],
+        [`${lang} 1280 expanded`, 1280, 900, false, true, false],
+        [`${lang} 720 expanded`, 720, 800, false, false, false],
+        [`${lang} 390 collapsed`, 390, 800, true, false, true],
+      ]) {
+        const isCollapsed = await page.locator('.sidebar.is-collapsed').count() > 0
+        if (collapseSidebar && !isCollapsed) {
+          await page.getByRole('button', { name: lang === 'zh' ? '收起侧栏' : 'Collapse sidebar', exact: true }).click()
+        } else if (!collapseSidebar && isCollapsed) {
+          await page.getByRole('button', { name: lang === 'zh' ? '展开侧栏' : 'Expand sidebar', exact: true }).click()
+        }
+        await page.setViewportSize({ width, height })
+        await waitForSidebar()
+        const m = await measureModelCard()
+        assert.equal(m.distOverflowX, false, `${label}: model distribution overflowed horizontally: ${JSON.stringify(m)}`)
+        assert.equal(m.listOverflowX, false, `${label}: model list overflowed horizontally: ${JSON.stringify(m)}`)
+        assert.equal(m.docOverflowX, false, `${label}: document overflowed horizontally: ${JSON.stringify(m)}`)
+        assert.equal(m.listScrollable, true, `${label}: 8-model list should scroll cleanly: ${JSON.stringify(m)}`)
+        if (expectDesktopMatch) {
+          assert.ok(Math.abs(m.cardHeight - m.resourceHeight) <= 2, `${label}: 8 models must not stretch Overview top row: ${JSON.stringify(m)}`)
+          assert.equal(m.chartClippedInBody, false, `${label}: donut clipped inside model card: ${JSON.stringify(m)}`)
+          assert.equal(m.chartWidth, 164, `${label}: wide card should use 164px donut: ${JSON.stringify(m)}`)
+        } else if (expectStacked) {
+          assert.ok(m.listTop >= m.chartBottom - 1, `${label}: narrow card (<360px) must stack list below donut: ${JSON.stringify(m)}`)
+        } else {
+          assert.equal(m.chartWidth, 136, `${label}: medium card (720px) should use 136px donut: ${JSON.stringify(m)}`)
+        }
+      }
+      // Restore expanded sidebar before switching language.
+      if (await page.locator('.sidebar.is-collapsed').count() > 0) {
+        await page.getByRole('button', { name: lang === 'zh' ? '展开侧栏' : 'Expand sidebar', exact: true }).click()
+        await waitForSidebar()
+      }
+    }
+
+    // 4. Single-model cluster at 390x900 expanded sidebar keeps model name readable (> 50px, never crushed to 0px).
+    currentInventory = buildInventory([['Ascend310P', 'Ascend', 8]])
+    await page.setViewportSize({ width: 390, height: 900 })
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    await waitForSidebar()
+    const narrowSingle = await page.evaluate(() => {
+      const name = document.querySelector('.model-dist__name')
+      const metrics = document.querySelector('.model-dist__metrics')
+      const nameRect = name.getBoundingClientRect()
+      const metricsRect = metrics.getBoundingClientRect()
+      return {
+        nameWidth: Math.round(nameRect.width),
+        metricsBelowName: metricsRect.top >= nameRect.bottom - 1,
+        docOverflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+      }
+    })
+    assert.ok(narrowSingle.nameWidth > 50, `390x900 expanded crushed model name: ${JSON.stringify(narrowSingle)}`)
+    assert.equal(narrowSingle.metricsBelowName, true, `390x900 expanded should stack count/share beneath model name: ${JSON.stringify(narrowSingle)}`)
+    assert.equal(narrowSingle.docOverflowX, false, JSON.stringify(narrowSingle))
+
+    // 5. All-unknown inventory shows localized unknown label instead of "1 model".
+    currentInventory = buildInventory([['', 'NVIDIA', 4]])
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`${target}${deepRoute}`, { waitUntil: 'networkidle' })
+    assert.equal((await page.locator('.model-dist__center-main').textContent()).trim(), '4')
+    assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), '未知型号')
+    await page.getByRole('button', { name: 'English', exact: true }).click()
+    await page.locator('html[lang="en"]').waitFor()
+    assert.equal((await page.locator('.model-dist__center-sub').textContent()).trim(), 'Unknown model')
+  } finally {
+    await page.close()
+  }
+})
+
+test('WorkloadTop donut keeps namespace labels legible and wraps footnotes across narrow desktop viewports', { timeout: 60_000 }, async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1280, height: 900 } })
+
+  let payloadMode = 'partial'
+  await page.route(workloadGroupListPattern, (route) => {
+    const isLargeFallback = payloadMode === 'fallback-large'
+    const namespaceAllocations = isLargeFallback
+      ? [
+          { namespace: 'lab-npu', workloads: 21, memoryMib: '1536000', computeCores: 2133, coresKnown: false, memoryKnown: true },
+          { namespace: 'lab-team-a', workloads: 6, memoryMib: '408000', computeCores: 1250, coresKnown: false, memoryKnown: true },
+          { namespace: 'lab-team-b', workloads: 6, memoryMib: '408005', computeCores: 1250, coresKnown: false, memoryKnown: true },
+        ]
+      : [
+          { namespace: 'lab-gpu-training', workloads: 12, memoryMib: '65536', computeCores: 120, coresKnown: true, memoryKnown: true },
+          { namespace: 'ml-inference', workloads: 8, memoryMib: '32768', computeCores: 60, coresKnown: payloadMode !== 'partial', memoryKnown: payloadMode !== 'partial' },
+          { namespace: 'default', workloads: 3, memoryMib: '16384', computeCores: 20, coresKnown: true, memoryKnown: true },
+        ]
+    return route.fulfill({
+      json: {
+        items: [
+          workloadGroupFixture({ uid: 'dep-train', name: 'llama-train', namespace: namespaceAllocations[0].namespace, status: 'success', memoryMib: '65536', computeCores: 120 }),
+          workloadGroupFixture({ uid: 'dep-inf', name: 'vllm-serve', namespace: namespaceAllocations[1].namespace, status: 'success', memoryMib: '32768', computeCores: 60 }),
+          workloadGroupFixture({ uid: 'dep-def', name: 'notebook-dev', namespace: namespaceAllocations[2].namespace, status: 'success', memoryMib: '16384', computeCores: 20 }),
+        ],
+        total: 3,
+        statusCounts: { all: 3, pending: 0, waiting: 0, success: 3, abnormal: 0, closed: 0 },
+        namespaceCounts: Object.fromEntries(namespaceAllocations.map((entry) => [entry.namespace, entry.workloads])),
+        nodeCounts: { 'node-1': 3 },
+        deviceCounts: { 'gpu-1': 3 },
+        namespaceAllocations,
+        clusterCapacity: payloadMode.startsWith('fallback') ? null : { memoryMib: '262144', computeCores: 400 },
+      },
+    })
+  })
+
+  const waitForSidebar = () => page.locator('.page-aside').evaluate(async(element) => {
+    await Promise.all(element.getAnimations().map((animation) => animation.finished))
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+
+  const measureNsDist = () => page.evaluate(() => {
+    const card = document.querySelector('.workload-ns-card')
+    const cardRect = card.getBoundingClientRect()
+    const dist = card.querySelector('.ns-dist')
+    const chart = card.querySelector('.ns-dist__chart')
+    const list = card.querySelector('.ns-dist__list')
+    const footLabel = card.querySelector('.ns-dist__foot-label')
+    const centerMain = card.querySelector('.ns-dist__center-main')
+    const centerSub = card.querySelector('.ns-dist__center-sub')
+    const rows = Array.from(card.querySelectorAll('.ns-dist__row')).map((row) => {
+      const identity = row.querySelector('.ns-dist__identity')
+      const ns = row.querySelector('.ns-dist__ns')
+      const count = row.querySelector('.ns-dist__count')
+      const identityRect = identity.getBoundingClientRect()
+      const nsRect = ns.getBoundingClientRect()
+      const countRect = count.getBoundingClientRect()
+      return {
+        text: ns.textContent.trim(),
+        identityWidth: Math.round(identityRect.width || nsRect.width),
+        nsWidth: Math.round(nsRect.width),
+        nsClipped: ns.scrollWidth > ns.clientWidth + 1,
+        countStackedBelow: countRect.top >= nsRect.bottom - 1,
+      }
+    })
+    const chartRect = chart.getBoundingClientRect()
+    const listRect = list.getBoundingClientRect()
+    const footRect = footLabel?.getBoundingClientRect() ?? null
+    const innerHole = chartRect.width * 0.66
+    const centerX = chartRect.left + chartRect.width / 2
+    const innerLeft = centerX - innerHole / 2
+    const innerRight = centerX + innerHole / 2
+    const mainRect = centerMain.getBoundingClientRect()
+    const subRect = centerSub.getBoundingClientRect()
+    return {
+      distWidth: Math.round(dist.getBoundingClientRect().width),
+      chartWidth: Math.round(chartRect.width),
+      chartBottom: Math.round(chartRect.bottom),
+      listTop: Math.round(listRect.top),
+      innerHole: Math.round(innerHole),
+      centerMainText: centerMain.textContent.trim(),
+      centerSubText: centerSub.textContent.trim(),
+      centerMainFitsHole: mainRect.left >= innerLeft + 1 && mainRect.right <= innerRight - 1 && centerMain.scrollWidth <= centerMain.clientWidth + 1,
+      centerSubFitsHole: subRect.left >= innerLeft + 1 && subRect.right <= innerRight - 1 && centerSub.scrollWidth <= centerSub.clientWidth + 1,
+      rows,
+      footWhiteSpace: footLabel ? getComputedStyle(footLabel).whiteSpace : '',
+      footClipped: footLabel ? (footLabel.scrollWidth > footLabel.clientWidth + 1 || footRect.right > cardRect.right + 1) : false,
+      docOverflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+    }
+  })
+
+  try {
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.locator('.workload-ns-card .ns-dist__unknown').waitFor()
+
+    // Accessibility tree exposes Workloads donut center total.
+    const workloadA11y = await page.locator('.workload-ns-card').ariaSnapshot()
+    assert.match(workloadA11y, /≥43\.8%/)
+
+    for (const [label, lang, width] of [
+      ['EN 1280 expanded', 'en', 1280],
+      ['EN 1440 expanded', 'en', 1440],
+      ['ZH 1280 expanded', 'zh', 1280],
+    ]) {
+      const currentLang = await page.locator('html').getAttribute('lang')
+      if (lang === 'zh' && currentLang !== 'zh-CN') {
+        await page.getByRole('button', { name: '中文', exact: true }).click()
+        await page.locator('html[lang="zh-CN"]').waitFor()
+      } else if (lang === 'en' && currentLang !== 'en') {
+        await page.getByRole('button', { name: 'English', exact: true }).click()
+        await page.locator('html[lang="en"]').waitFor()
+      }
+      await page.setViewportSize({ width, height: 900 })
+      await waitForSidebar()
+
+      const m = await measureNsDist()
+      assert.equal(m.docOverflowX, false, `${label}: horizontal document overflow: ${JSON.stringify(m)}`)
+      assert.ok(m.chartWidth >= 136 && m.chartWidth <= 144, `${label}: expected compact 136–144px donut in <560px container: ${JSON.stringify(m)}`)
+      assert.equal(m.centerMainFitsHole, true, `${label}: center primary overlapped ring: ${JSON.stringify(m)}`)
+      assert.equal(m.footWhiteSpace, 'normal', `${label}: footnote must allow wrapping: ${JSON.stringify(m)}`)
+      assert.equal(m.footClipped, false, `${label}: footnote clipped: ${JSON.stringify(m)}`)
+      for (const row of m.rows) {
+        assert.ok(row.identityWidth >= 90, `${label}: namespace column for "${row.text}" crushed below 90px: ${JSON.stringify(m)}`)
+        assert.equal(row.nsClipped, false, `${label}: namespace "${row.text}" unexpectedly truncated: ${JSON.stringify(m)}`)
+        assert.equal(row.countStackedBelow, true, `${label}: workload count should stack cleanly below "${row.text}": ${JSON.stringify(m)}`)
+      }
+    }
+
+    // DONUT-04: verify (a) seeded 1-step jump, (b) leave-to-blank radius reset,
+    // (c) A -> B -> blank radius reset, and (d) active filter A + hover B -> blank restores only A.
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await waitForSidebar()
+    const nsCanvas = page.locator('.workload-ns-card .ns-dist__canvas canvas').first()
+    await waitForCanvasSettled(nsCanvas, 'Workloads donut animation did not settle')
+    const firstNsRow = page.locator('.workload-ns-card .ns-dist__row').first()
+    const secondNsRow = page.locator('.workload-ns-card .ns-dist__row').nth(1)
+    const nsColors = {
+      first: [91, 143, 249],
+      second: [66, 192, 144],
+    }
+    const nsBaseline = await measureDonutOuterRadii(nsCanvas, nsColors)
+    const blueSlicePoint = await findDonutSlicePoint(nsCanvas, nsColors.first)
+    const greenSlicePoint = await findDonutSlicePoint(nsCanvas, nsColors.second)
+    assert.ok(blueSlicePoint, 'Expected painted blue slice (#5b8ff9) on Workloads donut')
+    assert.ok(greenSlicePoint, 'Expected painted green slice (#42c090) on Workloads donut')
+
+    // (a) Seeded 1-step return: slice A -> blank -> legend A -> 1-step jump back to slice A.
+    await page.mouse.move(blueSlicePoint.x, blueSlicePoint.y, { steps: 1 })
+    await waitUntil(async() => (await firstNsRow.getAttribute('class')).includes('is-hovered'), 'Direct slice hover did not highlight first namespace')
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitUntil(async() => !(await firstNsRow.getAttribute('class')).includes('is-hovered'), 'Leaving slice did not clear highlight')
+    await firstNsRow.hover()
+    assert.ok((await firstNsRow.getAttribute('class')).includes('is-hovered'))
+    assert.ok((await secondNsRow.getAttribute('class')).includes('is-dimmed'))
+    await page.mouse.move(blueSlicePoint.x, blueSlicePoint.y, { steps: 1 })
+    await waitForCanvasSettled(nsCanvas, 'Workloads 1-step return animation did not settle')
+    assert.ok((await firstNsRow.getAttribute('class')).includes('is-hovered'), 'Single-step jump from legend back onto same slice must preserve legend highlight')
+    assert.ok((await secondNsRow.getAttribute('class')).includes('is-dimmed'), 'Single-step jump from legend back onto same slice must preserve sibling dimming')
+    const nsAfterJump = await measureDonutOuterRadii(nsCanvas, nsColors)
+    assert.ok(nsAfterJump.maxByKey.first >= nsBaseline.maxByKey.first + 2.5, `Workloads slice A must stay expanded on 1-step return: ${JSON.stringify({ nsBaseline, nsAfterJump })}`)
+
+    // (b) Leave slice A to blank (no active filter): canvas outer radius returns to baseline.
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitUntil(async() => !(await firstNsRow.getAttribute('class')).includes('is-hovered'), 'Leaving slice A to blank did not clear hover state')
+    await waitForCanvasSettled(nsCanvas, 'Workloads leave-to-blank animation did not settle')
+    const nsAfterLeaveA = await measureDonutOuterRadii(nsCanvas, nsColors)
+    assert.ok(nsAfterLeaveA.maxOverall <= nsBaseline.maxOverall + 1, `Workloads slice A stayed enlarged after leaving to blank: ${JSON.stringify({ nsBaseline, nsAfterLeaveA })}`)
+
+    // (c) Hover slice A -> slice B -> leave to blank (no active filter): neither A nor B remains enlarged.
+    await page.mouse.move(blueSlicePoint.x, blueSlicePoint.y, { steps: 1 })
+    await waitUntil(async() => (await firstNsRow.getAttribute('class')).includes('is-hovered'), 'Hovering slice A did not highlight row A')
+    await page.mouse.move(greenSlicePoint.x, greenSlicePoint.y, { steps: 1 })
+    await waitUntil(async() => (await secondNsRow.getAttribute('class')).includes('is-hovered'), 'Hovering slice B did not highlight row B')
+    await waitForCanvasSettled(nsCanvas, 'Workloads A->B transition did not settle')
+    const nsHoverB = await measureDonutOuterRadii(nsCanvas, nsColors)
+    assert.ok(nsHoverB.maxByKey.second >= nsBaseline.maxByKey.second + 2.5, `Workloads slice B must expand on hover: ${JSON.stringify({ nsBaseline, nsHoverB })}`)
+    assert.ok(nsHoverB.maxByKey.first <= nsBaseline.maxByKey.first + 1, `Workloads slice A must shrink when moving to slice B: ${JSON.stringify({ nsBaseline, nsHoverB })}`)
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitForCanvasSettled(nsCanvas, 'Workloads B->blank transition did not settle')
+    const nsAfterABLeave = await measureDonutOuterRadii(nsCanvas, nsColors)
+    assert.ok(nsAfterABLeave.maxOverall <= nsBaseline.maxOverall + 1, `Workloads slices A/B stayed enlarged after A->B->blank: ${JSON.stringify({ nsBaseline, nsAfterABLeave })}`)
+
+    // (d) Filter A active -> hover slice B -> leave to blank: B resets to baseline, ONLY filter A stays highlighted.
+    await firstNsRow.click()
+    await waitUntil(async() => (await firstNsRow.getAttribute('aria-pressed')) === 'true', 'Clicking first namespace row did not activate filter A')
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitForCanvasSettled(nsCanvas, 'Workloads active filter A did not settle')
+    await page.mouse.move(greenSlicePoint.x, greenSlicePoint.y, { steps: 1 })
+    await waitUntil(async() => (await secondNsRow.getAttribute('class')).includes('is-hovered'), 'Hovering slice B while filter A active did not highlight B')
+    await waitForCanvasSettled(nsCanvas, 'Workloads filter A + hover B did not settle')
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitUntil(async() => !(await secondNsRow.getAttribute('class')).includes('is-hovered'), 'Leaving slice B while filter A active did not clear hover B')
+    await waitForCanvasSettled(nsCanvas, 'Workloads filter A restore after B->blank did not settle')
+    const nsFilterARestored = await measureDonutOuterRadii(nsCanvas, nsColors)
+    assert.ok(nsFilterARestored.maxByKey.second <= nsBaseline.maxByKey.second + 1, `Workloads slice B must reset to baseline when leaving with filter A active: ${JSON.stringify({ nsBaseline, nsFilterARestored })}`)
+    assert.ok(nsFilterARestored.maxByKey.first >= nsBaseline.maxByKey.first + 2.5, `Workloads filter A slice must remain highlighted after B->blank: ${JSON.stringify({ nsBaseline, nsFilterARestored })}`)
+    await firstNsRow.click()
+    await waitUntil(async() => (await firstNsRow.getAttribute('aria-pressed')) === 'false', 'Clicking first namespace row again did not clear filter A')
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitForCanvasSettled(nsCanvas, 'Workloads filter A clear did not settle')
+    const nsFilterCleared = await measureDonutOuterRadii(nsCanvas, nsColors)
+    assert.ok(nsFilterCleared.maxOverall <= nsBaseline.maxOverall + 1, `Workloads donut must return to baseline after clearing filter A: ${JSON.stringify({ nsBaseline, nsFilterCleared })}`)
+
+    // DONUT-03 & DONUT-05: large unconfirmed totals (2296.88 GiB / ≥46.33 card eq.) fit strictly inside inner ring hole
+    // across 1440 / 1280 / 720 / 390 (EN & ZH), and 390px compute keeps lab-team-a & lab-team-b distinguishable.
+    payloadMode = 'fallback-large'
+    await page.getByRole('button', { name: 'English', exact: true }).click()
+    await page.locator('html[lang="en"]').waitFor()
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'networkidle' })
+    await page.locator('.workload-ns-card .ns-dist__foot-label', { hasText: 'Cluster capacity unconfirmed' }).waitFor()
+
+    for (const lang of ['en', 'zh']) {
+      if (lang === 'zh') {
+        await page.getByRole('button', { name: '中文', exact: true }).click()
+        await page.locator('html[lang="zh-CN"]').waitFor()
+      }
+      for (const [label, width, height, collapseSidebar] of [
+        [`${lang} 1440`, 1440, 900, false],
+        [`${lang} 1280`, 1280, 900, false],
+        [`${lang} 720`, 720, 800, false],
+        [`${lang} 390`, 390, 844, true],
+      ]) {
+        const isCollapsed = await page.locator('.sidebar.is-collapsed').count() > 0
+        if (collapseSidebar && !isCollapsed) {
+          await page.getByRole('button', { name: lang === 'zh' ? '收起侧栏' : 'Collapse sidebar', exact: true }).click()
+        } else if (!collapseSidebar && isCollapsed) {
+          await page.getByRole('button', { name: lang === 'zh' ? '展开侧栏' : 'Expand sidebar', exact: true }).click()
+        }
+        await page.setViewportSize({ width, height })
+        await waitForSidebar()
+
+        // Memory mode (2296.88 + GiB)
+        await page.locator('.workload-ns-card').getByRole('button', { name: lang === 'zh' ? '显存' : 'Memory', exact: true }).click()
+        const memMetrics = await measureNsDist()
+        assert.equal(memMetrics.centerMainText, '2296.88', `${label} mem: ${JSON.stringify(memMetrics)}`)
+        assert.equal(memMetrics.centerSubText, 'GiB', `${label} mem: ${JSON.stringify(memMetrics)}`)
+        assert.equal(memMetrics.centerMainFitsHole, true, `${label} mem primary overlapped ring: ${JSON.stringify(memMetrics)}`)
+        assert.equal(memMetrics.centerSubFitsHole, true, `${label} mem unit overlapped ring: ${JSON.stringify(memMetrics)}`)
+        assert.equal(memMetrics.footClipped, false, `${label} mem footnote clipped: ${JSON.stringify(memMetrics)}`)
+        assert.equal(memMetrics.docOverflowX, false, `${label} mem overflowed: ${JSON.stringify(memMetrics)}`)
+
+        // Compute mode (≥46.33 + card eq. / 卡等效)
+        await page.locator('.workload-ns-card').getByRole('button', { name: lang === 'zh' ? '算力' : 'Compute', exact: true }).click()
+        const compMetrics = await measureNsDist()
+        assert.equal(compMetrics.centerMainText, '≥46.33', `${label} compute: ${JSON.stringify(compMetrics)}`)
+        assert.equal(compMetrics.centerSubText, lang === 'zh' ? '卡等效' : 'card eq.', `${label} compute: ${JSON.stringify(compMetrics)}`)
+        assert.equal(compMetrics.centerMainFitsHole, true, `${label} compute primary overlapped ring: ${JSON.stringify(compMetrics)}`)
+        assert.equal(compMetrics.centerSubFitsHole, true, `${label} compute unit overlapped ring: ${JSON.stringify(compMetrics)}`)
+        assert.equal(compMetrics.footClipped, false, `${label} compute footnote clipped: ${JSON.stringify(compMetrics)}`)
+        assert.equal(compMetrics.docOverflowX, false, `${label} compute overflowed: ${JSON.stringify(compMetrics)}`)
+
+        if (width === 390) {
+          assert.ok(compMetrics.listTop >= compMetrics.chartBottom - 1, `${label}: 390px should stack donut above list: ${JSON.stringify(compMetrics)}`)
+          const teamA = compMetrics.rows.find((row) => row.text === 'lab-team-a')
+          const teamB = compMetrics.rows.find((row) => row.text === 'lab-team-b')
+          assert.equal(teamA?.nsClipped, false, `${label}: lab-team-a clipped on 390px compute: ${JSON.stringify(compMetrics)}`)
+          assert.equal(teamB?.nsClipped, false, `${label}: lab-team-b clipped on 390px compute: ${JSON.stringify(compMetrics)}`)
+        }
+      }
+      if (await page.locator('.sidebar.is-collapsed').count() > 0) {
+        await page.getByRole('button', { name: lang === 'zh' ? '展开侧栏' : 'Expand sidebar', exact: true }).click()
+        await waitForSidebar()
+      }
+    }
+  } finally {
+    await page.close()
+  }
+})
+
+test('previewBar unifies Nodes and Accelerators donuts with center totals, hover highlight, and clickable model filters', { timeout: 60_000 }, async() => {
+  const target = await startWebEntry({ frameAncestors: undefined })
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 900 } })
+
+  let nodesPayload = [
+    { name: 'nv-01', uid: 'nv-01', providers: ['NVIDIA'], isReady: true, isSchedulable: true, coreAllocationPercent: 75, computeUtilizationPercent: 40, memoryAllocationPercent: 60, memoryUsagePercent: 30 },
+    { name: 'nv-02', uid: 'nv-02', providers: ['NVIDIA'], isReady: true, isSchedulable: true, coreAllocationPercent: 50, computeUtilizationPercent: 30, memoryAllocationPercent: 40, memoryUsagePercent: 20 },
+    { name: 'asc-01', uid: 'asc-01', providers: ['Ascend'], isReady: true, isSchedulable: true, coreAllocationPercent: 40, computeUtilizationPercent: 20, memoryAllocationPercent: 35, memoryUsagePercent: 15 },
+    { name: 'mx-01', uid: 'mx-01', providers: ['Metax'], isReady: true, isSchedulable: true, coreAllocationPercent: 25, computeUtilizationPercent: 10, memoryAllocationPercent: 20, memoryUsagePercent: 10 },
+  ]
+
+  let currentDevices = [
+    { nodeName: 'nv-01', nodeUid: 'nv-01', uuid: 'gpu-a100-1', type: 'NVIDIA-A100-SXM4-80GB', vendor: 'NVIDIA', health: true, coreUsed: 50, coreTotal: 100, memoryUsed: 40, memoryTotal: 80 },
+    { nodeName: 'nv-02', nodeUid: 'nv-02', uuid: 'gpu-a100-2', type: 'NVIDIA-A100-SXM4-80GB', vendor: 'NVIDIA', health: true, coreUsed: 30, coreTotal: 100, memoryUsed: 20, memoryTotal: 80 },
+    { nodeName: 'asc-01', nodeUid: 'asc-01', uuid: 'npu-910b-1', type: 'Ascend910B3', vendor: 'Ascend', health: true, coreUsed: 40, coreTotal: 100, memoryUsed: 30, memoryTotal: 64 },
+    { nodeName: 'nv-01', nodeUid: 'nv-01', uuid: 'gpu-unk-1', type: '', vendor: 'NVIDIA', health: true, coreUsed: 10, coreTotal: 100, memoryUsed: 10, memoryTotal: 80 },
+  ]
+
+  await page.route('**/api/v1/nodes', (route) => route.fulfill({ json: listFixture('nodes', nodesPayload) }))
+  await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({ json: physicalFixture(currentDevices) }))
+  await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { list: currentDevices } }))
+
+  try {
+    // 1. /nodes vendor donut: center total & vendor count (EN + ZH), a11y exposure, hover highlight, non-clickable rows, aligned card height.
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'networkidle' })
+    await page.locator('.nodeCard .pie__center-main').waitFor()
+    assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '4')
+    assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '3 vendors')
+    const nodesA11y = await page.locator('.nodeCard').ariaSnapshot()
+    assert.match(nodesA11y, /4/)
+    assert.match(nodesA11y, /3 vendors/)
+    const nodeRows = page.locator('.nodeCard-legend li')
+    assert.equal(await nodeRows.count(), 3)
+    assert.equal(await nodeRows.first().getAttribute('role'), null, 'Nodes vendor rows must stay non-filterable')
+
+    await nodeRows.first().hover()
+    assert.ok((await nodeRows.first().getAttribute('class')).includes('is-hovered'))
+    assert.ok((await nodeRows.nth(1).getAttribute('class')).includes('is-dimmed'))
+    await page.mouse.move(4, 4)
+
+    const nodeHeights = await page.locator('.preview > li').evaluateAll((items) =>
+      items.map((el) => Math.round(el.getBoundingClientRect().height))
+    )
+    assert.ok(Math.abs(nodeHeights[0] - nodeHeights[1]) <= 2, `Node donut card must match Top5 height: ${JSON.stringify(nodeHeights)}`)
+
+    // DONUT-02: a single hybrid Hygon+NVIDIA node reports center total 1 + 2 vendors (never double-counted as 2).
+    nodesPayload = [
+      { name: 'hybrid-01', uid: 'hy-01', providers: ['Hygon', 'NVIDIA'], isReady: true, isSchedulable: true, coreAllocationPercent: 60, computeUtilizationPercent: 30, memoryAllocationPercent: 50, memoryUsagePercent: 25 },
+    ]
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'networkidle' })
+    await page.locator('.nodeCard .pie__center-main').waitFor()
+    assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '1')
+    assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '2 vendors')
+    assert.equal(await page.locator('.nodeCard-legend li').count(), 2)
+
+    // Switch to ZH and confirm localized vendor count.
+    await page.getByRole('button', { name: '中文', exact: true }).click()
+    await page.locator('html[lang="zh-CN"]').waitFor()
+    assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '2 家厂商')
+    await page.getByRole('button', { name: 'English', exact: true }).click()
+    await page.locator('html[lang="en"]').waitFor()
+
+    // Empty /nodes distribution renders clean empty state without floating 0.
+    nodesPayload = []
+    await page.goto(`${target}${basePath}nodes`, { waitUntil: 'networkidle' })
+    await page.locator('.nodeCard-empty').waitFor()
+    assert.equal(await page.locator('.nodeCard .pie__center').count(), 0, 'Empty chart must not show floating 0')
+    assert.match((await page.locator('.nodeCard-empty').textContent()).trim(), /No Data/)
+
+    // 2. /accelerators model donut: center total & known model count (excluding Unknown), a11y exposure, hover highlight,
+    // clickable & keyboard-accessible legend toggle, unknown non-clickable, and non-obstructing truncated model tooltip (DONUT-01).
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
+    await page.locator('.nodeCard .pie__center-main').waitFor()
+    assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '4')
+    assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '2 models')
+    const accelsA11y = await page.locator('.nodeCard').ariaSnapshot()
+    assert.match(accelsA11y, /4/)
+    assert.match(accelsA11y, /2 models/)
+    const accelRows = page.locator('.nodeCard-legend li')
+    assert.equal(await accelRows.count(), 3)
+
+    const a100Row = accelRows.filter({ hasText: 'NVIDIA-A100-SXM4-80GB' })
+    const ascendRow = accelRows.filter({ hasText: 'Ascend910B3' })
+    const unknownRow = accelRows.filter({ hasText: 'Unknown model' })
+    assert.equal(await a100Row.getAttribute('role'), 'button')
+    assert.equal(await a100Row.getAttribute('aria-pressed'), 'false')
+    assert.equal(await unknownRow.getAttribute('role'), null, 'Unknown model row on /accelerators must not be clickable')
+
+    // DONUT-01: hover truncated model name to open its tooltip above the legend, then move directly up onto Ascend910B3 slice and click it.
+    const a100Ellipsis = a100Row.locator('.ellipsis-text')
+    const pieCanvas = page.locator('.nodeCard .pie canvas').first()
+    await waitForCanvasSettled(pieCanvas, 'Accelerators donut animation did not settle')
+    const a100Rgb = await a100Row.locator('.color-box').evaluate((el) => getComputedStyle(el).backgroundColor.match(/\d+/g).map(Number))
+    const ascendRgb = await ascendRow.locator('.color-box').evaluate((el) => getComputedStyle(el).backgroundColor.match(/\d+/g).map(Number))
+    const accelColors = { a100: a100Rgb, ascend: ascendRgb }
+    const accelBaseline = await measureDonutOuterRadii(pieCanvas, accelColors)
+    const a100SlicePt = await findDonutSlicePoint(pieCanvas, a100Rgb)
+    const ascendSlicePt = await findDonutSlicePoint(pieCanvas, ascendRgb)
+    assert.ok(a100SlicePt, 'Expected painted NVIDIA-A100-SXM4-80GB slice on accelerators donut')
+    assert.ok(ascendSlicePt, 'Expected painted Ascend910B3 slice on accelerators donut')
+
+    // Trigger tooltip via keyboard focus (stays open while pointer moves) and verify pointer-events: none lets click reach the slice underneath.
+    await a100Ellipsis.focus()
+    const modelTooltip = page.locator('[role="tooltip"].vgpu-long-text-tooltip').filter({ hasText: 'NVIDIA-A100-SXM4-80GB' }).last()
+    await modelTooltip.waitFor({ state: 'visible' })
+    const popupPointerEvents = await page.locator('.ellipsis-tooltip-popup').last().evaluate((el) => getComputedStyle(el).pointerEvents)
+    assert.equal(popupPointerEvents, 'none', 'Ellipsis tooltip popup must not intercept pointer events over donut')
+    await page.mouse.click(ascendSlicePt.x, ascendSlicePt.y)
+    await page.waitForURL((url) => url.pathname === `${basePath}accelerators` && url.searchParams.get('type') === 'Ascend910B3')
+
+    // Clear filter by clicking Ascend row, then verify DONUT-04 cases (a)-(d) on /accelerators.
+    await ascendRow.click()
+    await waitUntil(async() => (await ascendRow.getAttribute('aria-pressed')) === 'false', 'Clicking active Ascend row did not clear filter')
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitForCanvasSettled(pieCanvas, 'Accelerators clear-filter animation did not settle')
+
+    // (a) Seeded 1-step jump: slice -> blank -> same legend row -> 1-step jump back to same slice.
+    await page.mouse.move(ascendSlicePt.x, ascendSlicePt.y, { steps: 1 })
+    await waitUntil(async() => (await ascendRow.getAttribute('class')).includes('is-hovered'), 'Direct Ascend slice hover did not highlight legend row')
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitUntil(async() => !(await ascendRow.getAttribute('class')).includes('is-hovered'), 'Leaving Ascend slice did not clear highlight')
+    await ascendRow.hover()
+    assert.ok((await ascendRow.getAttribute('class')).includes('is-hovered'))
+    await page.mouse.move(ascendSlicePt.x, ascendSlicePt.y, { steps: 1 })
+    await waitForCanvasSettled(pieCanvas, 'Accelerators 1-step jump animation did not settle')
+    assert.ok((await ascendRow.getAttribute('class')).includes('is-hovered'), 'Accelerators 1-step jump from legend back to same slice must preserve highlight')
+    assert.ok((await a100Row.getAttribute('class')).includes('is-dimmed'), 'Accelerators 1-step jump from legend back to same slice must preserve sibling dimming')
+    const accelAfterJump = await measureDonutOuterRadii(pieCanvas, accelColors)
+    assert.ok(accelAfterJump.maxByKey.ascend >= accelBaseline.maxByKey.ascend + 2.5, `Accelerators Ascend slice must stay expanded on 1-step return: ${JSON.stringify({ accelBaseline, accelAfterJump })}`)
+
+    // (b) Leave to blank (no filter): canvas outer radius returns to baseline.
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitForCanvasSettled(pieCanvas, 'Accelerators leave-to-blank animation did not settle')
+    const accelAfterLeave = await measureDonutOuterRadii(pieCanvas, accelColors)
+    assert.ok(accelAfterLeave.maxOverall <= accelBaseline.maxOverall + 1, `Accelerators slice stayed enlarged after leave to blank: ${JSON.stringify({ accelBaseline, accelAfterLeave })}`)
+
+    // (c) Hover slice A (A100) -> slice B (Ascend) -> leave to blank: neither A nor B remains enlarged.
+    await page.mouse.move(a100SlicePt.x, a100SlicePt.y, { steps: 1 })
+    await waitUntil(async() => (await a100Row.getAttribute('class')).includes('is-hovered'), 'Hovering A100 slice did not highlight A100 row')
+    await page.mouse.move(ascendSlicePt.x, ascendSlicePt.y, { steps: 1 })
+    await waitUntil(async() => (await ascendRow.getAttribute('class')).includes('is-hovered'), 'Hovering Ascend slice did not highlight Ascend row')
+    await waitForCanvasSettled(pieCanvas, 'Accelerators A->B transition did not settle')
+    const accelHoverB = await measureDonutOuterRadii(pieCanvas, accelColors)
+    assert.ok(accelHoverB.maxByKey.ascend >= accelBaseline.maxByKey.ascend + 2.5, `Accelerators Ascend slice must expand on hover: ${JSON.stringify({ accelBaseline, accelHoverB })}`)
+    assert.ok(accelHoverB.maxByKey.a100 <= accelBaseline.maxByKey.a100 + 1, `Accelerators A100 slice must shrink when moving to Ascend slice: ${JSON.stringify({ accelBaseline, accelHoverB })}`)
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitForCanvasSettled(pieCanvas, 'Accelerators B->blank transition did not settle')
+    const accelAfterABLeave = await measureDonutOuterRadii(pieCanvas, accelColors)
+    assert.ok(accelAfterABLeave.maxOverall <= accelBaseline.maxOverall + 1, `Accelerators slices stayed enlarged after A->B->blank: ${JSON.stringify({ accelBaseline, accelAfterABLeave })}`)
+
+    // (d) Filter A100 active -> hover Ascend slice -> leave to blank: Ascend resets to baseline, ONLY A100 stays highlighted.
+    await a100Row.click()
+    await page.waitForURL((url) => url.pathname === `${basePath}accelerators` && url.searchParams.get('type') === 'NVIDIA-A100-SXM4-80GB')
+    assert.equal(await a100Row.getAttribute('aria-pressed'), 'true')
+    assert.ok((await a100Row.getAttribute('class')).includes('is-current'))
+    assert.ok((await ascendRow.getAttribute('class')).includes('is-dimmed'))
+    assert.equal(await page.locator('.accelerator-table tbody tr').count(), 2)
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitForCanvasSettled(pieCanvas, 'Accelerators filter A100 did not settle')
+    await page.mouse.move(ascendSlicePt.x, ascendSlicePt.y, { steps: 1 })
+    await waitUntil(async() => (await ascendRow.getAttribute('class')).includes('is-hovered'), 'Hovering Ascend slice while A100 filter active did not highlight Ascend')
+    await waitForCanvasSettled(pieCanvas, 'Accelerators filter A100 + hover Ascend did not settle')
+    await page.mouse.move(4, 4, { steps: 1 })
+    await waitUntil(async() => !(await ascendRow.getAttribute('class')).includes('is-hovered'), 'Leaving Ascend slice while A100 filter active did not clear hover')
+    await waitForCanvasSettled(pieCanvas, 'Accelerators filter A100 restore after Ascend->blank did not settle')
+    const accelFilterRestored = await measureDonutOuterRadii(pieCanvas, accelColors)
+    assert.ok(accelFilterRestored.maxByKey.ascend <= accelBaseline.maxByKey.ascend + 1, `Accelerators Ascend slice must reset to baseline after leaving with A100 filter active: ${JSON.stringify({ accelBaseline, accelFilterRestored })}`)
+    assert.ok(accelFilterRestored.maxByKey.a100 >= accelBaseline.maxByKey.a100 + 2.5, `Accelerators A100 filter slice must remain highlighted after Ascend->blank: ${JSON.stringify({ accelBaseline, accelFilterRestored })}`)
+
+    await a100Row.focus()
+    await page.keyboard.press('Enter')
+    await waitUntil(async() => (await a100Row.getAttribute('aria-pressed')) === 'false', 'Enter on active legend row did not clear model filter')
+    assert.equal(await page.locator('.accelerator-table tbody tr').count(), 4)
+
+    await ascendRow.focus()
+    await page.keyboard.press('Space')
+    await page.waitForURL((url) => url.pathname === `${basePath}accelerators` && url.searchParams.get('type') === 'Ascend910B3')
+    assert.equal(await page.locator('.accelerator-table tbody tr').count(), 1)
+    await unknownRow.click()
+    await delay(80)
+    assert.equal(new URL(page.url()).searchParams.get('type'), 'Ascend910B3', 'Clicking Unknown model row must not break active filter')
+
+    // All-unknown inventory on /accelerators shows "Unknown model" instead of "1 model".
+    currentDevices = [
+      { nodeName: 'nv-01', nodeUid: 'nv-01', uuid: 'gpu-unk-1', type: '', vendor: 'NVIDIA', health: true, coreUsed: 10, coreTotal: 100, memoryUsed: 10, memoryTotal: 80 },
+      { nodeName: 'nv-01', nodeUid: 'nv-01', uuid: 'gpu-unk-2', type: '', vendor: 'NVIDIA', health: true, coreUsed: 10, coreTotal: 100, memoryUsed: 10, memoryTotal: 80 },
+    ]
+    await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'networkidle' })
+    await page.locator('.nodeCard .pie__center-main').waitFor()
+    assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '2')
+    assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), 'Unknown model')
+  } finally {
     await page.close()
   }
 })

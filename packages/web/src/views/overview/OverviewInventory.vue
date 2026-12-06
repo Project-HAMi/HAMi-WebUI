@@ -30,7 +30,6 @@
       <ModelDistribution
         v-else
         :models="modelRows"
-        :partial="modelInventory.partial"
         :labels="modelDistributionLabels"
       />
     </Block>
@@ -52,15 +51,15 @@ const props = defineProps({
 const { t } = useI18n();
 const modelInventory = computed(() => props.inventory.data?.models.inventory);
 const modelRows = computed(() => props.inventory.data?.models.rows ?? []);
+const knownModelCount = computed(() => modelRows.value.filter((row) => row.type !== null).length);
 
 const modelDistributionLabels = computed(() => ({
-  model: t('dashboard.modelDistributionColumns.model'),
-  count: t('dashboard.modelDistributionColumns.count'),
-  share: t('dashboard.modelDistributionColumns.share'),
+  modelCount: knownModelCount.value > 0
+    ? t('dashboard.modelCount', { count: knownModelCount.value }, knownModelCount.value)
+    : t('dashboard.unknownModel'),
   unknown: t('dashboard.unknownModel'),
   unit: t('common.unitSheet'),
   listLabel: t('dashboard.cardTypeDist'),
-  partial: t('dashboard.modelDistributionPartial'),
 }));
 
 const resourceSummaryLabels = computed(() => ({

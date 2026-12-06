@@ -3,7 +3,7 @@
     v-if="tooltipEnabled"
     v-model:visible="tooltipVisible"
     theme="default"
-    placement="top"
+    :placement="placement"
     :delay="300"
     :attach="tooltipAppendTo || 'body'"
     :overlay-class-name="popupOverlayClass"
@@ -65,6 +65,10 @@ const props = defineProps({
   tooltipClass: {
     type: String,
     default: 'vgpu-long-text-tooltip',
+  },
+  placement: {
+    type: String,
+    default: 'top',
   },
   lines: {
     type: Number,
@@ -186,6 +190,11 @@ watch(
   max-width: none;
   white-space: nowrap;
   overflow-wrap: normal;
+}
+
+.ellipsis-tooltip-popup.preview-legend-tooltip,
+.ellipsis-tooltip-popup.preview-legend-tooltip > .t-popup__content {
+  pointer-events: none;
 }
 
 .ellipsis-tooltip-popup > .t-popup__content {

@@ -6,6 +6,7 @@
       <preview-bar
         :handle-click="handleClick"
         :model-distribution="vendorDistribution"
+        :center-total="vendorNodeCount"
         :rankings="rankings"
         :ranking-status="tableStatus"
       />
@@ -101,7 +102,7 @@ import {
   getNodeSchedulingEligibilityStatus,
   matchesNodeSchedulingEligibility,
 } from '@/views/nodes/node-status.mjs';
-import { buildNodeRankings, buildNodeVendorDistribution } from './node-rankings.mjs';
+import { buildNodeRankings, buildNodeVendorDistribution, countVendorNodes } from './node-rankings.mjs';
 
 const router = useRouter();
 const route = useRoute();
@@ -131,6 +132,7 @@ const {
   status: tableStatus,
 } = tableState;
 const vendorDistribution = computed(() => buildNodeVendorDistribution(tableData.value));
+const vendorNodeCount = computed(() => countVendorNodes(tableData.value));
 const rankings = computed(() => buildNodeRankings(tableData.value));
 const nodeModels = computed(() => [...new Set(tableData.value.flatMap((node) => node.type ?? []))]
   .filter(Boolean).sort());

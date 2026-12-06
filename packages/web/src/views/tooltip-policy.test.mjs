@@ -54,5 +54,5 @@ test('a cut text is focusable only where a caller opts in', () => {
   assert.match(tooltipBranch, /@focus="focusable && \(tooltipVisible = true\)"/);
   assert.match(tooltipBranch, /@keydown\.esc="tooltipVisible = false"/);
   assert.doesNotMatch(plainBranch, /tabindex/);
-  assert.match(readSource('../components/previewBar.vue'), /<EllipsisText :text="name" focusable \/>/);
+  assert.match(readSource('../components/previewBar.vue'), /<EllipsisText :text="name" focusable(?:\s+[^>]*)?\s*\/>/);
 });
