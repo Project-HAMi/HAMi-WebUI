@@ -5,6 +5,7 @@
       :name="headerName"
       :status="headerStatusDisplay.text"
       :status-icon="headerStatusDisplay.icon"
+      fallback-to="/accelerators"
     />
     <detail-page-state :status="detailStatus" @retry="retryDetail">
       <template #loading>

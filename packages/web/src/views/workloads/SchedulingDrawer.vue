@@ -60,7 +60,7 @@
             <div v-if="waitDuration"><dt>{{ t('scheduling.waited') }}</dt><dd>{{ waitDuration }}</dd></div>
             <div v-if="pod.nodeName"><dt>{{ t('scheduling.node') }}</dt><dd>{{ pod.nodeName }}</dd></div>
             <div>
-              <dt>{{ t('scheduling.scheduler') }} <MetricHelp :description="t('scheduling.schedulerHelp')" :help-label="t('scheduling.scheduler')" /></dt>
+              <dt>{{ t('scheduling.scheduler') }}</dt>
               <dd>{{ pod.schedulerName || '--' }}</dd>
             </div>
           </dl>

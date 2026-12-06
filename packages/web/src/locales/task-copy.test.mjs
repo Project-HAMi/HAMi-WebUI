@@ -49,4 +49,9 @@ test('overview workload status help describes workload groups and topology uses 
   assert.equal(en.dashboard.acceleratorMemoryTotal, 'Schedulable Accelerator Memory');
   assert.equal(en.dashboard.acceleratorComputeTrend, 'Accelerator Compute Trend');
   assert.equal(en.dashboard.acceleratorMemoryTrend, 'Accelerator Memory Trend');
+
+  assert.equal(zh.task.totalCardMemory, '总显存');
+  assert.equal(en.task.totalCardMemory, 'Total Card Memory');
+  assert.equal('schedulerHelp' in zh.scheduling, false);
+  assert.equal('schedulerHelp' in en.scheduling, false);
 });
