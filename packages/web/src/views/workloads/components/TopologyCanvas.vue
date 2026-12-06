@@ -109,20 +109,20 @@
                   <span class="topology-pod__name" :title="podTooltip(pod)" aria-hidden="true">
                     <span class="topology-pod__name-head">{{ splitPodDisplayName(pod.name).head }}</span><span v-if="splitPodDisplayName(pod.name).tail" class="topology-pod__name-tail">{{ splitPodDisplayName(pod.name).tail }}</span>
                   </span>
-                  <span v-if="!podSubtitle(pod)" class="topology-pod__resource" :class="{ 'is-muted': !pod.pending && !pod.cardKeys.length }">{{ podResource(pod) }}</span>
+                  <span v-if="!podSubtitle(pod)" class="topology-pod__resource" :class="{ 'is-muted': !isActivePendingPod(pod) && !pod.cardKeys.length }">{{ podResource(pod) }}</span>
                 </span>
                 <span v-if="podSubtitle(pod)" class="topology-pod__meta">
                   <span
                     class="topology-pod__sub"
                     :class="{
-                      'is-pending': pod.pending,
-                      'is-restart': !pod.pending && pod.totalRestarts > 0,
-                      'is-unready': !pod.pending && isUnreadyRunningPod(pod) && pod.totalRestarts === 0,
+                      'is-pending': isActivePendingPod(pod),
+                      'is-restart': !isActivePendingPod(pod) && pod.totalRestarts > 0,
+                      'is-unready': !isActivePendingPod(pod) && isUnreadyRunningPod(pod) && pod.totalRestarts === 0,
                     }"
                   >{{ podSubtitle(pod) }}</span>
                   <span
                     class="topology-pod__resource"
-                    :class="{ 'is-warning': pod.pending, 'is-muted': !pod.pending && !pod.cardKeys.length }"
+                    :class="{ 'is-warning': isActivePendingPod(pod), 'is-muted': !isActivePendingPod(pod) && !pod.cardKeys.length }"
                   >{{ podResource(pod) }}</span>
                 </span>
               </button>
@@ -207,7 +207,7 @@ const props = defineProps({
 });
 defineEmits(['select']);
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const canvasRef = ref(null);
 const expanded = ref(new Set());
 const toggle = (key) => {
@@ -321,7 +321,7 @@ const { paths, setNodeRef, scheduleCompute } = useTopologyEdges({
   containerRef: canvasRef,
   edges: displayEdges,
 });
-watch(graph, scheduleCompute, { flush: 'post' });
+watch([graph, locale], scheduleCompute, { flush: 'post' });
 
 const dim = (id) => selection.value.active && !selection.value.nodes.has(id);
 const dimGroup = (group) => dim(group.id) && !group.pods.some((p) => selection.value.nodes.has(p.id));
@@ -339,9 +339,11 @@ const nodeGroupDimmed = (nodeGroup) => (
 );
 
 const STATUS_ICONS = { success: 'status-schedulable', closed: 'status-completed', error: 'status-unschedulable', failed: 'status-unschedulable', not_ready: 'status-unschedulable', unknown: 'status-unschedulable', abnormal: 'status-unschedulable' };
+const isActivePendingPod = (pod) => Boolean(pod?.pending && pod.status !== 'terminating');
 const isUnreadyRunningPod = (pod) => Boolean(pod && pod.status === 'success' && !pod.ready);
 const statusIcon = (pod) => (isUnreadyRunningPod(pod) ? 'status-unmanaged' : (STATUS_ICONS[pod?.status] || 'status-unmanaged'));
 const podSubtitle = (pod) => {
+  if (pod.status === 'terminating') return t('task.statusTerminating');
   if (pod.pending) return t('task.statusPending');
   const parts = [];
   if (isUnreadyRunningPod(pod)) parts.push(t('task.group.podNotReadyShort'));
@@ -357,7 +359,7 @@ const podTooltip = (pod) => {
   return `${base}\n${t(reasonKey)}`;
 };
 const podResource = (pod) => {
-  if (pod.pending) return requestText(pod, t);
+  if (isActivePendingPod(pod)) return requestText(pod, t);
   if (!pod.cardKeys.length) return t('task.group.noGpu');
   return formatMemoryGiB(pod.memoryMiB);
 };

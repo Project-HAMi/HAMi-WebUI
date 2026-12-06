@@ -150,7 +150,19 @@ test('describePodResourceSummary handles pending, unallocated, and allocated pod
     { kind: 'empty', text: 'No accelerator' },
   );
   assert.deepEqual(
-    describePodResourceSummary({ pending: false, hasAllocation: true, vgpu: 2, coresKnown: true, cores: 50, memoryMiB: 8192 }, t),
+    describePodResourceSummary({ pending: false, hasAllocation: true, cardCount: 1, vgpu: 2, coresKnown: true, cores: 50, memoryMiB: 8192 }, t),
+    {
+      kind: 'pill',
+      pill: {
+        requested: false,
+        rawOnly: false,
+        segments: ['1', '0.5', '8 GiB'],
+        title: '1 card, 0.5 card-equiv compute, 8 GiB memory',
+      },
+    },
+  );
+  assert.deepEqual(
+    describePodResourceSummary({ pending: false, hasAllocation: true, cardCount: 2, vgpu: 2, coresKnown: true, cores: 50, memoryMiB: 8192 }, t),
     {
       kind: 'pill',
       pill: {

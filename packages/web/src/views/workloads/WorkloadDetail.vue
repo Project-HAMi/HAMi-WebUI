@@ -30,7 +30,7 @@
           <TopologyCanvas
             v-if="view === 'topology'"
             :detail="detail"
-            :selected-id="selectedId"
+            :selected-id="selectedTarget?.id || ''"
             @select="select"
           />
           <WorkloadMembersTable
@@ -115,11 +115,18 @@ const {
     try {
       const reply = await apiClient.getWorkloadGroup(uid, { deviceId, nodeUid, signal });
       if (!signal?.aborted && reply?.redirectUid && reply.redirectUid !== uid) {
-        pendingRedirect.value = {
+        const entry = {
           key: JSON.stringify([reply.redirectUid, deviceId, nodeUid]),
           reply,
         };
-        router.replace({ name: 'workload-group-detail', params: { uid: reply.redirectUid }, query: route.query }).catch(() => {});
+        pendingRedirect.value = entry;
+        router.replace({ name: 'workload-group-detail', params: { uid: reply.redirectUid }, query: route.query })
+          .catch(() => {})
+          .finally(() => {
+            if (pendingRedirect.value === entry && sourceKey.value !== entry.key) {
+              pendingRedirect.value = null;
+            }
+          });
       }
       return reply;
     } catch (error) {
@@ -211,9 +218,14 @@ const findCardByQuery = (g, deviceId, nodeUid) => {
   const matches = g.cards.filter((c) => c.deviceId === deviceId);
   return matches.length === 1 ? matches[0] : null;
 };
+const schedulingPod = ref(null);
+const schedulingContainer = ref('');
 let autoSelectedSource = '';
 watch(sourceKey, (newKey, oldKey) => {
   if (newKey === oldKey) return;
+  if (pendingRedirect.value && pendingRedirect.value.key !== newKey) {
+    pendingRedirect.value = null;
+  }
   if (lastRedirectConsumedKey === newKey) {
     lastRedirectConsumedKey = '';
     return;
@@ -221,6 +233,8 @@ watch(sourceKey, (newKey, oldKey) => {
   lastRedirectConsumedKey = '';
   selectedId.value = text(route.query.select);
   autoSelectedSource = '';
+  schedulingPod.value = null;
+  schedulingContainer.value = '';
 });
 watch([graph, detailEntityKey], ([nextGraph, loadedKey]) => {
   if (!nextGraph || loadedKey !== sourceKey.value || autoSelectedSource === loadedKey) return;
@@ -231,8 +245,6 @@ watch([graph, detailEntityKey], ([nextGraph, loadedKey]) => {
 }, { immediate: true });
 const selectedTarget = computed(() => parseTarget(selectedId.value, graph.value));
 
-const schedulingPod = ref(null);
-const schedulingContainer = ref('');
 const openScheduling = (pod) => {
   if (!pod?.scheduling) return;
   schedulingContainer.value = pod.representativeContainer || pod.containers?.[0]?.name || '';

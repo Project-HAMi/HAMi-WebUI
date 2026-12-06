@@ -46,33 +46,37 @@
 
             <div class="ns-dist__side">
               <div class="ns-dist__list" role="list">
-                <button
+                <div
                   v-for="row in nsRows"
                   :key="row.namespace"
-                  type="button"
                   role="listitem"
-                  class="ns-dist__row"
-                  :class="{
-                    'is-active': selectedNamespace === row.namespace,
-                    'is-hovered': hoveredNs === row.namespace,
-                    'is-dimmed': highlightedNs && highlightedNs !== row.namespace,
-                  }"
-                  :aria-pressed="selectedNamespace === row.namespace"
-                  @mouseenter="onRowEnter(row)"
-                  @mouseleave="onRowLeave(row)"
-                  @click="toggleNamespace(row.namespace)"
+                  class="ns-dist__item"
                 >
-                  <span class="ns-dist__swatch" :style="{ backgroundColor: row.color }" aria-hidden="true" />
-                  <span class="ns-dist__identity">
-                    <span class="ns-dist__ns" :title="row.namespace">{{ row.namespace }}</span>
-                    <span class="ns-dist__count">{{ $t('task.workloadCount', { count: row.workloads }, row.workloads) }}</span>
-                  </span>
-                  <t-tooltip v-if="row.partial" :content="partialNote">
-                    <span class="ns-dist__value">{{ row.valueDisplay }}</span>
-                  </t-tooltip>
-                  <span v-else class="ns-dist__value">{{ row.valueDisplay }}</span>
-                  <span class="ns-dist__share">{{ row.shareDisplay }}</span>
-                </button>
+                  <button
+                    type="button"
+                    class="ns-dist__row"
+                    :class="{
+                      'is-active': selectedNamespace === row.namespace,
+                      'is-hovered': hoveredNs === row.namespace,
+                      'is-dimmed': highlightedNs && highlightedNs !== row.namespace,
+                    }"
+                    :aria-pressed="selectedNamespace === row.namespace"
+                    @mouseenter="onRowEnter(row)"
+                    @mouseleave="onRowLeave(row)"
+                    @click="toggleNamespace(row.namespace)"
+                  >
+                    <span class="ns-dist__swatch" :style="{ backgroundColor: row.color }" aria-hidden="true" />
+                    <span class="ns-dist__identity">
+                      <span class="ns-dist__ns" :title="row.namespace">{{ row.namespace }}</span>
+                      <span class="ns-dist__count">{{ $t('task.workloadCount', { count: row.workloads }, row.workloads) }}</span>
+                    </span>
+                    <t-tooltip v-if="row.partial" :content="partialNote">
+                      <span class="ns-dist__value">{{ row.valueDisplay }}</span>
+                    </t-tooltip>
+                    <span v-else class="ns-dist__value">{{ row.valueDisplay }}</span>
+                    <span class="ns-dist__share">{{ row.shareDisplay }}</span>
+                  </button>
+                </div>
               </div>
 
               <div v-if="footerState" class="ns-dist__foot">
@@ -123,7 +127,17 @@
       @tab-change="onAllocationTabChange"
     >
       <template #item-name="{ item }">
-        <span class="workload-top__name" :title="item.label">
+        <RouterLink
+          v-if="groupLocation(item)"
+          class="workload-top__name workload-top__link"
+          :to="groupLocation(item)"
+          :title="item.label"
+          @click.stop
+        >
+          <strong>{{ item.label }}</strong>
+          <span>{{ item.namespace }}</span>
+        </RouterLink>
+        <span v-else class="workload-top__name" :title="item.label">
           <strong>{{ item.label }}</strong>
           <span>{{ item.namespace }}</span>
         </span>
@@ -134,7 +148,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { RouterLink, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import VChart from 'vue-echarts';
 import apiClient from '@/api/client.mjs';
@@ -506,8 +520,9 @@ const onSpecialLeave = (name) => {
   chartRef.value?.dispatchAction({ type: 'downplay', seriesIndex: 0, name });
 };
 
+const groupLocation = (item) => (item?.group ? buildWorkloadGroupLocation(item.group) : null);
 const openDetail = ({ data }) => {
-  const to = data?.group && buildWorkloadGroupLocation(data.group);
+  const to = groupLocation(data);
   if (to) router.push(to);
 };
 
@@ -546,6 +561,24 @@ const skeletonRows = [
       flex: none;
       color: #939ea9;
       font-size: 12px;
+    }
+  }
+
+  &__link {
+    color: inherit;
+    text-decoration: none;
+    border-radius: 4px;
+    outline: none;
+
+    &:focus-visible {
+      box-shadow: 0 0 0 2px rgb(37 99 235 / 28%);
+
+      strong {
+        color: var(--td-brand-color, #2563eb);
+        text-decoration: underline;
+        text-decoration-skip-ink: none;
+        text-underline-offset: 4px;
+      }
     }
   }
 

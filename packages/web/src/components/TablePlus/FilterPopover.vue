@@ -96,7 +96,7 @@
                 :aria-label="$t('common.searchFilter', { label: activeFacet.label })"
                 @keydown.down.prevent="moveHighlight(1)"
                 @keydown.up.prevent="moveHighlight(-1)"
-                @keydown.enter.prevent="onSearchEnter"
+                @keydown.enter="onSearchEnter"
               />
               <button
                 v-if="searchText"
@@ -355,7 +355,10 @@ const moveHighlight = async (delta, { focusOption = false } = {}) => {
   if (focusOption) el?.focus?.({ preventScroll: true });
 };
 
-const onSearchEnter = () => {
+const onSearchEnter = (event) => {
+  // Enter confirming an IME composition must not prematurely select a filter option.
+  if (event?.isComposing || event?.keyCode === 229) return;
+  event?.preventDefault();
   if (highlightedIndex.value >= 0 && navigableOptions.value[highlightedIndex.value]) {
     pickOption(navigableOptions.value[highlightedIndex.value].value);
     return;

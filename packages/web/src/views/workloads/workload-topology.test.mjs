@@ -16,6 +16,7 @@ import {
   getBarePod,
   groupTitle,
   isCardMemoryComplete,
+  mergePodRawRequests,
   requestParts,
   requestText,
   selectTopology,
@@ -188,7 +189,29 @@ test('collectPods deduplicates multi-card cardKeys across allocated containers a
     cardKeyOf('n1', 'gpu-1', 'GPU-A'),
     cardKeyOf('n1', 'gpu-1', 'GPU-B'),
   ]);
+  assert.equal(pod.cardCount, 2);
+  assert.equal(pod.vgpu, 3);
   assert.equal(pod.memoryMiB, 7168);
+
+  const sharedCardPods = collectPods([
+    {
+      podUid: 'pod-shared-single',
+      name: 'shared-0',
+      namespace: 'ml',
+      nodeUid: 'n1',
+      nodeName: 'gpu-1',
+      ready: true,
+      pending: false,
+      status: 'success',
+      allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 2, computeCores: 50, coresKnown: true, memoryMib: '4096' },
+      containers: [
+        { name: 'a', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 2048 }] },
+        { name: 'b', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true, devices: [{ id: 'GPU-0', allocatedMem: 2048 }] },
+      ],
+    },
+  ]);
+  assert.equal(sharedCardPods.get('pod-shared-single').cardCount, 1);
+  assert.equal(sharedCardPods.get('pod-shared-single').vgpu, 2);
 });
 
 test('deriveCardAllocationShape strictly distinguishes uninterpreted empty shape from explicit unknown and handles all shapes', () => {
@@ -366,6 +389,14 @@ test('summarizeWorkloadCards computes memory bars, unknown-capacity guard, over-
   assert.equal(over.memory.freeMiB, 0);
   assert.ok(over.memory.ownPct + over.memory.otherPct <= 100);
   assert.equal(over.coTenancy.verify.length, 1);
+
+  // Per-card free memory: one overcommitted card must not eat another card's free memory.
+  const mixedOver = summarizeWorkloadCards([
+    { id: 'c:over1', model: 'L4', vendor: 'NVIDIA', memoryMib: '20480', cardMemoryMib: '20480', memoryTotalMib: '16384', otherWorkloadCount: 0, otherWorkloadCountComplete: true },
+    { id: 'c:free2', model: 'L4', vendor: 'NVIDIA', memoryMib: '8192', cardMemoryMib: '8192', memoryTotalMib: '16384', otherWorkloadCount: 0, otherWorkloadCountComplete: true },
+  ]);
+  assert.equal(mixedOver.memory.freeMiB, 8192);
+  assert.ok(mixedOver.memory.ownPct + mixedOver.memory.otherPct < 100);
 });
 
 test('collectPods aggregates container restarts strictly from containers[].statusDetail even when pod.statusDetail is null', () => {
@@ -835,4 +866,50 @@ test('buildTopologyGraph and compactUnreadyCount preserve unready Pod alongside 
   assert.equal(graph.groups[0].abnormalCount, 1);
   assert.equal(graph.groups[0].unreadyCount, 1);
   assert.equal(compactUnreadyCount(graph.groups[0]), 1);
+});
+
+test('mergePodRawRequests sums compatible raw quantities across pods and preserves incompatible units separately', () => {
+  const pods = collectPods([
+    {
+      podUid: 'p1',
+      name: 'p1',
+      pending: true,
+      status: 'pending',
+      allocated: { hasAllocation: false },
+      containers: [{
+        name: 'worker',
+        kind: 'regular',
+        status: 'pending',
+        request: {
+          resources: [
+            { kind: 'raw', name: 'amd.com/gpu', value: '2', unit: '' },
+            { kind: 'raw', name: 'vendor.io/mem', value: '8', unit: 'GiB' },
+          ],
+        },
+      }],
+    },
+    {
+      podUid: 'p2',
+      name: 'p2',
+      pending: true,
+      status: 'pending',
+      allocated: { hasAllocation: false },
+      containers: [{
+        name: 'worker',
+        kind: 'regular',
+        status: 'pending',
+        request: {
+          resources: [
+            { kind: 'raw', name: 'amd.com/gpu', value: '3', unit: '' },
+            { kind: 'raw', name: 'vendor.io/mem', value: '25', unit: '%' },
+          ],
+        },
+      }],
+    },
+  ]);
+  assert.deepEqual(mergePodRawRequests([...pods.values()]), [
+    'amd.com/gpu: 5',
+    'vendor.io/mem: 8 GiB',
+    'vendor.io/mem: 25%',
+  ]);
 });

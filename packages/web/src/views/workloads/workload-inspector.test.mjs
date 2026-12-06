@@ -26,6 +26,7 @@ const t = (key, params = {}, count) => {
   if (key === 'task.group.resourceSummaryCards') return count === 1 ? `${params.count} card` : `${params.count} cards`;
   if (key === 'task.group.resourceSummaryComputeUnknown') return 'compute unknown';
   if (key === 'task.group.resourceSummaryComputeUnlimited') return 'compute unlimited';
+  if (key === 'common.notLimited') return 'Not limited';
   if (key === 'task.group.resourceSummaryMemory') return `${params.value} memory`;
   if (key === 'task.group.resourceSummaryMemoryUnknown') return 'memory unknown';
   if (key === 'task.group.resourceSummaryRequested') return `Requested: ${params.value}`;
@@ -457,6 +458,93 @@ test('container helpers build restart tokens, device summaries, and resource dis
     buildContainerResourceDisplay({ allocationState: 'released' }, { containers: [{}, {}] }, false, t),
     { kind: 'muted', text: 'Released' },
   );
+  // Known-zero soft allocation renders "Not limited" instead of 0 compute.
+  assert.deepEqual(
+    buildContainerResourceDisplay(
+      {
+        allocationState: 'allocated',
+        allocatedCoresKnown: true,
+        allocatedCores: 0,
+        allocatedMem: 8192,
+        devices: [
+          { id: 'GPU-0', allocationShape: 'soft', allocatedCores: 0, allocatedCoresKnown: true, allocatedMem: 8192 },
+        ],
+      },
+      { containers: [{}, {}] },
+      false,
+      t,
+    ),
+    {
+      kind: 'pill',
+      pill: {
+        requested: false,
+        rawOnly: false,
+        segments: ['1', 'Not limited', '8 GiB'],
+        title: '1 card, compute unlimited, 8 GiB memory',
+      },
+    },
+  );
+  // Unknown compute on soft allocation stays unknown ("--"), never "Not limited".
+  assert.deepEqual(
+    buildContainerResourceDisplay(
+      {
+        allocationState: 'allocated',
+        allocatedCoresKnown: false,
+        allocatedCores: 0,
+        allocatedMem: 8192,
+        devices: [
+          { id: 'GPU-0', allocationShape: 'soft', allocatedCores: 0, allocatedCoresKnown: false, allocatedMem: 8192 },
+        ],
+      },
+      { containers: [{}, {}] },
+      false,
+      t,
+    ),
+    {
+      kind: 'pill',
+      pill: {
+        requested: false,
+        rawOnly: false,
+        segments: ['1', '--', '8 GiB'],
+        title: '1 card, compute unknown, 8 GiB memory',
+      },
+    },
+  );
+});
+
+test('buildActiveAlert preserves and merges raw resource requests across multiple pending Pods', () => {
+  const p1 = {
+    id: 'pod:p1',
+    uid: 'p1',
+    name: 'amd-worker-0',
+    pending: true,
+    status: 'pending',
+    requestCount: 0,
+    requestMemoryMiB: 0,
+    requestCores: 0,
+    requestMemoryPercent: 0,
+    requestRaw: ['amd.com/gpu: 2', 'vendor.io/slice: 1 slices'],
+    scheduling: null,
+    containers: [],
+  };
+  const p2 = {
+    id: 'pod:p2',
+    uid: 'p2',
+    name: 'amd-worker-1',
+    pending: true,
+    status: 'pending',
+    requestCount: 0,
+    requestMemoryMiB: 0,
+    requestCores: 0,
+    requestMemoryPercent: 0,
+    requestRaw: ['amd.com/gpu: 2', 'vendor.io/slice: 50%'],
+    scheduling: null,
+    containers: [],
+  };
+  const alert = buildActiveAlert({ kind: 'root' }, {
+    graph: { root: { owner: { name: 'amd-job' } }, groups: [{ kind: 'all', members: [p1, p2] }] },
+  }, t);
+  assert.deepEqual(alert.chips, ['amd.com/gpu: 4', 'vendor.io/slice: 1 slices', 'vendor.io/slice: 50%']);
 });
 
 test('hasAcceleratorRequest detects count, memory, cores, requestHasCores, memoryPercent, and raw requests', () => {

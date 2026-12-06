@@ -1,5 +1,6 @@
 import { getSplitIcon, getSplitModeKey } from '../../components/split-mode.mjs';
 import { buildNodeDetailLocation } from '../nodes/detail-location.mjs';
+import { isUnreservedSoftSplit } from './allocation-display.mjs';
 import { formatSchedulingDuration, getSchedulingSummary } from './scheduling-display.mjs';
 import {
   buildResourcePillData,
@@ -16,6 +17,7 @@ import {
   formatCardShapePhrase,
   groupTitle,
   isIssueStatus,
+  mergePodRawRequests,
   requestParts,
   summarizeRequestForPill,
 } from './workload-topology.mjs';
@@ -295,12 +297,15 @@ export const buildActiveAlert = (target, { graph, pod, now = Date.now() } = {}, 
       const first = pendingPods[0];
       const reqSummary = pendingPods.length === 1
         ? first
-        : pendingPods.reduce((acc, p) => ({
-          requestCount: acc.requestCount + p.requestCount,
-          requestMemoryMiB: acc.requestMemoryMiB + p.requestMemoryMiB,
-          requestCores: acc.requestCores + (p.requestCores || 0),
-          requestMemoryPercent: acc.requestMemoryPercent + (p.requestMemoryPercent || 0),
-        }), { requestCount: 0, requestMemoryMiB: 0, requestCores: 0, requestMemoryPercent: 0 });
+        : {
+          ...pendingPods.reduce((acc, p) => ({
+            requestCount: acc.requestCount + p.requestCount,
+            requestMemoryMiB: acc.requestMemoryMiB + p.requestMemoryMiB,
+            requestCores: acc.requestCores + (p.requestCores || 0),
+            requestMemoryPercent: acc.requestMemoryPercent + (p.requestMemoryPercent || 0),
+          }), { requestCount: 0, requestMemoryMiB: 0, requestCores: 0, requestMemoryPercent: 0 }),
+          requestRaw: mergePodRawRequests(pendingPods),
+        };
       const diagnosis = pendingPods.length === 1 && first.scheduling
         ? getSchedulingSummary(first.scheduling, t)
         : '';
@@ -467,17 +472,22 @@ export const isSingleBareContainer = (row, pod, isBarePod) => (
 export const buildContainerResourceDisplay = (row, pod, isBarePod, t) => {
   if (isSingleBareContainer(row, pod, isBarePod)) return { kind: 'action', text: t('task.group.openContainer') };
   if (row?.allocationState === 'allocated') {
-    const ids = [...new Set((row.devices || []).map((d) => d?.id).filter(Boolean))];
+    const devices = Array.isArray(row.devices) ? row.devices : [];
+    const ids = [...new Set(devices.map((d) => d?.id).filter(Boolean))];
     const cardCount = ids.length || null;
     const compute = row.allocatedCoresKnown !== false && row.allocatedCores != null ? Number(row.allocatedCores) : null;
+    const computeUnlimited = compute === 0
+      && devices.length > 0
+      && devices.every((d) => isUnreservedSoftSplit(d));
     const memoryMiB = row.allocatedMem != null ? Number(row.allocatedMem) : null;
-    if (cardCount !== null || compute !== null || memoryMiB !== null) {
+    if (cardCount !== null || compute !== null || computeUnlimited || memoryMiB !== null) {
       return {
         kind: 'pill',
         pill: buildResourcePillData({
           requested: false,
           cardCount,
-          compute,
+          compute: computeUnlimited ? null : compute,
+          computeUnlimited,
           memoryMiB,
         }, t),
       };

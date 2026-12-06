@@ -162,6 +162,7 @@ export function summarizeWorkloadCards(cards = []) {
   let cardMiB = 0;
   let otherMiB = 0;
   let totalMiB = 0;
+  let freeMiB = 0;
   let allCapacityKnown = list.length > 0;
   let allAllocationsComplete = list.length > 0;
   let allMemoryComplete = list.length > 0;
@@ -184,8 +185,12 @@ export function summarizeWorkloadCards(cards = []) {
     ownMiB += own;
     cardMiB += whole;
     otherMiB += Math.max(0, whole - own);
-    if (Number.isFinite(total) && total > 0) totalMiB += total;
-    else allCapacityKnown = false;
+    if (Number.isFinite(total) && total > 0) {
+      totalMiB += total;
+      freeMiB += Math.max(0, total - whole);
+    } else {
+      allCapacityKnown = false;
+    }
     if (card.otherWorkloadCountComplete !== true) allAllocationsComplete = false;
     if (!isCardMemoryComplete(card)) allMemoryComplete = false;
 
@@ -196,7 +201,7 @@ export function summarizeWorkloadCards(cards = []) {
     else unknown.push(card);
   }
 
-  const scaleMiB = allCapacityKnown ? Math.max(totalMiB, cardMiB) : 0;
+  const scaleMiB = allCapacityKnown ? Math.max(totalMiB, cardMiB + freeMiB) : 0;
   const toPct = (v) => (scaleMiB > 0 ? Math.min(100, Math.round((v / scaleMiB) * 1000) / 10) : 0);
   const ownPct = toPct(ownMiB);
   const otherPct = Math.max(0, toPct(cardMiB) - ownPct);
@@ -209,7 +214,7 @@ export function summarizeWorkloadCards(cards = []) {
       otherMiB,
       cardMiB,
       totalMiB: allCapacityKnown ? totalMiB : 0,
-      freeMiB: allCapacityKnown ? Math.max(0, totalMiB - cardMiB) : 0,
+      freeMiB: allCapacityKnown ? freeMiB : 0,
       allCapacityKnown,
       allAllocationsComplete,
       allMemoryComplete,
@@ -521,11 +526,15 @@ export function collectPods(rawPods = []) {
     const requestMemoryMiB = Math.max(peakMemoryMiB, steadyMemoryMiB);
     const requestCores = Math.max(peakCores, steadyCores);
     const requestMemoryPercent = Math.max(peakMemoryPercent, steadyMemoryPercent);
-    const requestRaw = [...maxRawMaps(peakRawMap, steadyRawMap).values()].flat().map((item) => item.display);
+    const requestRawItems = [...maxRawMaps(peakRawMap, steadyRawMap).values()].flat();
+    const requestRaw = requestRawItems.map((item) => item.display);
 
     const totalMemMiB = Number(allocated.memoryMib || 0);
     const coresKnown = allocated.coresKnown !== false && (!allocated.hasAllocation || allocated.computeCores != null);
     const cores = coresKnown ? Number(allocated.computeCores || 0) : null;
+    const cardCount = allocated.cardCount != null
+      ? Number(allocated.cardCount)
+      : (cardKeys.length || Number(allocated.vgpuCount || 0));
 
     const restartedContainers = containers
       .filter((c) => containerRestartCount(c) > 0)
@@ -559,6 +568,7 @@ export function collectPods(rawPods = []) {
       memoryMiB: totalMemMiB,
       cores,
       coresKnown,
+      cardCount,
       vgpu: Number(allocated.vgpuCount || 0),
       hasAllocation: Boolean(allocated.hasAllocation),
       requestMemoryMiB,
@@ -566,12 +576,33 @@ export function collectPods(rawPods = []) {
       requestCores,
       requestHasCores,
       requestMemoryPercent,
+      requestRawItems,
       requestRaw,
       cardKeys,
       scheduling: raw.scheduling || null,
     });
   }
   return pods;
+}
+
+export function mergePodRawRequests(pods = []) {
+  const merged = new Map();
+  for (const pod of Array.isArray(pods) ? pods : []) {
+    if (Array.isArray(pod?.requestRawItems) && pod.requestRawItems.length) {
+      addRawItems(merged, pod.requestRawItems);
+    } else if (Array.isArray(pod?.requestRaw) && pod.requestRaw.length) {
+      addRawItems(merged, pod.requestRaw.map((entry) => {
+        const text = String(entry || '');
+        const idx = text.indexOf(':');
+        if (idx <= 0) return { kind: 'raw', name: text, display: text };
+        return parseRawItem({
+          name: text.slice(0, idx).trim(),
+          value: text.slice(idx + 1).trim(),
+        });
+      }));
+    }
+  }
+  return [...merged.values()].flat().map((item) => item.display);
 }
 
 const groupRank = (group) => (group.newest ? 0 : 1);

@@ -346,12 +346,13 @@ export const describePodResourceSummary = (row, t) => {
     };
   }
   if (!row?.hasAllocation) return { kind: 'empty', text: t('task.group.noGpu') };
+  const rawCardCount = row.cardCount != null ? row.cardCount : row.vgpu;
   const compute = row.coresKnown !== false && row.cores != null ? Number(row.cores) : null;
   return {
     kind: 'pill',
     pill: buildResourcePillData({
       requested: false,
-      cardCount: Number(row.vgpu || 0) > 0 ? Number(row.vgpu) : null,
+      cardCount: Number(rawCardCount || 0) > 0 ? Number(rawCardCount) : null,
       compute,
       memoryMiB: row.memoryMiB ?? 0,
     }, t),
