@@ -589,13 +589,26 @@ const onRelatedGpuFocusout = (event) => {
 watch(requestedIdentity, () => {
   relatedGpuOpen.value = false;
 });
-const missingDeviceIds = computed(() => new Set(
-  deviceSplits.value
-    .filter((split) => split.status === 'ready' && split.device?.missing)
-    .map((split) => split.uuid),
-));
+const confirmedDeviceIds = computed(() => {
+  const confirmed = new Set();
+  const splitTargets = new Set(splitDeviceIds.value);
+  const splitById = new Map(deviceSplits.value.map((split) => [split.uuid, split]));
+  for (const uuid of distinctDeviceIds.value) {
+    if (splitTargets.has(uuid)) {
+      const split = splitById.get(uuid);
+      if (split?.status === 'ready' && !split.device?.missing) {
+        confirmed.add(uuid);
+      }
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(cardTypeById.value, uuid)) {
+      confirmed.add(uuid);
+    }
+  }
+  return confirmed;
+});
 const buildAcceleratorDetailLocation = (uuid) => (
-  uuid && !missingDeviceIds.value.has(uuid)
+  uuid && confirmedDeviceIds.value.has(uuid)
     ? {
         name: 'accelerator-detail',
         params: { uuid },
@@ -1072,23 +1085,22 @@ watch(
 
 .workload-overview {
   .row {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
     gap: 8px;
-    align-items: center;
+    align-items: stretch;
     margin: 0;
   }
 
   .row-card {
     display: flex;
     align-items: center;
-    flex: 1;
     min-width: 0;
     gap: 8px;
     padding: 15px 20px;
     border-radius: 8px;
     border: 0;
     background-color: #f5f7fa;
-    align-self: normal;
   }
 
   .row-card-content {
@@ -1119,6 +1131,7 @@ watch(
   }
 
   .row-card-content-info {
+    flex: 1;
     min-width: 0;
   }
 
@@ -1131,6 +1144,7 @@ watch(
     color: #324558;
     line-height: 28px;
     min-height: 28px;
+    overflow-wrap: anywhere;
   }
 
   .row-card-sub-title {

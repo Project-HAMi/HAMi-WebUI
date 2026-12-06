@@ -11452,6 +11452,8 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
 
   let releaseDevices
   const gateDevices = new Promise((resolve) => { releaseDevices = resolve })
+  let releaseDeviceLookup
+  const gateDeviceLookup = new Promise((resolve) => { releaseDeviceLookup = resolve })
   let releaseLagNodes
   const gateLagNodes = new Promise((resolve) => { releaseLagNodes = resolve })
   const dupContainerQueries = []
@@ -11482,10 +11484,13 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
       },
     })
   })
-  await page.route('**/api/v1/device?*', (route) => {
+  await page.route('**/api/v1/device?*', async(route) => {
     const params = new URL(route.request().url()).searchParams
     const id = params.get('id')
     const nodeUid = params.get('node_uid') || ''
+    if (id === migId || (id === hcuId && nodeUid === migNodeUid)) {
+      await gateDeviceLookup
+    }
     if (id === migId) {
       return route.fulfill({
         json: {
@@ -11614,6 +11619,44 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     const modelsClipped = await page.locator('.gpu-model-container').evaluate((el) => el.scrollWidth > el.clientWidth + 1)
     assert.equal(modelsClipped, false, 'Heterogeneous device model tags must wrap cleanly without clipping')
 
+    // Verify 1280px desktop keeps all 5 resource overview cards on one single row.
+    const desktopRowTops = await page.locator('.workload-overview .row-card').evaluateAll((cards) => (
+      cards.map((card) => Math.round(card.getBoundingClientRect().top))
+    ))
+    assert.equal(new Set(desktopRowTops).size, 1, `1280px resource cards should stay on one row: ${JSON.stringify(desktopRowTops)}`)
+
+    // P2-15 pending lookup: while node-scoped /api/v1/device is still in-flight, Related GPU renders both UUIDs as plain text (zero dead links).
+    const trigger = page.locator('.gpu-eye-trigger')
+    await trigger.focus()
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+    await page.keyboard.press('Enter')
+    const popup = page.locator('.relative-gpu-tooltip-content')
+    await popup.waitFor({ state: 'visible' })
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'true')
+    const popupTitle = (await popup.locator('.popup-title').textContent()).trim()
+    assert.equal(popupTitle, 'Related GPU')
+    assert.doesNotMatch(popupTitle, /：/)
+    assert.equal(await popup.locator('a.node-link-container').count(), 0, 'Pending node-scoped lookups must not render speculative links')
+    assert.equal(await popup.locator('span.node-link-container--plain').count(), 2)
+
+    // Release /api/v1/device lookups: registered MIG card upgrades reactively to a real RouterLink while confirmed-404 HCU stays plain text.
+    releaseDeviceLookup()
+    const migLink = popup.locator('a.node-link-container').first()
+    await migLink.waitFor({ state: 'visible' })
+    assert.equal(await popup.locator('a.node-link-container').count(), 1, 'Only node-confirmed accelerators should render links')
+    assert.equal(await popup.locator('span.node-link-container--plain', { hasText: hcuId }).count(), 1, 'Confirmed-missing 404 device must stay plain text in Related GPU popup')
+    const migHref = await migLink.getAttribute('href')
+    assert.equal(migHref, `${basePath}accelerators/${migId}?nodeUid=${migNodeUid}`)
+    const popupRows = await popup.locator('tbody tr').allTextContents()
+    assert.ok(popupRows.some((row) => row.includes('HCU-K100_AI') && row.includes(hcuId)))
+    assert.ok(popupRows.some((row) => row.includes('NVIDIA-A100-SXM4-80GB') && row.includes(migId)))
+    await page.keyboard.press('Tab')
+    assert.equal(await migLink.evaluate((el) => el === document.activeElement), true, 'Tab from Related GPU trigger must focus the registered accelerator link')
+    await page.keyboard.press('Escape')
+    await popup.waitFor({ state: 'hidden' })
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+    assert.equal(await trigger.evaluate((el) => el === document.activeElement), true, 'Escape must restore focus to Related GPU trigger')
+
     // Split & Occupancy keeps BOTH cards (including empty allocationShape HCU) without fake charts or false Abnormal badges.
     const splits = page.locator('.workload-split .device-split[aria-busy="false"]')
     await waitUntil(async() => (await splits.count()) === 2, 'Both HCU and MIG cards must render in Split & Occupancy')
@@ -11634,36 +11677,61 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     assert.match(await migSplit.textContent(), /10 GiB/)
     assert.equal(await migSplit.locator('.device-split__health').count(), 0, 'Unverified registration health must not trigger false Abnormal badge')
 
-    // Keyboard-accessible Related GPU popup + real RouterLink for registered cards (plain text for confirmed 404) + no fullwidth colon in EN.
-    const trigger = page.locator('.gpu-eye-trigger')
-    await trigger.focus()
-    assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
-    await page.keyboard.press('Enter')
-    const popup = page.locator('.relative-gpu-tooltip-content')
-    await popup.waitFor({ state: 'visible' })
-    assert.equal(await trigger.getAttribute('aria-expanded'), 'true')
-    const popupTitle = (await popup.locator('.popup-title').textContent()).trim()
-    assert.equal(popupTitle, 'Related GPU')
-    assert.doesNotMatch(popupTitle, /：/)
-    const popupRows = await popup.locator('tbody tr').allTextContents()
-    assert.ok(popupRows.some((row) => row.includes('HCU-K100_AI') && row.includes(hcuId)))
-    assert.ok(popupRows.some((row) => row.includes('NVIDIA-A100-SXM4-80GB') && row.includes(migId)))
-    assert.equal(await popup.locator('span.node-link-container--plain', { hasText: hcuId }).count(), 1, 'Confirmed-missing 404 device must render as plain text in Related GPU popup')
-    assert.equal(await popup.locator('a.node-link-container').count(), 1, 'Only registered accelerators should render links')
-    const migLink = popup.locator('a.node-link-container').first()
-    const migHref = await migLink.getAttribute('href')
-    assert.equal(migHref, `${basePath}accelerators/${migId}?nodeUid=${migNodeUid}`)
-    await page.keyboard.press('Tab')
-    assert.equal(await migLink.evaluate((el) => el === document.activeElement), true, 'Tab from Related GPU trigger must focus the registered accelerator link')
-    await page.keyboard.press('Escape')
-    await popup.waitFor({ state: 'hidden' })
-    assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
-    assert.equal(await trigger.evaluate((el) => el === document.activeElement), true, 'Escape must restore focus to Related GPU trigger')
+    // P1-12 narrow layout: 720px expanded sidebar (EN & ZH) and 390px collapsed wrap cleanly without crushing or overlapping "14 GiB".
+    const assertOverviewCardsReadable = async(label) => {
+      const check = await page.locator('.workload-overview .row-card').evaluateAll((cards) => {
+        const rects = cards.map((card) => card.getBoundingClientRect())
+        let overlaps = false
+        for (let i = 0; i < rects.length; i += 1) {
+          for (let j = i + 1; j < rects.length; j += 1) {
+            const a = rects[i]
+            const b = rects[j]
+            if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) {
+              overlaps = true
+            }
+          }
+        }
+        const memCard = cards[2]
+        const memRect = memCard.getBoundingClientRect()
+        const infoRect = memCard.querySelector('.row-card-content-info').getBoundingClientRect()
+        const titleEl = memCard.querySelector('.row-card-title')
+        const titleRect = titleEl.getBoundingClientRect()
+        return {
+          overlaps,
+          infoWidth: infoRect.width,
+          titleWidth: titleRect.width,
+          titleClippedRight: titleRect.right > memRect.right + 1,
+          cardOverflow: memCard.scrollWidth > memCard.clientWidth + 1,
+        }
+      })
+      assert.equal(check.overlaps, false, `${label}: resource cards overlapped: ${JSON.stringify(check)}`)
+      assert.ok(check.infoWidth >= 60, `${label}: value container crushed: ${JSON.stringify(check)}`)
+      assert.equal(check.titleClippedRight, false, `${label}: 14 GiB clipped outside card: ${JSON.stringify(check)}`)
+      assert.equal(check.cardOverflow, false, `${label}: memory card overflowed: ${JSON.stringify(check)}`)
+    }
 
-    // Switch to ZH and verify localized Total Card Memory label, then navigate via Space -> Tab -> Enter to a real ready accelerator detail page.
+    const waitForSidebar = () => page.locator('.page-aside').evaluate(async(element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished))
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    await page.setViewportSize({ width: 720, height: 800 })
+    await waitForSidebar()
+    await assertOverviewCardsReadable('EN 720px expanded')
+    await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click()
+    await page.setViewportSize({ width: 390, height: 800 })
+    await waitForSidebar()
+    await assertOverviewCardsReadable('EN 390px collapsed')
+    await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click()
+    await page.setViewportSize({ width: 720, height: 800 })
+    await waitForSidebar()
     await page.getByRole('button', { name: '中文', exact: true }).click()
     await page.locator('html[lang="zh-CN"]').waitFor()
     assert.equal((await memoryCard.locator('.row-card-sub-title').textContent()).trim(), '总显存')
+    await assertOverviewCardsReadable('ZH 720px expanded')
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await waitForSidebar()
+
+    // Navigate via Space -> Tab -> Enter to a real ready accelerator detail page.
     await trigger.focus()
     await page.keyboard.press('Space')
     await popup.waitFor({ state: 'visible' })
@@ -11697,6 +11765,7 @@ test('heterogeneous container detail renders accurate models, memory, occupancy,
     assert.equal(await resolvedDupSplit.locator(`a.device-split__uuid[href="${basePath}accelerators/${dupId}?nodeUid=${delayedNodeUid}"]`).count(), 1)
   } finally {
     releaseDevices?.()
+    releaseDeviceLookup?.()
     releaseLagNodes?.()
     await page.close()
   }
