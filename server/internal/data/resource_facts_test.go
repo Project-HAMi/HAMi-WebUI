@@ -23,9 +23,9 @@ func TestResourceFactsProductionSourceUsesLocalSharedCaches(t *testing.T) {
 	p := factTestPod()
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid", ResourceVersion: "1", Annotations: map[string]string{"hami.io/node-nvidia-register": "GPU-a,10,16384,100,T4,0,true:"}}}
 	client := fake.NewSimpleClientset(p, node)
-	stop := make(chan struct{})
-	defer close(stop)
-	data := &Data{k8sCl: client, informers: informers.NewSharedInformerFactory(client, 0), stopCh: stop}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	data := &Data{k8sCl: client, informers: informers.NewSharedInformerFactory(client, 0), ctx: ctx}
 	catalog := &mutableCatalog{current: loadedTestCatalog(t)}
 	catalog.current.ResourceNames = map[string]devicecatalog.DeviceResourceNames{"NVIDIA": {Count: "nvidia.com/gpu"}}
 	logger := log.NewStdLogger(io.Discard)
@@ -74,9 +74,9 @@ func TestResourceSnapshotSourceCaptureContinuityLagAndDeleteGuard(t *testing.T) 
 	p := factTestPod()
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid", ResourceVersion: "1", Annotations: map[string]string{"hami.io/node-nvidia-register": "GPU-a,10,16384,100,T4,0,true:"}}}
 	client := fake.NewSimpleClientset(p, node)
-	stop := make(chan struct{})
-	defer close(stop)
-	data := &Data{k8sCl: client, informers: informers.NewSharedInformerFactory(client, 0), stopCh: stop}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	data := &Data{k8sCl: client, informers: informers.NewSharedInformerFactory(client, 0), ctx: ctx}
 	catalog := &mutableCatalog{current: loadedTestCatalog(t)}
 	catalog.current.ResourceNames = map[string]devicecatalog.DeviceResourceNames{"NVIDIA": {Count: "nvidia.com/gpu"}}
 	logger := log.NewStdLogger(io.Discard)

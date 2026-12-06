@@ -42,10 +42,10 @@ func newResourceTestClient(objects ...runtime.Object) *fake.Clientset {
 
 func startResourceTestSource(t *testing.T, client *fake.Clientset, catalog *mutableCatalog, selectors map[string]string) (*podRepo, resourceview.SnapshotSource) {
 	t.Helper()
-	factory, continuity := newTrackedInformerFactory(client, 0)
-	stop := make(chan struct{})
-	t.Cleanup(func() { close(stop) })
-	data := &Data{k8sCl: client, informers: factory, continuity: continuity, stopCh: stop}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	factory, continuity := newTrackedInformerFactory(ctx, client, 0)
+	data := &Data{k8sCl: client, informers: factory, continuity: continuity, ctx: ctx}
 	logger := log.NewStdLogger(io.Discard)
 	repo, err := NewPodRepo(data, logger, &conf.Bootstrap{}, catalog)
 	if err != nil {

@@ -32,8 +32,11 @@ type deviceCatalog struct {
 	log      *log.Helper
 	informer cache.SharedIndexInformer
 	now      func() time.Time
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	mu          sync.Mutex
+	closed      bool
 	listErr     error
 	listed      bool
 	content     string
@@ -45,16 +48,14 @@ type deviceCatalog struct {
 
 // NewDeviceCatalog waits briefly for the first read so Pods decoded at startup see it.
 func NewDeviceCatalog(data *Data, c *conf.Bootstrap, logger log.Logger) (devicecatalog.Source, func()) {
-	ctx, cancel := context.WithCancel(data.context())
 	var client kubernetes.Interface
 	if data != nil {
 		client = data.k8sCl
 	}
-	source := newDeviceCatalog(ctx, client, c.GetDeviceConfig(), log.NewHelper(logger), deviceCatalogFirstWait)
+	source := newDeviceCatalog(data.context(), client, c.GetDeviceConfig(), log.NewHelper(logger), deviceCatalogFirstWait)
 	return source, func() {
-		cancel()
 		if catalog, ok := source.(*deviceCatalog); ok {
-			catalog.wait()
+			catalog.close()
 		}
 	}
 }
@@ -70,39 +71,43 @@ func newDeviceCatalog(ctx context.Context, client kubernetes.Interface, config *
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	runCtx, cancel := context.WithCancel(ctx)
 	r := &deviceCatalog{
 		ref:       ref,
 		log:       logger,
 		now:       time.Now,
+		ctx:       runCtx,
+		cancel:    cancel,
 		current:   &devicecatalog.Snapshot{State: devicecatalog.StateLoading, Ref: ref},
 		firstList: make(chan struct{}),
 	}
 	selector := fields.OneTermEqualSelector("metadata.name", ref.Name).String()
 	listWatch := &cache.ListWatch{
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
-			if err := ctx.Err(); err != nil {
+			if err := runCtx.Err(); err != nil {
 				return nil, err
 			}
 			options.FieldSelector = selector
-			listCtx, cancel := context.WithTimeout(ctx, deviceCatalogListTimeout)
-			defer cancel()
+			listCtx, cancelList := context.WithTimeout(runCtx, deviceCatalogListTimeout)
+			defer cancelList()
 			list, err := client.CoreV1().ConfigMaps(ref.Namespace).List(listCtx, options)
-			if ctx.Err() == nil {
+			if r.enterActivity() {
+				defer r.wg.Done()
 				r.recordList(err)
 			}
 			return list, err
 		},
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
-			if err := ctx.Err(); err != nil {
+			if err := runCtx.Err(); err != nil {
 				return nil, err
 			}
 			options.FieldSelector = selector
-			return client.CoreV1().ConfigMaps(ref.Namespace).Watch(ctx, options)
+			return client.CoreV1().ConfigMaps(ref.Namespace).Watch(runCtx, options)
 		},
 	}
 	r.informer = cache.NewSharedIndexInformer(listWatch, &corev1.ConfigMap{}, 0, cache.Indexers{})
 	refresh := func(interface{}) {
-		if ctx.Err() == nil {
+		if runCtx.Err() == nil {
 			r.refresh()
 		}
 	}
@@ -111,31 +116,32 @@ func newDeviceCatalog(ctx context.Context, client kubernetes.Interface, config *
 		UpdateFunc: func(_, obj interface{}) { refresh(obj) },
 		DeleteFunc: refresh,
 	}); err != nil {
+		cancel()
 		return devicecatalog.Static{Current: &devicecatalog.Snapshot{State: devicecatalog.StateError, Reason: err.Error(), Ref: ref}}
 	}
-	if ctx.Err() != nil {
+	if runCtx.Err() != nil {
 		return r
 	}
 	r.wg.Add(2)
 	go func() {
 		defer r.wg.Done()
-		r.informer.Run(ctx.Done())
+		r.informer.Run(runCtx.Done())
 	}()
 	go func() {
 		defer r.wg.Done()
 		// Bounded: later reads refresh from the list outcome and the event handlers.
-		waitCtx, cancel := context.WithTimeout(ctx, firstWait)
-		defer cancel()
-		if cache.WaitForCacheSync(waitCtx.Done(), r.informer.HasSynced) && ctx.Err() == nil {
+		waitCtx, cancelWait := context.WithTimeout(runCtx, firstWait)
+		defer cancelWait()
+		if cache.WaitForCacheSync(waitCtx.Done(), r.informer.HasSynced) && runCtx.Err() == nil {
 			r.refresh()
 		}
 	}()
-	firstCtx, cancelFirst := context.WithTimeout(ctx, firstWait)
+	firstCtx, cancelFirst := context.WithTimeout(runCtx, firstWait)
 	defer cancelFirst()
 	select {
 	case <-r.firstList:
 	case <-firstCtx.Done():
-		if ctx.Err() == nil {
+		if runCtx.Err() == nil {
 			r.log.Warnf("HAMi device configuration %s/%s was not read within %s", ref.Namespace, ref.Name, firstWait)
 		}
 		return r
@@ -144,13 +150,36 @@ func newDeviceCatalog(ctx context.Context, client kubernetes.Interface, config *
 	listed := r.listErr == nil
 	r.mu.Unlock()
 	if listed {
-		syncCtx, cancelSync := context.WithTimeout(ctx, firstWait)
+		syncCtx, cancelSync := context.WithTimeout(runCtx, firstWait)
 		defer cancelSync()
-		if cache.WaitForCacheSync(syncCtx.Done(), r.informer.HasSynced) && ctx.Err() == nil {
+		if cache.WaitForCacheSync(syncCtx.Done(), r.informer.HasSynced) && runCtx.Err() == nil {
 			r.refresh()
 		}
 	}
 	return r
+}
+
+// enterActivity tracks a detached callback in r.wg unless closing has started.
+// Holding r.mu across the closed check and wg.Add prevents wg.Add from racing wg.Wait.
+func (r *deviceCatalog) enterActivity() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || (r.ctx != nil && r.ctx.Err() != nil) {
+		return false
+	}
+	r.wg.Add(1)
+	return true
+}
+
+func (r *deviceCatalog) close() {
+	r.mu.Lock()
+	r.closed = true
+	cancel := r.cancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	r.wg.Wait()
 }
 
 func (r *deviceCatalog) wait() {
@@ -186,6 +215,10 @@ func (r *deviceCatalog) recordList(err error) {
 
 func (r *deviceCatalog) refresh() {
 	r.mu.Lock()
+	if r.closed || (r.ctx != nil && r.ctx.Err() != nil) {
+		r.mu.Unlock()
+		return
+	}
 	previous := r.current
 	next := r.build(previous)
 	if next == previous {
@@ -199,6 +232,9 @@ func (r *deviceCatalog) refresh() {
 		r.log.Infof("HAMi device configuration %s/%s: %s %s", r.ref.Namespace, r.ref.Name, next.State, next.Reason)
 	}
 	for _, fn := range subscribers {
+		if r.ctx != nil && r.ctx.Err() != nil {
+			return
+		}
 		fn(previous, next)
 	}
 }

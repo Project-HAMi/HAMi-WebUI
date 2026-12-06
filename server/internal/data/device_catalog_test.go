@@ -13,6 +13,8 @@ import (
 	"vgpu/internal/biz"
 	"vgpu/internal/conf"
 	"vgpu/internal/devicecatalog"
+	"vgpu/internal/provider/ascend"
+	"vgpu/internal/provider/util"
 
 	"github.com/go-kratos/kratos/v2/log"
 	corev1 "k8s.io/api/core/v1"
@@ -21,11 +23,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	typedcore "k8s.io/client-go/kubernetes/typed/core/v1"
+	listerscorev1 "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 var testDeviceConfig = &conf.DeviceConfig{Enabled: true, Namespace: "kube-system", Name: "hami-scheduler-device"}
@@ -49,7 +54,7 @@ func startTestCatalog(t *testing.T, client kubernetes.Interface, config *conf.De
 	t.Cleanup(func() {
 		cancel()
 		if catalog, ok := source.(*deviceCatalog); ok {
-			catalog.wait()
+			catalog.close()
 		}
 	})
 	return source
@@ -209,31 +214,45 @@ func TestSchedulingRequestsNameAscendResourcesFromTheDeviceConfiguration(t *test
 	}
 }
 
-type ctxObservingConfigMapsClient struct {
+type ctxObservingClient struct {
 	kubernetes.Interface
-	onList  func(context.Context, metav1.ListOptions) (*corev1.ConfigMapList, error)
-	onWatch func(context.Context, metav1.ListOptions) (watch.Interface, error)
+	onConfigMapList  func(context.Context, metav1.ListOptions) (*corev1.ConfigMapList, error)
+	onConfigMapWatch func(context.Context, metav1.ListOptions) (watch.Interface, error)
+	onNodeGet        func(context.Context, string, metav1.GetOptions) (*corev1.Node, error)
+	onNodeWatch      func(context.Context, metav1.ListOptions) (watch.Interface, error)
 }
 
-func (c ctxObservingConfigMapsClient) CoreV1() typedcore.CoreV1Interface {
+func (c ctxObservingClient) CoreV1() typedcore.CoreV1Interface {
 	return ctxObservingCoreV1{
-		CoreV1Interface: c.Interface.CoreV1(),
-		onList:          c.onList,
-		onWatch:         c.onWatch,
+		CoreV1Interface:  c.Interface.CoreV1(),
+		onConfigMapList:  c.onConfigMapList,
+		onConfigMapWatch: c.onConfigMapWatch,
+		onNodeGet:        c.onNodeGet,
+		onNodeWatch:      c.onNodeWatch,
 	}
 }
 
 type ctxObservingCoreV1 struct {
 	typedcore.CoreV1Interface
-	onList  func(context.Context, metav1.ListOptions) (*corev1.ConfigMapList, error)
-	onWatch func(context.Context, metav1.ListOptions) (watch.Interface, error)
+	onConfigMapList  func(context.Context, metav1.ListOptions) (*corev1.ConfigMapList, error)
+	onConfigMapWatch func(context.Context, metav1.ListOptions) (watch.Interface, error)
+	onNodeGet        func(context.Context, string, metav1.GetOptions) (*corev1.Node, error)
+	onNodeWatch      func(context.Context, metav1.ListOptions) (watch.Interface, error)
 }
 
 func (c ctxObservingCoreV1) ConfigMaps(namespace string) typedcore.ConfigMapInterface {
 	return ctxObservingConfigMaps{
 		ConfigMapInterface: c.CoreV1Interface.ConfigMaps(namespace),
-		onList:             c.onList,
-		onWatch:            c.onWatch,
+		onList:             c.onConfigMapList,
+		onWatch:            c.onConfigMapWatch,
+	}
+}
+
+func (c ctxObservingCoreV1) Nodes() typedcore.NodeInterface {
+	return ctxObservingNodes{
+		NodeInterface: c.CoreV1Interface.Nodes(),
+		onGet:         c.onNodeGet,
+		onWatch:       c.onNodeWatch,
 	}
 }
 
@@ -257,6 +276,26 @@ func (c ctxObservingConfigMaps) Watch(ctx context.Context, opts metav1.ListOptio
 	return c.ConfigMapInterface.Watch(ctx, opts)
 }
 
+type ctxObservingNodes struct {
+	typedcore.NodeInterface
+	onGet   func(context.Context, string, metav1.GetOptions) (*corev1.Node, error)
+	onWatch func(context.Context, metav1.ListOptions) (watch.Interface, error)
+}
+
+func (c ctxObservingNodes) Get(ctx context.Context, name string, opts metav1.GetOptions) (*corev1.Node, error) {
+	if c.onGet != nil {
+		return c.onGet(ctx, name, opts)
+	}
+	return c.NodeInterface.Get(ctx, name, opts)
+}
+
+func (c ctxObservingNodes) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	if c.onWatch != nil {
+		return c.onWatch(ctx, opts)
+	}
+	return c.NodeInterface.Watch(ctx, opts)
+}
+
 type trackingWatch struct {
 	watch.Interface
 	once    sync.Once
@@ -275,9 +314,9 @@ func TestDeviceCatalogCancelsInFlightListAndExitsOnDataClose(t *testing.T) {
 	listCanceled := make(chan struct{})
 	var startOnce, cancelOnce sync.Once
 
-	client := ctxObservingConfigMapsClient{
+	client := ctxObservingClient{
 		Interface: fake.NewSimpleClientset(),
-		onList: func(ctx context.Context, _ metav1.ListOptions) (*corev1.ConfigMapList, error) {
+		onConfigMapList: func(ctx context.Context, _ metav1.ListOptions) (*corev1.ConfigMapList, error) {
 			startOnce.Do(func() { close(listStarted) })
 			<-ctx.Done()
 			cancelOnce.Do(func() { close(listCanceled) })
@@ -285,9 +324,9 @@ func TestDeviceCatalogCancelsInFlightListAndExitsOnDataClose(t *testing.T) {
 		},
 	}
 
-	stop := make(chan struct{})
-	defer close(stop)
-	d := &Data{k8sCl: client, stopCh: stop}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := &Data{k8sCl: client, ctx: ctx}
 	cfg := &conf.Bootstrap{DeviceConfig: testDeviceConfig}
 
 	type result struct {
@@ -334,14 +373,14 @@ func TestDeviceCatalogCancelsInFlightListAndExitsOnDataClose(t *testing.T) {
 	}
 }
 
-func TestDeviceCatalogCancelsInFlightWatchAndExitsOnStopCh(t *testing.T) {
+func TestDeviceCatalogCancelsInFlightWatchAndExitsOnContextCancel(t *testing.T) {
 	watchStarted := make(chan struct{})
 	watchCanceled := make(chan struct{})
 	var startOnce, cancelOnce sync.Once
 
-	client := ctxObservingConfigMapsClient{
+	client := ctxObservingClient{
 		Interface: fake.NewSimpleClientset(deviceConfigMap(t, "hami-v2.10.0.yaml")),
-		onWatch: func(ctx context.Context, _ metav1.ListOptions) (watch.Interface, error) {
+		onConfigMapWatch: func(ctx context.Context, _ metav1.ListOptions) (watch.Interface, error) {
 			startOnce.Do(func() { close(watchStarted) })
 			<-ctx.Done()
 			cancelOnce.Do(func() { close(watchCanceled) })
@@ -349,8 +388,8 @@ func TestDeviceCatalogCancelsInFlightWatchAndExitsOnStopCh(t *testing.T) {
 		},
 	}
 
-	stop := make(chan struct{})
-	d := &Data{k8sCl: client, stopCh: stop}
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &Data{k8sCl: client, ctx: ctx}
 	src, cleanup := NewDeviceCatalog(d, &conf.Bootstrap{DeviceConfig: testDeviceConfig}, log.NewStdLogger(io.Discard))
 	defer cleanup()
 
@@ -361,16 +400,16 @@ func TestDeviceCatalogCancelsInFlightWatchAndExitsOnStopCh(t *testing.T) {
 	select {
 	case <-watchStarted:
 	case <-time.After(2 * time.Second):
-		close(stop)
+		cancel()
 		t.Fatal("device catalog never entered ConfigMap WATCH")
 	}
 
-	close(stop)
+	cancel()
 
 	select {
 	case <-watchCanceled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight ConfigMap WATCH was not canceled when stopCh closed")
+		t.Fatal("in-flight ConfigMap WATCH was not canceled when Data context canceled")
 	}
 
 	catalog := src.(*deviceCatalog)
@@ -382,7 +421,7 @@ func TestDeviceCatalogCancelsInFlightWatchAndExitsOnStopCh(t *testing.T) {
 	select {
 	case <-waited:
 	case <-time.After(2 * time.Second):
-		t.Fatal("device catalog goroutines did not exit promptly after stopCh closed")
+		t.Fatal("device catalog goroutines did not exit promptly after Data context canceled")
 	}
 }
 
@@ -401,9 +440,9 @@ func TestDeviceCatalogStopsActiveWatchStreamOnCleanup(t *testing.T) {
 		return true, &trackingWatch{Interface: upstream, stopped: watchStopped}, nil
 	})
 
-	stop := make(chan struct{})
-	defer close(stop)
-	d := &Data{k8sCl: base, stopCh: stop}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := &Data{k8sCl: base, ctx: ctx}
 	src, cleanup := NewDeviceCatalog(d, &conf.Bootstrap{DeviceConfig: testDeviceConfig}, log.NewStdLogger(io.Discard))
 
 	if snapshot := src.Snapshot(); snapshot.State != devicecatalog.StateLoaded {
@@ -433,5 +472,177 @@ func TestDeviceCatalogStopsActiveWatchStreamOnCleanup(t *testing.T) {
 	case <-cleanupDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("device catalog cleanup did not return promptly")
+	}
+}
+
+func TestDeviceCatalogCleanupCancelsInFlightOnCatalogChangeNodeGet(t *testing.T) {
+	initialCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "hami-scheduler-device", ResourceVersion: "1"},
+		Data:       map[string]string{defaultDeviceConfigKey: "vnpus: []\n"},
+	}
+	base := fake.NewSimpleClientset(initialCM)
+
+	var nodeGetCalls atomic.Int32
+	nodeGetStarted := make(chan struct{})
+	nodeGetCanceled := make(chan struct{})
+	var startOnce, cancelOnce sync.Once
+
+	client := ctxObservingClient{
+		Interface: base,
+		onNodeGet: func(ctx context.Context, _ string, _ metav1.GetOptions) (*corev1.Node, error) {
+			nodeGetCalls.Add(1)
+			startOnce.Do(func() { close(nodeGetStarted) })
+			<-ctx.Done()
+			cancelOnce.Do(func() { close(nodeGetCanceled) })
+			return nil, ctx.Err()
+		},
+	}
+
+	// Keep Data's context live during catalogCleanup to match Wire's LIFO cleanup order.
+	dataCtx, cancelData := context.WithCancel(context.Background())
+	defer cancelData()
+	d := &Data{k8sCl: client, ctx: dataCtx}
+	src, catalogCleanup := NewDeviceCatalog(d, &conf.Bootstrap{DeviceConfig: testDeviceConfig}, log.NewStdLogger(io.Discard))
+	defer catalogCleanup()
+
+	if snapshot := src.Snapshot(); snapshot.State != devicecatalog.StateLoaded {
+		t.Fatalf("initial snapshot = %+v, want loaded", snapshot)
+	}
+
+	podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	for _, name := range []string{"pod-1", "pod-2"} {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      name,
+				UID:       k8stypes.UID("uid-" + name),
+				Annotations: map[string]string{
+					util.AssignedNodeAnnotations:          "missing-node",
+					"hami.io/CustomNPU-devices-allocated": "NPU-0,CustomNPU,8192,10:;",
+				},
+			},
+			Spec: corev1.PodSpec{NodeName: "missing-node"},
+		}
+		if err := podIndexer.Add(pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	emptyNodes := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	repo := &podRepo{
+		data:         d,
+		factsCatalog: src,
+		podLister:    listerscorev1.NewPodLister(podIndexer),
+		nodeLister:   listerscorev1.NewNodeLister(emptyNodes),
+		pods:         map[k8stypes.UID]*biz.PodInfo{},
+		log:          log.NewHelper(log.NewStdLogger(io.Discard)),
+		ascend:       ascend.Decoder{Catalog: src},
+	}
+	src.Subscribe(repo.onCatalogChange)
+
+	updatedCM := initialCM.DeepCopy()
+	updatedCM.ResourceVersion = "2"
+	updatedCM.Data[defaultDeviceConfigKey] = `vnpus:
+  - chipName: Custom910
+    commonWord: CustomNPU
+    resourceName: huawei.com/CustomNPU
+    resourceMemoryName: huawei.com/CustomNPU-memory
+    resourceCoreName: huawei.com/CustomNPU-core
+    memoryAllocatable: 32768
+    memoryCapacity: 32768
+    memoryFactor: 1
+    aiCore: 20
+    aiCPU: 7
+`
+	if _, err := base.CoreV1().ConfigMaps("kube-system").Update(context.Background(), updatedCM, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-nodeGetStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("onCatalogChange never reached fallback Nodes().Get")
+	}
+
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		catalogCleanup()
+	}()
+
+	select {
+	case <-nodeGetCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Nodes().Get during onCatalogChange was not canceled by catalog cleanup")
+	}
+	select {
+	case <-cleanupDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("catalog cleanup did not return promptly after canceling onCatalogChange")
+	}
+	if calls := nodeGetCalls.Load(); calls != 1 {
+		t.Fatalf("Nodes().Get calls = %d, want 1 (loop must stop after cancellation)", calls)
+	}
+}
+
+func TestDeviceCatalogDetachedListCannotOutliveCleanup(t *testing.T) {
+	listEntered := make(chan struct{})
+	releaseList := make(chan struct{})
+	listFinished := make(chan struct{})
+	var enterOnce, finishOnce sync.Once
+
+	cm := deviceConfigMap(t, "hami-v2.10.0.yaml")
+	client := ctxObservingClient{
+		Interface: fake.NewSimpleClientset(),
+		onConfigMapList: func(_ context.Context, _ metav1.ListOptions) (*corev1.ConfigMapList, error) {
+			enterOnce.Do(func() { close(listEntered) })
+			<-releaseList
+			defer finishOnce.Do(func() { close(listFinished) })
+			return &corev1.ConfigMapList{
+				ListMeta: metav1.ListMeta{ResourceVersion: "1"},
+				Items:    []corev1.ConfigMap{*cm},
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src := newDeviceCatalog(ctx, client, testDeviceConfig, log.NewHelper(log.NewStdLogger(io.Discard)), 50*time.Millisecond)
+	catalog := src.(*deviceCatalog)
+
+	select {
+	case <-listEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseList)
+		catalog.close()
+		t.Fatal("detached ListFunc never started")
+	}
+
+	var calledAfterClose atomic.Bool
+	catalog.Subscribe(func(_, _ *devicecatalog.Snapshot) {
+		calledAfterClose.Store(true)
+	})
+
+	// Close catalog while Reflector.list's detached goroutine is still blocked in ListFunc.
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		catalog.close()
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		close(releaseList)
+		t.Fatal("catalog.close() did not return promptly")
+	}
+
+	// Now let the detached ListFunc finish and verify recordList/subscribers are gated off.
+	close(releaseList)
+	select {
+	case <-listFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("detached ListFunc did not finish after release")
+	}
+	if calledAfterClose.Load() {
+		t.Fatal("subscriber was invoked after catalog.close() returned")
 	}
 }

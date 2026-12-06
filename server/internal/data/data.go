@@ -46,7 +46,6 @@ type Data struct {
 	// Shared by the repositories, so each resource has one cache.
 	continuity       *sharedContinuity
 	informers        informers.SharedInformerFactory
-	stopCh           <-chan struct{}
 	cacheSyncTimeout time.Duration
 
 	lifecycleOnce sync.Once
@@ -74,7 +73,7 @@ func NewData(ctx context.Context, logger log.Logger, promCl *prom.Client) (*Data
 		ctx = context.Background()
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	factory, continuity := newTrackedInformerFactory(k8sCl, informerResyncPeriod)
+	factory, continuity := newTrackedInformerFactory(runCtx, k8sCl, informerResyncPeriod)
 	d := &Data{
 		k8sCl:            k8sCl,
 		eventsCl:         eventsCl,
@@ -82,7 +81,6 @@ func NewData(ctx context.Context, logger log.Logger, promCl *prom.Client) (*Data
 		promCl:           promCl,
 		informers:        factory,
 		continuity:       continuity,
-		stopCh:           runCtx.Done(),
 		cacheSyncTimeout: informerCacheSyncTimeout,
 		ctx:              runCtx,
 		cancel:           cancel,
@@ -110,23 +108,7 @@ func (d *Data) initLifecycle() {
 		if base == nil {
 			base = context.Background()
 		}
-		ctx, cancel := context.WithCancel(base)
-		d.ctx = ctx
-		d.cancel = cancel
-		if d.stopCh != nil {
-			select {
-			case <-d.stopCh:
-				cancel()
-			default:
-				go func() {
-					select {
-					case <-d.stopCh:
-						cancel()
-					case <-ctx.Done():
-					}
-				}()
-			}
-		}
+		d.ctx, d.cancel = context.WithCancel(base)
 	})
 }
 

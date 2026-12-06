@@ -607,15 +607,15 @@ func TestPendingCambriconRequestsUseLoadedCatalog(t *testing.T) {
 			}
 			catalog := &mutableCatalog{current: &devicecatalog.Snapshot{State: devicecatalog.StateLoaded, Cambricon: tc.names}}
 			client := newResourceTestClient(pod, cpu, zero)
-			factory, continuity := newTrackedInformerFactory(client, 0)
-			stop := make(chan struct{})
-			t.Cleanup(func() { close(stop) })
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			factory, continuity := newTrackedInformerFactory(ctx, client, 0)
 			settings := &conf.Bootstrap{}
 			if tc.explicitCount {
 				settings.Scheduling = &conf.Scheduling{ResourceNames: []string{tc.names.ResourceCountName}}
 			}
 			logger := log.NewStdLogger(io.Discard)
-			repo, err := NewPodRepo(&Data{k8sCl: client, informers: factory, continuity: continuity, stopCh: stop}, logger, settings, catalog)
+			repo, err := NewPodRepo(&Data{k8sCl: client, informers: factory, continuity: continuity, ctx: ctx}, logger, settings, catalog)
 			if err != nil {
 				t.Fatal(err)
 			}
