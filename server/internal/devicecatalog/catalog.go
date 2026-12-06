@@ -74,9 +74,10 @@ type CambriconResources struct {
 // DeviceResourceNames keeps explicitly configured scheduling keys. Missing keys
 // are not filled from provider defaults: they cannot prove a node's live mapping.
 type DeviceResourceNames struct {
-	Count   string `yaml:"resourceCountName"`
-	Memory  string `yaml:"resourceMemoryName"`
-	Compute string `yaml:"resourceCoreName"`
+	Count            string `yaml:"resourceCountName"`
+	Memory           string `yaml:"resourceMemoryName"`
+	Compute          string `yaml:"resourceCoreName"`
+	MemoryPercentage string `yaml:"resourceMemoryPercentageName"`
 }
 
 // Snapshot is an immutable view of the catalog.
@@ -130,6 +131,47 @@ func (s *Snapshot) AscendCommonWords() []string {
 	}
 	sort.Strings(words)
 	return words
+}
+
+// AllResourceNames lists every exact device resource key explicitly configured
+// in a loaded catalog snapshot, in sorted order.
+func (s *Snapshot) AllResourceNames() []string {
+	if !s.Loaded() {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		if name != "" {
+			seen[name] = struct{}{}
+		}
+	}
+	for _, names := range s.ResourceNames {
+		add(names.Count)
+		add(names.Memory)
+		add(names.Compute)
+		add(names.MemoryPercentage)
+	}
+	if s.Cambricon != nil {
+		add(s.Cambricon.ResourceCountName)
+		add(s.Cambricon.ResourceMemoryName)
+		add(s.Cambricon.ResourceCoreName)
+	}
+	for _, model := range s.Ascend {
+		add(model.ResourceName)
+		add(model.ResourceMemoryName)
+		add(model.ResourceCoreName)
+	}
+	for name, ok := range s.NodeResourceNames {
+		if ok {
+			add(name)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (m AscendModel) Template(name string) (AscendTemplate, bool) {

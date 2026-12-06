@@ -639,8 +639,10 @@ test('pending scheduling drawer stays open on 200 and view toggle failure clears
     await page.route('**/api/v1/scheduling/pods/training/pending-train-0*', (route) => route.fulfill({
       json: {
         pod: {
-          uid: 'pod-pend', name: 'pending-train-0', namespace: 'training', stage: 'unschedulable', schedulerName: 'hami-scheduler',
-          condition: { status: 'False', reason: 'Unschedulable', message: 'Insufficient nvidia.com/gpu' },
+          uid: 'pod-pend', name: 'pending-train-0', namespace: 'training', stage: 'waiting', schedulerName: 'hami-scheduler',
+          reasonCodes: ['GPULinkNotFit'], reasonSource: 'hami',
+          constraints: [{ name: 'amd.com/link-bind', value: 'true' }],
+          condition: { status: 'False', reason: 'Unschedulable', message: '0/1 nodes are available: 1 1/4 GPULinkNotFit.' },
         },
         eventStatus: 'empty', events: [], eventsIncomplete: false,
       },
@@ -666,6 +668,9 @@ test('pending scheduling drawer stays open on 200 and view toggle failure clears
     await drawer.waitFor()
     await drawer.getByText('No events found. They may not have been recorded yet or may have expired.').waitFor()
     assert.equal(await drawer.isVisible(), true)
+    assert.equal(await drawer.locator('.sd-reasons li').count(), 1, 'Sole GPULinkNotFit must render a reason item with icon')
+    assert.match((await drawer.locator('.sd-reasons li').first().textContent()).trim(), /GPU interconnect link constraints are not met/)
+    await drawer.getByText('GPU link binding').waitFor()
     assert.equal(detailFetches, 1, 'Still-pending scheduling fetch must not trigger redundant workload detail refetch')
   })
 })

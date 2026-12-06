@@ -230,3 +230,79 @@ func TestExplicitProviderResourceKeysStayMissingWithoutConfiguration(t *testing.
 		t.Fatal("absent provider configuration invented")
 	}
 }
+
+func TestSnapshotAllResourceNamesReturnsExactConfiguredKeys(t *testing.T) {
+	parsed := parseFixture(t, "hami-v2.10.0.yaml")
+	snap := &Snapshot{
+		State:             StateLoaded,
+		ResourceNames:     parsed.ResourceNames,
+		Cambricon:         parsed.Cambricon,
+		Ascend:            parsed.Ascend,
+		NodeResourceNames: parsed.NodeResourceNames,
+	}
+	got := map[string]bool{}
+	for _, name := range snap.AllResourceNames() {
+		got[name] = true
+	}
+	for _, want := range []string{
+		"nvidia.com/gpu",
+		"nvidia.com/gpucores",
+		"nvidia.com/gpumem",
+		"nvidia.com/gpumem-percentage",
+		"huawei.com/Ascend910B2",
+		"huawei.com/Ascend910B2-memory",
+		"huawei.com/Ascend910B2-core",
+		"hygon.com/dcunum",
+		"hygon.com/dcumem",
+		"hygon.com/dcucores",
+		"metax-tech.com/gpu",
+		"metax-tech.com/sgpu",
+		"metax-tech.com/vmemory",
+		"metax-tech.com/vcore",
+		"cambricon.com/vmlu",
+		"cambricon.com/mlu.smlu.vmemory",
+		"cambricon.com/mlu.smlu.vcore",
+		"mthreads.com/vgpu",
+		"mthreads.com/sgpu-memory",
+		"mthreads.com/sgpu-core",
+		"amd.com/gpu",
+		"amd.com/gpumem",
+		"iluvatar.ai/MR-V100-vgpu",
+		"enflame.com/gcu",
+		"kunlunxin.com/xpu",
+		"aws.amazon.com/neuron",
+		"vastaitech.com/va",
+		"birentech.com/gpu",
+	} {
+		if !got[want] {
+			t.Errorf("AllResourceNames missing %q", want)
+		}
+	}
+	if got["nvidia.com/priority"] {
+		t.Error("AllResourceNames should not include nvidia.com/priority")
+	}
+	if got["huawei.com/Ascend910B99"] {
+		t.Error("AllResourceNames must not guess unconfigured models")
+	}
+	if unloaded := (&Snapshot{State: StateLoading, ResourceNames: parsed.ResourceNames}).AllResourceNames(); len(unloaded) != 0 {
+		t.Fatalf("unloaded snapshot returned %v", unloaded)
+	}
+	if nilSnap := (*Snapshot)(nil).AllResourceNames(); len(nilSnap) != 0 {
+		t.Fatalf("nil snapshot returned %v", nilSnap)
+	}
+
+	remoteParsed, err := Parse([]byte(`
+remotegpu:
+  resourceCountName: hami.io/remotegpu
+  resourceMemoryName: hami.io/remotegpumem
+  resourceCoreName: hami.io/ignored-undeclared
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteSnap := &Snapshot{State: StateLoaded, ResourceNames: remoteParsed.ResourceNames}
+	wantRemote := []string{"hami.io/remotegpu", "hami.io/remotegpumem"}
+	if gotRemote := remoteSnap.AllResourceNames(); !reflect.DeepEqual(gotRemote, wantRemote) {
+		t.Fatalf("remotegpu AllResourceNames = %v, want %v", gotRemote, wantRemote)
+	}
+}

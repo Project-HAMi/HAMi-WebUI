@@ -84,6 +84,8 @@ test('PR 2 workload and overview locale keys align across English and Chinese', 
   assert.match(zh.task.group.unreadyCount, /\{count\}/);
   assert.match(en.task.group.cardsCount, /\{count\}/);
   assert.match(zh.task.group.cardsCount, /\{count\}/);
+  assert.match(en.task.group.schedulingResourceNamesHint, /hami\.deviceConfig/);
+  assert.match(zh.task.group.schedulingResourceNamesHint, /hami\.deviceConfig/);
   assert.match(en.task.group.schedulingResourceNamesHint, /scheduling\.resourceNames/);
   assert.match(zh.task.group.schedulingResourceNamesHint, /scheduling\.resourceNames/);
 });

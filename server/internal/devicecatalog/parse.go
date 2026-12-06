@@ -76,6 +76,10 @@ func Parse(data []byte) (Parsed, error) {
 			VMemory  string `yaml:"resourceVMemoryName"`
 			VCompute string `yaml:"resourceVCoreName"`
 		} `yaml:"metax"`
+		RemoteGPU *struct {
+			Count  string `yaml:"resourceCountName"`
+			Memory string `yaml:"resourceMemoryName"`
+		} `yaml:"remotegpu"`
 		VNPUs     rawVNPUs         `yaml:"vnpus"`
 		Cambricon *CambriconConfig `yaml:"cambricon"`
 		Other     map[string]any   `yaml:",inline"`
@@ -94,6 +98,9 @@ func Parse(data []byte) (Parsed, error) {
 	if document.Metax != nil {
 		parsed.ResourceNames["Metax-GPU"] = DeviceResourceNames{Count: document.Metax.Count}
 		parsed.ResourceNames["Metax-SGPU"] = DeviceResourceNames{Count: document.Metax.VCount, Memory: document.Metax.VMemory, Compute: document.Metax.VCompute}
+	}
+	if document.RemoteGPU != nil {
+		parsed.ResourceNames["RemoteGPU"] = DeviceResourceNames{Count: document.RemoteGPU.Count, Memory: document.RemoteGPU.Memory}
 	}
 	for i, raw := range document.VNPUs.Configs {
 		if raw.CommonWord == "" {

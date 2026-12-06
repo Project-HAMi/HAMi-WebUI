@@ -221,7 +221,7 @@ import apiClient from '@/api/client.mjs';
 import MetricHelp from '@/components/MetricHelp.vue';
 import { deviceWording, sharedVendor } from '@/components/device-copy.mjs';
 import {
-  describeSchedulingConstraints, formatSchedulingAgo, formatSchedulingDuration, getSchedulingChecks, getSchedulingDetailError,
+  SCHEDULING_REASON_ICONS, describeSchedulingConstraints, formatSchedulingAgo, formatSchedulingDuration, getSchedulingChecks, getSchedulingDetailError,
   getSchedulingReasons, getSchedulingRequestTiles, getSchedulingSummary, schedulingIdentity, tokenizeJSON,
 } from './scheduling-display.mjs';
 import { buildWorkloadDetailLocation } from './workload-identity.mjs';
@@ -268,17 +268,9 @@ const tone = computed(() => {
   if (stage.value === 'bound') return hasAllocation.value ? 'success' : 'warning';
   return 'neutral';
 });
-const REASON_ICONS = Object.freeze({
-  memory: 'node-memory-total', hostMemory: 'node-memory-total', cpu: 'node-cpu-total',
-  core: 'vgpu-core', coreExhausted: 'vgpu-core',
-  slots: 'vgpu-card', devices: 'vgpu-card', model: 'vgpu-card', uuid: 'vgpu-card', health: 'vgpu-card', cordoned: 'vgpu-card',
-  exclusive: 'vgpu-card', numa: 'vgpu-card', mig: 'vgpu-card', customFilter: 'vgpu-card', mode: 'vgpu-card',
-  quota: 'vgpu-resource', extendedResource: 'vgpu-resource', pvc: 'vgpu-resource', pvcMissing: 'vgpu-resource', volumeAffinity: 'vgpu-resource',
-  taint: 'vgpu-node', affinity: 'vgpu-node', nodeUnschedulable: 'vgpu-node', podAffinity: 'vgpu-node', podCapacity: 'vgpu-node', hostPort: 'vgpu-node',
-});
 const reasonItems = computed(() => {
-  if (stage.value !== 'waiting' || !reasons.value.some((reason) => REASON_ICONS[reason.key])) return [];
-  return reasons.value.map((reason) => ({ ...reason, icon: REASON_ICONS[reason.key] || 'help-circle' }));
+  if (stage.value !== 'waiting' || !reasons.value.some((reason) => SCHEDULING_REASON_ICONS[reason.key])) return [];
+  return reasons.value.map((reason) => ({ ...reason, icon: SCHEDULING_REASON_ICONS[reason.key] || 'help-circle' }));
 });
 const headline = computed(() => {
   const count = reasonItems.value.length;

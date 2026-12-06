@@ -20,23 +20,57 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-const schedulingGPUIndex = "scheduling-gpu-candidate"
+const (
+	schedulingGPUIndex         = "scheduling-gpu-candidate"
+	schedulingAssignedIndexKey = "hami-assigned"
+)
 
 var defaultSchedulingResources = []string{
 	"nvidia.com/gpu", "nvidia.com/gpucores", "nvidia.com/gpumem", "nvidia.com/gpumem-percentage",
 }
 
-func schedulingResources(config *conf.Scheduling) (map[corev1.ResourceName]struct{}, error) {
-	names := config.GetResourceNames()
-	if len(names) == 0 {
-		names = defaultSchedulingResources
+var defaultSchedulingResourceMap = func() map[corev1.ResourceName]struct{} {
+	m := make(map[corev1.ResourceName]struct{}, len(defaultSchedulingResources))
+	for _, name := range defaultSchedulingResources {
+		m[corev1.ResourceName(name)] = struct{}{}
 	}
-	if len(names) > 64 {
+	return m
+}()
+
+type schedulingIndexQuery []string
+
+var defaultSchedulingIndexKeys = buildSchedulingIndexKeys(defaultSchedulingResourceMap)
+
+type resolvedSchedulingResources struct {
+	catalog   *devicecatalog.Snapshot
+	names     map[corev1.ResourceName]struct{}
+	indexKeys schedulingIndexQuery
+}
+
+func buildSchedulingIndexKeys(names map[corev1.ResourceName]struct{}) schedulingIndexQuery {
+	keys := make(schedulingIndexQuery, 0, len(names)+1)
+	keys = append(keys, schedulingAssignedIndexKey)
+	for name := range names {
+		keys = append(keys, string(name))
+	}
+	return keys
+}
+
+func isValidExtendedResourceName(name string) bool {
+	return strings.Contains(name, "/") && len(validation.IsQualifiedName(name)) == 0
+}
+
+func schedulingResources(config *conf.Scheduling) (map[corev1.ResourceName]struct{}, error) {
+	configured := config.GetResourceNames()
+	if len(configured) > 64 {
 		return nil, fmt.Errorf("scheduling.resource_names supports at most 64 resource names")
 	}
-	result := make(map[corev1.ResourceName]struct{}, len(names))
-	for _, name := range names {
-		if !strings.Contains(name, "/") || len(validation.IsQualifiedName(name)) != 0 {
+	result := make(map[corev1.ResourceName]struct{}, len(defaultSchedulingResources)+len(configured))
+	for _, name := range defaultSchedulingResources {
+		result[corev1.ResourceName(name)] = struct{}{}
+	}
+	for _, name := range configured {
+		if !isValidExtendedResourceName(name) {
 			return nil, fmt.Errorf("scheduling.resource_names contains invalid extended resource name %q", name)
 		}
 		result[corev1.ResourceName(name)] = struct{}{}
@@ -44,19 +78,94 @@ func schedulingResources(config *conf.Scheduling) (map[corev1.ResourceName]struc
 	return result, nil
 }
 
+func mergeSchedulingResources(base map[corev1.ResourceName]struct{}, snapshot *devicecatalog.Snapshot) map[corev1.ResourceName]struct{} {
+	catalogNames := snapshot.AllResourceNames()
+	result := make(map[corev1.ResourceName]struct{}, len(defaultSchedulingResources)+len(base)+len(catalogNames))
+	for _, name := range defaultSchedulingResources {
+		result[corev1.ResourceName(name)] = struct{}{}
+	}
+	for name := range base {
+		result[name] = struct{}{}
+	}
+	for _, name := range catalogNames {
+		if isValidExtendedResourceName(name) {
+			result[corev1.ResourceName(name)] = struct{}{}
+		}
+	}
+	return result
+}
+
+func (r *podRepo) deviceCatalogSnapshot() *devicecatalog.Snapshot {
+	if r == nil {
+		return nil
+	}
+	if r.factsCatalog != nil {
+		return r.factsCatalog.Snapshot()
+	}
+	return r.ascend.Snapshot()
+}
+
+func (r *podRepo) refreshSchedulingResources() {
+	if r == nil {
+		return
+	}
+	snap := r.deviceCatalogSnapshot()
+	if snap == nil || !snap.Loaded() {
+		r.resolvedScheduling.Store(nil)
+		return
+	}
+	names := mergeSchedulingResources(r.schedulingResourceNames, snap)
+	r.resolvedScheduling.Store(&resolvedSchedulingResources{
+		catalog:   snap,
+		names:     names,
+		indexKeys: buildSchedulingIndexKeys(names),
+	})
+}
+
+func (r *podRepo) schedulingResourcesSnapshot() (*devicecatalog.Snapshot, map[corev1.ResourceName]struct{}, schedulingIndexQuery) {
+	if r == nil {
+		return nil, defaultSchedulingResourceMap, defaultSchedulingIndexKeys
+	}
+	snap := r.deviceCatalogSnapshot()
+	if snap == nil || !snap.Loaded() {
+		if len(r.schedulingResourceNames) > 0 {
+			return snap, r.schedulingResourceNames, buildSchedulingIndexKeys(r.schedulingResourceNames)
+		}
+		return snap, defaultSchedulingResourceMap, defaultSchedulingIndexKeys
+	}
+	if cached := r.resolvedScheduling.Load(); cached != nil && cached.catalog == snap {
+		return snap, cached.names, cached.indexKeys
+	}
+	names := mergeSchedulingResources(r.schedulingResourceNames, snap)
+	indexKeys := buildSchedulingIndexKeys(names)
+	r.resolvedScheduling.Store(&resolvedSchedulingResources{catalog: snap, names: names, indexKeys: indexKeys})
+	return snap, names, indexKeys
+}
+
+func (r *podRepo) effectiveSchedulingResources() map[corev1.ResourceName]struct{} {
+	_, names, _ := r.schedulingResourcesSnapshot()
+	return names
+}
+
 func (r *podRepo) schedulingCandidate(pod *corev1.Pod) bool {
+	return schedulingCandidateWith(pod, r.effectiveSchedulingResources())
+}
+
+func schedulingCandidateWith(pod *corev1.Pod, resourceNames map[corev1.ResourceName]struct{}) bool {
+	if pod == nil {
+		return false
+	}
 	// Also index Pods that already hold a HAMi assignment.
 	if pod.Annotations[util.AssignedNodeAnnotations] != "" {
 		return true
 	}
 	for _, containers := range [][]corev1.Container{pod.Spec.Containers, pod.Spec.InitContainers} {
 		for _, ctr := range containers {
-			for name := range r.schedulingResourceNames {
-				if value, ok := ctr.Resources.Requests[name]; ok && value.Sign() > 0 {
-					return true
-				}
-				if value, ok := ctr.Resources.Limits[name]; ok && value.Sign() > 0 {
-					return true
+			for _, resList := range []corev1.ResourceList{ctr.Resources.Requests, ctr.Resources.Limits} {
+				for name, value := range resList {
+					if _, ok := resourceNames[name]; ok && value.Sign() > 0 {
+						return true
+					}
 				}
 			}
 		}
@@ -64,12 +173,55 @@ func (r *podRepo) schedulingCandidate(pod *corev1.Pod) bool {
 	return false
 }
 
-func (r *podRepo) schedulingIndex(obj interface{}) ([]string, error) {
-	pod, ok := obj.(*corev1.Pod)
-	if ok && r.schedulingCandidate(pod) {
-		return []string{"gpu"}, nil
+// schedulingPodIndexKeys is a pure function of pod so client-go's indexer can
+// always remove stale keys even when the active device catalog changes.
+func schedulingPodIndexKeys(pod *corev1.Pod) []string {
+	if pod == nil {
+		return nil
 	}
-	return nil, nil
+	var (
+		keys []string
+		seen map[string]struct{}
+	)
+	addKey := func(key string) {
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	if pod.Annotations[util.AssignedNodeAnnotations] != "" {
+		addKey(schedulingAssignedIndexKey)
+	}
+	for _, containers := range [][]corev1.Container{pod.Spec.Containers, pod.Spec.InitContainers} {
+		for _, ctr := range containers {
+			for _, resList := range []corev1.ResourceList{ctr.Resources.Requests, ctr.Resources.Limits} {
+				for name, value := range resList {
+					if value.Sign() > 0 && strings.Contains(string(name), "/") {
+						addKey(string(name))
+					}
+				}
+			}
+		}
+	}
+	return keys
+}
+
+// schedulingIndex serves both Pod storage (pure extended-resource keys) and
+// single-read-lock multi-key union lookups via client-go Indexer.Index using a
+// synthetic schedulingIndexQuery key list.
+func (r *podRepo) schedulingIndex(obj interface{}) ([]string, error) {
+	switch v := obj.(type) {
+	case schedulingIndexQuery:
+		return v, nil
+	case *corev1.Pod:
+		return schedulingPodIndexKeys(v), nil
+	default:
+		return nil, nil
+	}
 }
 
 func schedulingStage(pod *corev1.Pod) string {
@@ -98,11 +250,17 @@ func schedulingStage(pod *corev1.Pod) string {
 }
 
 func (r *podRepo) ListSchedulingPods(ctx context.Context) ([]*biz.SchedulingPod, error) {
-	objects, err := r.podIndexer.ByIndex(schedulingGPUIndex, "gpu")
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	snapshot, resourceNames, indexKeys := r.schedulingResourcesSnapshot()
+	// Query the union of assignment and active resource keys under a single
+	// informer read lock so a recreated same-name Pod cannot appear twice.
+	objects, err := r.podIndexer.Index(schedulingGPUIndex, indexKeys)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]*biz.SchedulingPod, 0)
+	result := make([]*biz.SchedulingPod, 0, len(objects))
 	for _, obj := range objects {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -114,7 +272,7 @@ func (r *podRepo) ListSchedulingPods(ctx context.Context) ([]*biz.SchedulingPod,
 		}
 		stage := schedulingStage(pod)
 		if pod.Spec.NodeName != "" || stage == "waiting" || stage == "gated" || stage == "unknown" {
-			result = append(result, r.schedulingPodView(pod, false))
+			result = append(result, r.schedulingPodViewWith(pod, false, snapshot, resourceNames))
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -133,7 +291,7 @@ func (r *podRepo) ListSchedulingPods(ctx context.Context) ([]*biz.SchedulingPod,
 	return result, nil
 }
 
-func (r *podRepo) checkedSchedulingPod(namespace, name, uid string) (*corev1.Pod, error) {
+func (r *podRepo) checkedSchedulingPodWith(namespace, name, uid string, resourceNames map[corev1.ResourceName]struct{}) (*corev1.Pod, error) {
 	if namespace == "" || name == "" || uid == "" {
 		return nil, kratoserrors.BadRequest("POD_IDENTITY_REQUIRED", "namespace, name and uid are required")
 	}
@@ -147,26 +305,28 @@ func (r *podRepo) checkedSchedulingPod(namespace, name, uid string) (*corev1.Pod
 	if string(pod.UID) != uid {
 		return nil, kratoserrors.Conflict("POD_RECREATED", "A different Pod now uses this name")
 	}
-	if !r.schedulingCandidate(pod) {
+	if !schedulingCandidateWith(pod, resourceNames) {
 		return nil, kratoserrors.NotFound("GPU_POD_NOT_FOUND", "The selected Pod does not request a configured GPU resource")
 	}
 	return pod, nil
 }
 
 func (r *podRepo) GetSchedulingPod(ctx context.Context, namespace, name, uid string) (*biz.SchedulingDetail, error) {
-	if _, err := r.checkedSchedulingPod(namespace, name, uid); err != nil {
+	_, initialResources, _ := r.schedulingResourcesSnapshot()
+	if _, err := r.checkedSchedulingPodWith(namespace, name, uid, initialResources); err != nil {
 		return nil, err
 	}
 	events, err := r.schedulingEvents.get(ctx, namespace, uid)
 	if err != nil {
 		return nil, err
 	}
-	// Recheck the Pod after the slow event read.
-	pod, err := r.checkedSchedulingPod(namespace, name, uid)
+	// Recheck the Pod and render its detail against one consistent catalog snapshot.
+	snapshot, resourceNames, _ := r.schedulingResourcesSnapshot()
+	pod, err := r.checkedSchedulingPodWith(namespace, name, uid, resourceNames)
 	if err != nil {
 		return nil, err
 	}
-	return &biz.SchedulingDetail{Pod: r.schedulingPod(pod), Events: events}, nil
+	return &biz.SchedulingDetail{Pod: r.schedulingPodViewWith(pod, true, snapshot, resourceNames), Events: events}, nil
 }
 
 func (r *podRepo) schedulingPod(pod *corev1.Pod) *biz.SchedulingPod {
@@ -174,6 +334,11 @@ func (r *podRepo) schedulingPod(pod *corev1.Pod) *biz.SchedulingPod {
 }
 
 func (r *podRepo) schedulingPodView(pod *corev1.Pod, detail bool) *biz.SchedulingPod {
+	snapshot, resourceNames, _ := r.schedulingResourcesSnapshot()
+	return r.schedulingPodViewWith(pod, detail, snapshot, resourceNames)
+}
+
+func (r *podRepo) schedulingPodViewWith(pod *corev1.Pod, detail bool, snapshot *devicecatalog.Snapshot, resourceNames map[corev1.ResourceName]struct{}) *biz.SchedulingPod {
 	result := &biz.SchedulingPod{
 		Name: pod.Name, Namespace: pod.Namespace, UID: string(pod.UID),
 		CreatedAt: pod.CreationTimestamp.Time, SchedulerName: pod.Spec.SchedulerName,
@@ -186,7 +351,7 @@ func (r *podRepo) schedulingPodView(pod *corev1.Pod, detail bool) *biz.Schedulin
 			result.Condition = &biz.SchedulingCondition{Status: string(condition.Status), Reason: condition.Reason,
 				Message: message, TransitionAt: condition.LastTransitionTime.Time, MessageTruncated: truncated}
 			if result.Stage == "waiting" && condition.Status == corev1.ConditionFalse {
-				result.ReasonCodes, result.ReasonSource = schedulingReasons(condition.Message, r.schedulingResourceNames)
+				result.ReasonCodes, result.ReasonSource = schedulingReasons(condition.Message, resourceNames)
 			}
 			break
 		}
@@ -200,7 +365,7 @@ func (r *podRepo) schedulingPodView(pod *corev1.Pod, detail bool) *biz.Schedulin
 		result.ReasonCodes = []string{"NoFeedback"}
 	}
 	for _, ctr := range pod.Spec.Containers {
-		if request := r.schedulingContainerRequest(ctr, "regular"); len(request.Resources) > 0 {
+		if request := schedulingContainerRequestWith(ctr, "regular", snapshot, resourceNames); len(request.Resources) > 0 {
 			request.Status, request.StatusDetail = schedulingContainerStatus(pod, ctr, "regular")
 			result.Requests = append(result.Requests, request)
 		}
@@ -210,7 +375,7 @@ func (r *podRepo) schedulingPodView(pod *corev1.Pod, detail bool) *biz.Schedulin
 		if ctr.RestartPolicy != nil && *ctr.RestartPolicy == corev1.ContainerRestartPolicyAlways {
 			kind = "sidecar"
 		}
-		if request := r.schedulingContainerRequest(ctr, kind); len(request.Resources) > 0 {
+		if request := schedulingContainerRequestWith(ctr, kind, snapshot, resourceNames); len(request.Resources) > 0 {
 			request.Status, request.StatusDetail = schedulingContainerStatus(pod, ctr, kind)
 			result.Requests = append(result.Requests, request)
 		}
@@ -262,15 +427,24 @@ func schedulingContainerStatus(pod *corev1.Pod, ctr corev1.Container, kind strin
 	return status, detail
 }
 
-func (r *podRepo) schedulingContainerRequest(ctr corev1.Container, kind string) biz.SchedulingContainerRequest {
+func schedulingContainerRequestWith(ctr corev1.Container, kind string, snapshot *devicecatalog.Snapshot, resourceNames map[corev1.ResourceName]struct{}) biz.SchedulingContainerRequest {
 	result := biz.SchedulingContainerRequest{Container: ctr.Name, ContainerKind: kind}
-	snapshot := r.ascend.Snapshot()
-	for name := range r.schedulingResourceNames {
-		quantity, ok := ctr.Resources.Requests[name]
-		if !ok {
-			quantity, ok = ctr.Resources.Limits[name]
+	var seen map[corev1.ResourceName]struct{}
+	for name, quantity := range ctr.Resources.Requests {
+		if _, ok := resourceNames[name]; !ok {
+			continue
 		}
-		if !ok {
+		if seen == nil {
+			seen = make(map[corev1.ResourceName]struct{}, len(ctr.Resources.Requests))
+		}
+		seen[name] = struct{}{}
+		result.Resources = append(result.Resources, schedulingResource(snapshot, name, quantity))
+	}
+	for name, quantity := range ctr.Resources.Limits {
+		if _, ok := resourceNames[name]; !ok {
+			continue
+		}
+		if _, dup := seen[name]; dup {
 			continue
 		}
 		result.Resources = append(result.Resources, schedulingResource(snapshot, name, quantity))
@@ -308,7 +482,7 @@ func schedulingConstraints(pod *corev1.Pod) []biz.SchedulingConstraint {
 	for key, value := range pod.Spec.NodeSelector {
 		result = append(result, biz.SchedulingConstraint{Name: "nodeSelector." + key, Value: value})
 	}
-	for _, key := range []string{"nvidia.com/use-gputype", "nvidia.com/nouse-gputype", "nvidia.com/use-gpuuuid", "nvidia.com/nouse-gpuuuid", "hami.io/node-scheduler-policy", "hami.io/gpu-scheduler-policy", "nvidia.com/numa-bind"} {
+	for _, key := range []string{"nvidia.com/use-gputype", "nvidia.com/nouse-gputype", "nvidia.com/use-gpuuuid", "nvidia.com/nouse-gpuuuid", "hami.io/node-scheduler-policy", "hami.io/gpu-scheduler-policy", "nvidia.com/numa-bind", "amd.com/link-bind"} {
 		if value := pod.Annotations[key]; value != "" {
 			result = append(result, biz.SchedulingConstraint{Name: key, Value: value})
 		}
@@ -338,7 +512,7 @@ var hamiSchedulingReasons = []string{
 	"CardInsufficientMemory", "CardInsufficientCore", "CardComputeUnitsExhausted", "CardTimeSlicingExhausted",
 	"NodeInsufficientDevice", "AllocatedCardsInsufficientRequest", "CardTypeMismatch", "CardUuidMismatch",
 	"CardNotHealth", "CardCordoned", "ExclusiveDeviceAllocateConflict", "NumaNotFit", "CardMigTopologyInfeasible", "ResourceQuotaNotFit",
-	"CardNotFoundCustomFilterRule", "ModeNotFit",
+	"CardNotFoundCustomFilterRule", "ModeNotFit", "GPULinkNotFit",
 }
 
 var schedulingToken = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]*`)

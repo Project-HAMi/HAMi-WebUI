@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"vgpu/internal/biz"
 	"vgpu/internal/conf"
@@ -43,6 +44,7 @@ type podRepo struct {
 	log                     *log.Helper
 	podIndexer              cache.Indexer
 	schedulingResourceNames map[corev1.ResourceName]struct{}
+	resolvedScheduling      atomic.Pointer[resolvedSchedulingResources]
 	schedulingEvents        *schedulingEventReader
 	ascend                  ascend.Decoder
 	allocationDialects      []provider.AllocationDialect
@@ -75,6 +77,7 @@ func NewPodRepo(data *Data, logger log.Logger, config *conf.Bootstrap, catalog d
 		schedulingEvents:        newSchedulingEventReader(eventsClient),
 		ascend:                  ascend.Decoder{Catalog: catalog, Policy: config.GetAscend().GetAnnotationlessPodMode()},
 	}
+	repo.refreshSchedulingResources()
 	if err := repo.init(catalog); err != nil {
 		return nil, err
 	}
@@ -341,6 +344,7 @@ func (r *podRepo) onCatalogChange(previous, current *devicecatalog.Snapshot) {
 	if ctx.Err() != nil {
 		return
 	}
+	r.refreshSchedulingResources()
 	var added []string
 	for _, word := range current.AscendCommonWords() {
 		if _, known := previous.AscendModel(word); !known && !strings.HasPrefix(word, "Ascend") {
@@ -1048,7 +1052,7 @@ func (r *podRepo) recognizedGPUDispatchResources() map[corev1.ResourceName]struc
 	if r != nil && r.factsCatalog != nil {
 		if snap := r.factsCatalog.Snapshot(); snap != nil && snap.Loaded() {
 			for _, names := range snap.ResourceNames {
-				for _, n := range []string{names.Count, names.Memory, names.Compute} {
+				for _, n := range []string{names.Count, names.Memory, names.Compute, names.MemoryPercentage} {
 					if n != "" {
 						out[corev1.ResourceName(n)] = struct{}{}
 					}
