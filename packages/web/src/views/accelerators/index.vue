@@ -416,60 +416,18 @@ const baseColumns = computed(() => [
 ]);
 const { eyeColumnKeys, columnOptions, visibleColumns } = useTableColumnVisibility(baseColumns);
 
-const PieRef = ref();
-
-const handlePieClick = (params, echarts) => {
-  PieRef.value = echarts;
+const handlePieClick = (params) => {
   const name = params.data.name;
   if (filters.type === name) {
-    echarts.dispatchAction({
-      type: 'downplay',
-      seriesIndex: 0,
-    });
     filters.type = undefined;
     applyFilters();
     return;
   }
 
-  echarts.dispatchAction({
-    type: 'downplay',
-    seriesIndex: 0,
-  });
-
-  echarts.dispatchAction({
-    type: 'highlight',
-    seriesIndex: 0,
-    dataIndex: params.dataIndex,
-  });
   filters.type = name;
   pruneNodeScopeByType();
   applyFilters();
 };
-
-watch(
-  () => filters.type,
-  (newVal) => {
-    if (!PieRef.value) return;
-    const data = PieRef.value.getOption().series[0].data;
-    if (newVal) {
-      PieRef.value.dispatchAction({
-        type: 'downplay',
-        seriesIndex: 0,
-      });
-
-      PieRef.value.dispatchAction({
-        type: 'highlight',
-        seriesIndex: 0,
-        dataIndex: data.findIndex((item) => item.name === newVal),
-      });
-    } else {
-      PieRef.value.dispatchAction({
-        type: 'downplay',
-        seriesIndex: 0,
-      });
-    }
-  },
-);
 
 // Summary charts cover the full physical inventory. Toolbar filters apply only to the table.
 const physicalModels = ref(null);

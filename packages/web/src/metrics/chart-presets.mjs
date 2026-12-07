@@ -5,7 +5,6 @@ import {
   normalizeRangeValues,
 } from './range-vector-state.mjs';
 import {
-  buildPieTooltipFormatter,
   buildTimeSeriesTooltipFormatter,
 } from './tooltip-html.mjs';
 import { CHART_COLORS } from './chart-colors.mjs';
@@ -117,67 +116,3 @@ export const buildTimeSeriesOptions = ({
     })),
   });
 };
-
-/** The shared shape of the donut charts: only their labels differ. */
-export const buildDonutOptions = ({
-  data = [],
-  unit = '',
-  showLabels = false,
-  labelLayout,
-} = {}) => ({
-  animation: true,
-  color: CHART_COLORS.categorical,
-  tooltip: {
-    trigger: 'item',
-    confine: true,
-    formatter: buildPieTooltipFormatter({ unit }),
-  },
-  series: [
-    {
-      type: 'pie',
-      radius: ['48%', '72%'],
-      center: ['50%', '50%'],
-      avoidLabelOverlap: showLabels,
-      itemStyle: {
-        borderRadius: 6,
-        borderColor: '#fff',
-        borderWidth: 2,
-      },
-      label: showLabels
-        ? {
-            alignTo: 'edge',
-            formatter: (params) => {
-              const suffix = unit ? ` ${unit}` : '';
-              return `{name|${params.name}}\n{cnt|${params.value}${suffix}}`;
-            },
-            minMargin: 8,
-            edgeDistance: 8,
-            lineHeight: 18,
-            rich: {
-              name: { fontSize: 12, color: '#324558', fontWeight: 500 },
-              cnt: { fontSize: 11, color: '#697886' },
-            },
-          }
-        : { show: false },
-      labelLine: showLabels
-        ? {
-            length: 12,
-            length2: 8,
-            smooth: true,
-            lineStyle: { width: 1, color: '#cbd5e1' },
-          }
-        : { show: false },
-      emphasis: {
-        scale: true,
-        scaleSize: 4,
-        itemStyle: {
-          shadowBlur: 12,
-          shadowOffsetX: 0,
-          shadowColor: 'rgba(0, 0, 0, 0.15)',
-        },
-      },
-      ...(labelLayout ? { labelLayout } : {}),
-      data,
-    },
-  ],
-});

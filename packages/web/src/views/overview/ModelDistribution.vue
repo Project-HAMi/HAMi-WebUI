@@ -1,111 +1,115 @@
 <template>
   <div
     class="model-distribution"
-    :class="{ 'model-distribution--sparse': isSparse }"
-    :role="isSparse ? 'region' : undefined"
-    :aria-label="isSparse ? labels.listLabel : undefined"
-    :aria-describedby="isSparse && partial ? coverageNoteId : undefined"
-    :tabindex="isSparse ? 0 : undefined"
+    role="region"
+    :aria-label="labels.listLabel"
   >
-    <span v-if="partial" :id="coverageNoteId" class="overview-sr-only">{{ labels.partial }}</span>
-    <div v-if="rows.length === 1" class="model-distribution__single" :aria-label="labels.listLabel">
-      <div class="model-distribution__name model-distribution__single-name">
-        <ModelName :row="rows[0]" :unknown="labels.unknown" />
-      </div>
-      <div class="model-distribution__single-values">
-        <span class="model-distribution__single-count">
-          {{ formatCount(rows[0].count) }}<span v-if="labels.unit" class="model-distribution__unit">{{ labels.unit }}</span>
-        </span>
-        <span class="model-distribution__percent" :title="partial ? labels.partial : undefined">{{ formatShare(rows[0].share) }}</span>
-      </div>
-    </div>
-    <ul
-      v-else-if="isSparse"
-      class="model-distribution__compact"
-      :class="{ 'model-distribution__compact--four': rows.length === 4 }"
-      :aria-label="labels.listLabel"
-    >
-      <li v-for="row in rows" :key="row.type === null ? 'unknown-model' : `model:${row.type}`">
-        <div class="model-distribution__compact-heading">
-          <span class="model-distribution__name">
-            <ModelName :row="row" :unknown="labels.unknown" />
-          </span>
-          <span class="model-distribution__compact-values">
-            <span class="model-distribution__number">
-              {{ formatCount(row.count) }}<span v-if="labels.unit" class="model-distribution__unit">{{ labels.unit }}</span>
-            </span>
-            <span class="model-distribution__percent" :title="partial ? labels.partial : undefined">{{ formatShare(row.share) }}</span>
-          </span>
+    <div class="model-dist__content">
+      <div class="model-dist__chart">
+        <VChart
+          ref="chartRef"
+          class="model-dist__canvas"
+          :option="donutOption"
+          :autoresize="true"
+          @click="onChartClick"
+          @mouseover="onChartMouseOver"
+          @mousemove="onChartMouseOver"
+          @mouseout="onChartMouseOut"
+          @globalout="onChartMouseOut"
+        />
+        <div class="model-dist__center">
+          <strong class="model-dist__center-main">{{ totalCardsDisplay }}</strong>
+          <span class="model-dist__center-sub" :title="labels.modelCount">{{ labels.modelCount }}</span>
         </div>
-        <span class="model-distribution__track" aria-hidden="true">
-          <span v-if="Number.isFinite(row.share)" :style="{ width: `${row.share * 100}%` }" />
-        </span>
-      </li>
-    </ul>
-    <div
-      v-else
-      class="model-distribution__scroll"
-      role="region"
-      :aria-label="labels.listLabel"
-      tabindex="0"
-    >
-      <table class="model-distribution__table">
-        <colgroup>
-          <col class="model-distribution__model-col" />
-          <col class="model-distribution__count-col" />
-          <col class="model-distribution__share-col" />
-        </colgroup>
-        <thead>
-          <tr>
-            <th scope="col">{{ labels.model }}</th>
-            <th scope="col" class="model-distribution__number">{{ labels.count }}</th>
-            <th
-              scope="col"
-              class="model-distribution__number"
-              :title="partial ? labels.partial : undefined"
-              :aria-describedby="partial ? coverageNoteId : undefined"
-            >{{ labels.share }}</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in rows" :key="row.type === null ? 'unknown-model' : `model:${row.type}`">
-            <th scope="row" class="model-distribution__name">
-              <ModelName :row="row" :unknown="labels.unknown" />
-            </th>
-            <td class="model-distribution__number">
-              {{ formatCount(row.count) }}<span v-if="labels.unit" class="model-distribution__unit">{{ labels.unit }}</span>
-            </td>
-            <td class="model-distribution__share">
-              <div class="model-distribution__share-value">
-                <span class="model-distribution__track" aria-hidden="true">
-                  <span v-if="Number.isFinite(row.share)" :style="{ width: `${row.share * 100}%` }" />
+      </div>
+
+      <div class="model-dist__side">
+        <div
+          class="model-dist__list"
+          :class="{ 'model-dist__list--dense': displayRows.length >= 5 }"
+          role="list"
+          :aria-label="labels.listLabel"
+        >
+          <div
+            v-for="row in displayRows"
+            :key="row.key"
+            role="listitem"
+            class="model-dist__item"
+          >
+            <div
+              class="model-dist__row"
+              :class="{
+                'is-link': !row.unknown,
+                'is-hovered': hoveredKey === row.key,
+                'is-dimmed': hoveredKey && hoveredKey !== row.key,
+              }"
+              @mouseenter="onRowEnter(row)"
+              @mouseleave="onRowLeave(row)"
+              @focusin="onRowEnter(row)"
+              @focusout="onRowFocusOut($event, row)"
+              @click="onRowClick($event, row)"
+            >
+              <span class="model-dist__swatch" :style="{ backgroundColor: row.color }" aria-hidden="true" />
+              <span class="model-dist__name">
+                <ModelName :row="row" :unknown="labels.unknown" />
+              </span>
+              <span class="model-dist__metrics">
+                <span class="model-dist__value">
+                  {{ formatCount(row.count) }}<span v-if="labels.unit" class="model-dist__unit">{{ labels.unit }}</span>
                 </span>
-                <span class="model-distribution__percent" :title="partial ? labels.partial : undefined">{{ formatShare(row.share) }}</span>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+                <span class="model-dist__share">
+                  {{ formatShare(row.share) }}
+                </span>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, useId } from 'vue';
-import ModelName from './ModelName.vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useRouter } from 'vue-router';
+import VChart from 'vue-echarts';
+import { buildDonutDistributionOption, syncDonutHighlight } from '@/components/donut-distribution.mjs';
+import { donutSliceColors } from '@/metrics/vendor-colors.mjs';
+import ModelName from './ModelName.vue';
 
 const props = defineProps({
   models: { type: Array, required: true },
-  partial: Boolean,
   labels: { type: Object, required: true },
 });
+
 const { locale } = useI18n();
-const coverageNoteId = useId();
-const rows = computed(() => props.models);
-// A short comparison benefits from full-width bars; denser inventories retain
-// a table with aligned quantities and a bounded scroll area.
-const isSparse = computed(() => rows.value.length > 0 && rows.value.length <= 4);
+const router = useRouter();
+const chartRef = ref(null);
+const rowHoveredKey = ref('');
+const chartHoveredKey = ref('');
+const hoveredKey = computed(() => chartHoveredKey.value || rowHoveredKey.value);
+
+const displayRows = computed(() => {
+  const items = props.models.map((row) => ({
+    ...row,
+    unknown: row.type === null,
+    key: row.type === null ? '__unknown__' : `model:${row.type}`,
+    name: row.type === null ? props.labels.unknown : row.type,
+  }));
+  const colors = donutSliceColors(items);
+  return items.map((row) => ({ ...row, color: colors.get(row.name) }));
+});
+
+watch(displayRows, (next) => {
+  if (rowHoveredKey.value && !next.some((row) => row.key === rowHoveredKey.value)) {
+    rowHoveredKey.value = '';
+  }
+  if (chartHoveredKey.value && !next.some((row) => row.key === chartHoveredKey.value)) {
+    chartHoveredKey.value = '';
+  }
+});
+
 const countFormat = computed(() => new Intl.NumberFormat(locale.value));
 // Significant digits keep a nonzero small category from displaying as 0%.
 const shareFormat = computed(() => new Intl.NumberFormat(locale.value, {
@@ -113,22 +117,182 @@ const shareFormat = computed(() => new Intl.NumberFormat(locale.value, {
   maximumSignificantDigits: 3,
 }));
 const formatCount = (value) => countFormat.value.format(value);
-const formatShare = (value) => Number.isFinite(value) ? shareFormat.value.format(value) : '—';
+const formatShare = (value) => (Number.isFinite(value) ? shareFormat.value.format(value) : '—');
+
+const totalCards = computed(() => displayRows.value.reduce((sum, row) => sum + row.count, 0));
+const totalCardsDisplay = computed(() => formatCount(totalCards.value));
+
+const donutData = computed(() =>
+  displayRows.value.map((row) => {
+    const countText = props.labels.unit
+      ? `${formatCount(row.count)} ${props.labels.unit}`
+      : formatCount(row.count);
+    return {
+      name: row.name,
+      value: row.count,
+      rowKey: row.key,
+      modelType: row.type,
+      cursor: row.unknown ? 'default' : 'pointer',
+      tooltipTitle: row.name,
+      tooltipDetail: `${countText} (${formatShare(row.share)})`,
+      itemStyle: {
+        color: row.color,
+        opacity: hoveredKey.value && hoveredKey.value !== row.key ? 0.35 : 1,
+      },
+    };
+  }),
+);
+
+const donutOption = computed(() => buildDonutDistributionOption(donutData.value));
+
+const navigateToModel = (modelType) => {
+  if (modelType === null || modelType === undefined) return;
+  router.push({ path: '/accelerators', query: { type: modelType } });
+};
+
+const onChartClick = (params) => {
+  navigateToModel(params?.data?.modelType);
+};
+
+const activeHighlightIndex = computed(() => (
+  hoveredKey.value
+    ? displayRows.value.findIndex((row) => row.key === hoveredKey.value)
+    : -1
+));
+
+const onChartMouseOver = (params) => {
+  const key = params?.data?.rowKey || '';
+  if (chartHoveredKey.value !== key) chartHoveredKey.value = key;
+};
+
+const onChartMouseOut = () => {
+  if (chartHoveredKey.value) chartHoveredKey.value = '';
+};
+
+const onRowEnter = (row) => {
+  rowHoveredKey.value = row.key;
+};
+
+const onRowLeave = (row) => {
+  if (rowHoveredKey.value === row.key) rowHoveredKey.value = '';
+};
+
+const onRowFocusOut = (event, row) => {
+  if (!event.currentTarget?.contains(event.relatedTarget)) {
+    onRowLeave(row);
+  }
+};
+
+watch(
+  [activeHighlightIndex, chartHoveredKey, donutData, chartRef],
+  () => {
+    nextTick(() => {
+      syncDonutHighlight(chartRef.value, activeHighlightIndex.value);
+    });
+  },
+  { flush: 'post' },
+);
+
+const onRowClick = (event, row) => {
+  if (row.unknown || event.target?.closest?.('a')) return;
+  navigateToModel(row.type);
+};
 </script>
 
 <style scoped lang="scss">
 .model-distribution {
   container-type: inline-size;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
+  min-height: 0;
   height: var(--model-list-height, auto);
+}
 
-  &--sparse,
-  &__scroll {
+.model-dist {
+  &__content {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 164px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    align-items: center;
+    gap: 20px;
+    width: 100%;
+  }
+
+  &__chart {
+    position: relative;
+    width: 164px;
+    height: 164px;
+    align-self: center;
+    justify-self: center;
+  }
+
+  &__canvas {
+    width: 100%;
+    height: 100%;
+  }
+
+  &__center {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 0 28px;
+    text-align: center;
+    pointer-events: none;
+  }
+
+  &__center-main {
+    max-width: 100%;
+    overflow: hidden;
+    color: #1d2b3a;
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 26px;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__center-sub {
+    max-width: 100%;
+    overflow: hidden;
+    color: #697886;
+    font-size: 11px;
+    line-height: 16px;
+    font-variant-numeric: tabular-nums;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__side {
+    display: flex;
+    flex-direction: column;
+    justify-content: safe center;
+    gap: 6px;
+    min-width: 0;
+    min-height: 0;
+    max-height: 100%;
+    align-self: stretch;
+  }
+
+  &__list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-height: 0;
+    max-height: var(--model-list-max-height, none);
+    overflow-y: auto;
     scrollbar-width: thin;
     scrollbar-color: var(--app-scrollbar-thumb, #cbd5e1) transparent;
 
     @supports selector(::-webkit-scrollbar) {
-      // Non-auto standard properties override the pixel-width scrollbar rules.
       scrollbar-width: auto;
       scrollbar-color: auto;
 
@@ -143,225 +307,200 @@ const formatShare = (value) => Number.isFinite(value) ? shareFormat.value.format
         border: 0;
         background: var(--app-scrollbar-thumb, #cbd5e1);
         border-radius: 999px;
-        box-shadow: none;
+      }
+    }
+
+    &--dense {
+      gap: 2px;
+
+      .model-dist__row {
+        padding: 5px 10px;
       }
     }
   }
 
-  &--sparse {
-    display: flex;
-    flex-direction: column;
-    justify-content: safe center;
-    overflow-y: auto;
-    border-radius: 4px;
-
-    &:focus-visible {
-      outline: 2px solid var(--td-brand-color);
-      outline-offset: -2px;
-    }
-  }
-
-  &__single {
-    flex-shrink: 0;
+  &__item {
     min-width: 0;
+  }
+
+  &__row {
+    display: grid;
+    grid-template-columns: 8px minmax(0, 1fr) auto 46px;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 6px;
     color: #324558;
-  }
-
-  &__single &__single-name {
-    padding-right: 0;
-    text-align: center;
-    font-size: 15px;
-    line-height: 22px;
-  }
-
-  &__single-values {
-    display: flex;
-    align-items: baseline;
-    justify-content: center;
-    gap: 20px;
-    margin-top: 12px;
-
-    .model-distribution__percent {
-      min-width: 0;
-    }
-  }
-
-  &__single-count {
-    color: #1d2b3a;
-    font-size: 30px;
-    line-height: 36px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-
-    .model-distribution__unit {
-      margin-left: 6px;
-      font-weight: 400;
-    }
-  }
-
-  &__compact {
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
     font-size: 13px;
     line-height: 20px;
-    color: #324558;
+    transition: background-color 140ms ease, opacity 140ms ease;
 
-    &--four { gap: 12px; }
+    &.is-link {
+      cursor: pointer;
 
-    > li {
-      min-width: 0;
+      &:hover,
+      &.is-hovered {
+        background: #f5f8fc;
+
+        :deep(a.model-name) {
+          color: var(--td-brand-color, #2563eb);
+        }
+      }
     }
 
-    .model-distribution__track {
-      display: block;
-      margin-top: 8px;
-      height: 6px;
+    &:not(.is-link):hover,
+    &:not(.is-link).is-hovered {
+      background: #f5f8fc;
     }
-  }
 
-  &__compact-heading {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 16px;
-  }
+    &:has(:focus-visible) {
+      background: #f5f8fc;
+    }
 
-  &__compact-values {
-    display: inline-flex;
-    flex-shrink: 0;
-    align-items: baseline;
-    gap: 16px;
-  }
-
-  &__scroll {
-    box-sizing: border-box;
-    height: var(--model-list-height, auto);
-    max-height: var(--model-list-max-height, 320px);
-    padding-right: 12px;
-    overflow-y: auto;
-    scrollbar-gutter: stable;
-    border-radius: 4px;
-
-    &:focus-visible {
-      outline: 2px solid var(--td-brand-color);
-      outline-offset: -2px;
+    &.is-dimmed {
+      opacity: 0.52;
     }
   }
 
-  &__table {
-    width: 100%;
-    table-layout: fixed;
-    border-collapse: collapse;
-    font-size: 13px;
-    line-height: 20px;
-    color: #324558;
-
-    :where(th, td) {
-      padding: 4px 0;
-      vertical-align: middle;
-    }
-
-    thead th {
-      position: sticky;
-      top: 0;
-      z-index: 1;
-      padding-top: 0;
-      padding-bottom: 8px;
-      background: #fff;
-      border-bottom: 1px solid #e4ebf1;
-      color: #697886;
-      font-size: 12px;
-      font-weight: 400;
-      text-align: left;
-    }
-
-    tbody tr + tr {
-      border-top: 1px solid #f0f3f6;
-    }
-
-    thead .model-distribution__number {
-      text-align: right;
-    }
+  &__swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
   }
-
-  &__count-col { width: 68px; }
-  &__share-col { width: 34%; }
 
   &__name {
-    padding-right: 12px;
-    text-align: left;
-    font-weight: 400;
-    overflow-wrap: anywhere;
-
+    display: flex;
+    align-items: center;
+    min-width: 0;
   }
 
-  &__number {
+  &__metrics {
+    display: contents;
+  }
+
+  &__value {
+    color: #1d2b3a;
+    font-size: 13px;
+    font-weight: 500;
     text-align: right;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
 
   &__unit {
-    margin-left: 4px;
+    margin-left: 3px;
     color: #697886;
     font-size: 12px;
+    font-weight: 400;
   }
 
   &__share {
-    padding-left: 20px;
-  }
-
-  &__share-value {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) max-content;
-    align-items: center;
-    gap: 10px;
-  }
-
-  &__track {
-    height: 5px;
-    overflow: hidden;
-    border-radius: 3px;
-    background: #edf1f5;
-
-    > span {
-      display: block;
-      height: 100%;
-      border-radius: inherit;
-      background: var(--td-brand-color);
-    }
-  }
-
-  &__percent {
-    min-width: 46px;
-    text-align: right;
-    white-space: nowrap;
     color: #697886;
     font-size: 12px;
+    text-align: right;
+    white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
 }
 
-@container (max-width: 420px) {
-  .model-distribution__compact-heading {
-    flex-wrap: wrap;
-    gap: 4px 12px;
+@container (max-width: 480px) {
+  .model-dist__content {
+    grid-template-columns: 136px minmax(0, 1fr);
+    gap: 12px;
   }
-  .model-distribution__compact-values {
-    margin-left: auto;
+
+  .model-dist__chart {
+    width: 136px;
+    height: 136px;
   }
-  .model-distribution__count-col { width: 54px; }
-  .model-distribution__share-col { width: 78px; }
-  .model-distribution__share { padding-left: 16px; }
-  .model-distribution__share-value {
+
+  .model-dist__center {
+    padding: 0 24px;
+  }
+
+  .model-dist__center-main {
+    font-size: 18px;
+    line-height: 22px;
+  }
+
+  .model-dist__row {
+    grid-template-columns: 8px minmax(0, 1fr) auto 42px;
+    gap: 8px;
+    padding: 6px 8px;
+  }
+
+  .model-dist__list--dense .model-dist__row {
+    padding: 5px 8px;
+  }
+}
+
+@container (max-width: 360px) {
+  .model-dist__content {
     grid-template-columns: minmax(0, 1fr);
-    gap: 4px;
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 12px;
   }
-  .model-distribution__percent { grid-row: 1; }
+
+  .model-dist__chart {
+    width: min(136px, 100%);
+    height: auto;
+    aspect-ratio: 1;
+  }
+
+  .model-dist__side {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
+@container (max-width: 300px) {
+  .model-dist__center {
+    padding: 0 16px;
+  }
+
+  .model-dist__center-main {
+    font-size: 16px;
+    line-height: 20px;
+  }
+
+  .model-dist__row {
+    grid-template-columns: 8px minmax(0, 1fr);
+    row-gap: 2px;
+    column-gap: 6px;
+    padding: 6px;
+  }
+
+  .model-dist__list--dense .model-dist__row {
+    padding: 5px 6px;
+  }
+
+  .model-dist__swatch {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .model-dist__name {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .model-dist__metrics {
+    grid-column: 2;
+    grid-row: 2;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .model-dist__value {
+    font-size: 12px;
+    text-align: left;
+  }
+
+  .model-dist__share {
+    font-size: 11px;
+  }
 }
 </style>
