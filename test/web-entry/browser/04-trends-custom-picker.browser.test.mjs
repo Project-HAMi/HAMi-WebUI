@@ -536,7 +536,7 @@ test('range warnings leave the desktop English and mobile Chinese controls and c
 
 test('calendar confirmation applies one range and canceled calendar edits keep it', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
-  await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 900 } }, async(page) => {
+  await suite.withPage({ locale: 'en-US', timezoneId: 'UTC', viewport: { width: 1280, height: 900 } }, async(page) => {
     await page.clock.install({ time: new Date('2026-10-06T12:00:00.123Z') })
     const requests = await openTrendPage(page, `${target}${deepRoute}`)
     const filter = page.locator('.trend-time-filter')

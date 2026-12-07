@@ -46,9 +46,15 @@ async function installNodeAllocationFixture(page, state) {
   page.on('request', (request) => {
     const parsed = new URL(request.url())
     const path = parsed.pathname
-    if (/\/api\/v1\/(?:devices|nodes\/[^/]+\/containers)$/.test(path)) {
+    if (/\/api\/v1\/(?:devices|device|containers|nodes\/[^/]+\/containers)$/.test(path)) {
       requests.push({
-        path: path.endsWith('/devices') ? '/devices' : '/containers',
+        path: path.endsWith('/devices')
+          ? '/devices'
+          : path.endsWith('/device')
+            ? '/device'
+            : /\/nodes\/[^/]+\/containers$/.test(path)
+              ? '/containers'
+              : '/unscoped-containers',
         query: Object.fromEntries(parsed.searchParams),
       })
     }
@@ -77,7 +83,7 @@ function assertNodeAllocationRequests(requests) {
   assert.deepEqual(requests.find(({ path }) => path === '/containers').query, { node_name: allocationNode.name })
 }
 
-test('node device allocation uses two node-scoped batches, caps initial cards at four, and avoids cluster-wide pending queries', async() => {
+test('node device allocation uses two node-scoped batches, caps initial cards at four, and avoids cluster-wide pending queries', { timeout: 45_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } }, async(page) => {
     await page.clock.install()
@@ -122,9 +128,9 @@ test('node device allocation uses two node-scoped batches, caps initial cards at
     await waitUntil(() => trendQueries.some((q) => q.scope === 'node' && q.node === allocationNode.name && q.node_uid === allocationNode.uid),
       'Node trends must scope /api/v1/telemetry/trends to the opened node')
   })
-}, { timeout: 45_000 })
+})
 
-test('node device allocation keyboard expansion and occupancy drawer preserve identity and focus', async() => {
+test('node device allocation keyboard expansion and occupancy drawer preserve identity and focus', { timeout: 30_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 800 } }, async(page) => {
     const state = nodeAllocationFixture()
@@ -227,9 +233,9 @@ test('node device allocation keyboard expansion and occupancy drawer preserve id
     await waitUntil(() => section.getByRole('button', { name: 'Show 4 more devices', exact: true }).evaluate((element) => element === document.activeElement), 'Collapsing lost the surviving expansion control focus')
     assertNodeAllocationRequests(requests)
   })
-}, { timeout: 30_000 })
+})
 
-test('node device allocation adapts between desktop two-column and narrow single-column without overflow', async() => {
+test('node device allocation adapts between desktop two-column and narrow single-column without overflow', { timeout: 30_000 }, async() => {
   const target = await suite.getTarget()
   const state = nodeAllocationFixture(4)
   Object.assign(state.devices[1], {
@@ -311,14 +317,14 @@ test('node device allocation adapts between desktop two-column and narrow single
       }
     }
   })
-}, { timeout: 30_000 })
+})
 
-test('node device allocation hides free bars on 503 holder failure and recovers on Refresh', async() => {
+test('node device allocation hides free bars on unscoped holder response and recovers on Refresh', { timeout: 30_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 900 } }, async(page) => {
     const state = nodeAllocationFixture(2)
-    state.containerStatus = 503
-    state.containerPayload = { code: 503, message: 'holder snapshot temporarily unavailable' }
+    state.containerStatus = 200
+    state.containerPayload = { code: 0, items: state.containers, total: state.containers.length }
     await installNodeAllocationFixture(page, state)
 
     await page.goto(`${target}${basePath}nodes/${allocationNode.uid}?nodeName=${allocationNode.name}`, { waitUntil: 'domcontentloaded' })
@@ -327,7 +333,7 @@ test('node device allocation hides free bars on 503 holder failure and recovers 
     const cards = section.locator('article[data-device-id]:visible')
     assert.equal(await cards.count(), 2)
     assert.equal(await cards.getByText('Allocation data unavailable', { exact: true }).count(), 2)
-    assert.equal(await cards.locator('.split-meter__track').count(), 0, '503 holder failure must not draw apparent free capacity')
+    assert.equal(await cards.locator('.split-meter__track').count(), 0, 'Unscoped holder response must not draw apparent free capacity')
     assert.equal(await cards.getByText('12 GiB', { exact: true }).count(), 2)
 
     state.containerStatus = 200
@@ -345,9 +351,9 @@ test('node device allocation hides free bars on 503 holder failure and recovers 
     await card.getByText('No allocations', { exact: true }).waitFor()
     assert.equal(await card.locator('.split-meter__track').count(), 2, 'Complete idle device must retain valid zero allocation meters')
   })
-}, { timeout: 30_000 })
+})
 
-test('node device allocation retains the same allocation display when opening device and workload details', async() => {
+test('node device allocation retains the same allocation display when opening device and workload details', { timeout: 30_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } }, async(page) => {
     const state = nodeAllocationFixture()
@@ -400,7 +406,7 @@ test('node device allocation retains the same allocation display when opening de
     assert.equal(await workloadSplit.locator('.split-row.is-current').count(), 1, 'The selected container must remain highlighted in its device allocation')
     assert.equal(await workloadSplit.locator('.split-row').count(), 2)
   })
-}, { timeout: 30_000 })
+})
 
 test('node allocation loading waits for node identity and both snapshots in either arrival order', { timeout: 45_000 }, async() => {
   const target = await suite.getTarget()

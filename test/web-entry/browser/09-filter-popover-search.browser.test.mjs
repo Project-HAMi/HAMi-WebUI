@@ -193,6 +193,8 @@ test('FilterPopover caps >100 options, scopes facets, resets search on reopen, a
     await waitUntil(() => !new URL(page.url()).searchParams.has('nodeName'))
     await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
     await waitUntil(async() => await options.count() === 101)
+    assert.deepEqual(await countOf('GPU-000'), { text: '2', title: '2 workloads' })
+    assert.deepEqual(await countOf('GPU-001'), { text: '0', title: '0 workloads' })
     assert.equal((await hint.textContent()).trim(), '50 more not shown. Keep typing to narrow the list.')
     await searchInput.fill('GPU-120')
     await waitUntil(async() => await options.count() === 1 && await hint.count() === 0)
@@ -272,6 +274,18 @@ test('accelerator filter counts wait for loaded data, preserve counts on refresh
     await filterButton.click()
     await popover.waitFor()
     await waitUntil(async() => await popover.locator('.filter-option').count() > 1)
+    const modelBadges = await popover.locator('.select-option-label').evaluateAll((labels) => Object.fromEntries(
+      labels.filter((label) => label.querySelector('.select-option-label__count'))
+        .map((label) => [
+          label.querySelector('.select-option-label__main').textContent.trim(),
+          label.querySelector('.select-option-label__count').textContent.trim(),
+        ]),
+    ))
+    assert.deepEqual(modelBadges, {
+      'NVIDIA-A100-SXM4-80GB': '1',
+      'NVIDIA-H100-SXM5-80GB': '1',
+      Ascend910B4: '1',
+    }, 'Model facet options must render their computed device counts')
     const clipped = await popover.locator('.select-option-label').evaluateAll((labels) => labels.filter((label) => {
       const main = label.querySelector('.select-option-label__main')
       const range = document.createRange()

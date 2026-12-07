@@ -102,7 +102,7 @@ export function createBrowserSuite({ proxyTimeout = '5s' } = {}) {
           logs.push(text)
           if (!settled) {
             stdoutBuffer += text
-            const match = stdoutBuffer.match(/listening address=([^\s]+)/)
+            const match = stdoutBuffer.match(/listening address=([^\s]+)[^\n]*\n/)
             if (match) {
               finish(resolve, match[1])
             }

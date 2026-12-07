@@ -273,6 +273,7 @@ async function assertTrendRefreshState(page) {
     assert.equal(slow.canvas, true, 'The previous chart disappeared during a refresh')
     assert.equal(slow.tooltip, false, 'The chart answered hover during a refresh')
     assert.equal(slow.bodyHeight, idleHeight, 'The refresh indicator changed the chart height')
+    await waitUntil(() => held.length > 0, 'The slow refresh request was not held')
     mode = 'pass'
     releaseHeld()
     await waitForIdle()
@@ -286,6 +287,7 @@ async function assertTrendRefreshState(page) {
     mode = 'fail'
     await selectRange(1)
     await waitUntil(async() => (await refreshState()).visible, 'A failing refresh never showed its indicator')
+    await waitUntil(() => held.length > 0, 'The failing refresh request was not held')
     releaseHeld()
     await waitUntil(async() => (await refreshState()).refreshError, 'A failed refresh was not reported')
     const failed = await refreshState()
@@ -469,10 +471,10 @@ async function assertTimeAxisLayout(page, context) {
   return labels.map(({ text }) => text)
 }
 
-test('ECharts runtime renders, updates and handles interaction in Chromium', async() => {
+test('ECharts runtime renders, updates and handles interaction in Chromium', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
   await assertChartRuntime(target)
-}, { timeout: 60_000 })
+})
 
 test('explicit trend refresh advances relative ranges once per page and overview blocks repeat activation while busy', { timeout: 60_000 }, async(t) => {
   const target = await suite.getTarget()

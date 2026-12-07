@@ -228,6 +228,9 @@ test('workload topology interactions expand collapsed members, jump from Members
     await page.locator('.topology-pod.is-selected', { hasText: 'guards-sts-4' }).waitFor()
 
     // 2. Members table Restarts button jumps back to Topology and selects that Pod.
+    await inspector.locator('.inspector-close').click()
+    await inspector.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.topology-pod.is-selected').count(), 0)
     await page.getByRole('button', { name: 'Members', exact: true }).click()
     await page.locator('.workload-members-table').getByRole('button', { name: '3 restarts' }).click()
     await page.locator('.topology-pod.is-selected', { hasText: 'guards-sts-4' }).waitFor()
@@ -512,6 +515,8 @@ test('workload detail handles duplicate-ID nodeUid forwarding, single-fetch redi
     await page.locator('.workload-inspector .inspector-section--split').waitFor()
     assert.equal(await page.locator('.topology-node-box', { hasText: 'node-2' }).locator('.gpu-card.is-selected').count(), 1)
     await page.goBack()
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-multi') && !url.searchParams.has('nodeUid'))
+    await page.locator('.topology-canvas .gpu-card').first().waitFor({ state: 'visible' })
     await page.locator('.workload-inspector').waitFor({ state: 'detached' })
     assert.equal(await page.evaluate(() => window.__sameWorkloadDetailInstance), 'ptj-multi-spa')
     assert.equal(await page.locator('.gpu-card.is-selected').count(), 0)
@@ -523,6 +528,7 @@ test('workload detail handles duplicate-ID nodeUid forwarding, single-fetch redi
     assert.ok(await page.locator('.topology-canvas .is-dimmed').count() > 0)
     dropSelectedPod = true
     await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await page.locator('.topology-pod', { hasText: 'svc-a-keep' }).waitFor({ state: 'visible' })
     await waitUntil(async() => await page.locator('.topology-pod', { hasText: 'svc-a-drop' }).count() === 0)
     assert.equal(await page.locator('.topology-canvas .is-dimmed').count(), 0)
     assert.equal(await page.locator('.workload-inspector').count(), 0)
@@ -846,6 +852,7 @@ test('heterogeneous container detail guards in-flight/404/wrong-node/409 links, 
       await waitUntil(() => dupContainerQueries.some((q) => !q.nodeUid && q.nodeName === delayedNodeName))
       const wrongNodeSplit = page.locator('.workload-split .device-split[aria-busy="false"]').filter({ hasText: wrongNodeId })
       await wrongNodeSplit.waitFor()
+      await wrongNodeSplit.locator('.split-row.is-current').waitFor({ state: 'visible' })
       assert.equal(await wrongNodeSplit.locator('a.device-split__uuid').count(), 0)
       assert.doesNotMatch(await wrongNodeSplit.textContent(), /64 GiB|HCU-WRONG-NODE/)
       gateLagNodes.release()

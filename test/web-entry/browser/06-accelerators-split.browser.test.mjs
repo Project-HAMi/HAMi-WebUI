@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 
 import { createBrowserSuite } from './support/harness.mjs'
 import { makeContainerRecord, makePhysicalInventory } from './support/fixtures.mjs'
@@ -18,7 +17,7 @@ import {
 
 const suite = createBrowserSuite()
 
-test('GPU resource cards stay compact across desktop, narrow, MIG, and bilingual cold-load states', async() => {
+test('GPU resource cards stay compact across desktop, narrow, MIG, and bilingual cold-load states', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } }, async(page) => {
     let deviceMode = 'hami-core'
@@ -145,9 +144,9 @@ test('GPU resource cards stay compact across desktop, narrow, MIG, and bilingual
     await page.locator('.resource-card-footer-metric').filter({ hasText: '2048.8 GiB' }).waitFor()
     await assertLayout('en, mig, 1024px, expanded')
   })
-}, { timeout: 60_000 })
+})
 
-test('device holders show shared meters, MIG diagram, and workload detail highlight without cluster-wide pending queries', async() => {
+test('device holders show shared meters, MIG diagram, and workload detail highlight without cluster-wide pending queries', { timeout: 45_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } }, async(page) => {
     let schedulingRequests = 0
@@ -206,7 +205,7 @@ test('device holders show shared meters, MIG diagram, and workload detail highli
     assert.equal(await workloadSplit.locator('.split-row.is-current').count(), 1)
     assert.equal(schedulingRequests, 0, 'GPU detail must not fetch cluster-wide pending pods')
   })
-}, { timeout: 45_000 })
+})
 
 test('accelerators restore page and node filters from the URL when the data arrives late', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
@@ -304,12 +303,19 @@ test('accelerator detail preserves nodeUid across duplicate-ID navigation and sc
     const telemetryIdA = Buffer.from('DCU\0node-a\0DCU-3').toString('base64url')
     const telemetryIdB = Buffer.from('DCU\0node-b\0DCU-3').toString('base64url')
     const gateNodeA = createGate()
+    const settledRequests = new Set()
+    let nodeARequest = null
+    page.on('requestfinished', (request) => settledRequests.add(request))
+    page.on('requestfailed', (request) => settledRequests.add(request))
 
     await page.route('**/api/v1/device?**', async(route) => {
       const params = new URL(route.request().url()).searchParams
       const nodeUid = params.get('node_uid') || ''
       seenDevices.push({ id: params.get('id'), nodeUid })
-      if (nodeUid === 'node-a') await gateNodeA.promise
+      if (nodeUid === 'node-a') {
+        nodeARequest = route.request()
+        await gateNodeA.promise
+      }
       return route.fulfill({ json: {
         uuid: 'DCU-3',
         type: 'DCU',
@@ -364,9 +370,9 @@ test('accelerator detail preserves nodeUid across duplicate-ID navigation and sc
       await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
       await page.locator('.device-facts').getByText('worker-b', { exact: true }).waitFor()
       gateNodeA.release()
-      await delay(100)
+      await waitUntil(() => nodeARequest && settledRequests.has(nodeARequest), 'Stale node-a device request did not settle')
       await page.locator('.device-facts').getByText('worker-b', { exact: true }).waitFor()
-      await waitUntil(() => seenContainers.some((item) => item.nodeUid === 'node-b'), 'Containers query did not scope to node-b')
+      await waitUntil(() => seenContainers.some((item) => item.deviceId === 'DCU-3' && item.nodeUid === 'node-b'), 'Containers query did not scope to DCU-3 on node-b')
       await waitUntil(() => seenTrends.some((item) => item.deviceId === telemetryIdB && item.nodeUid === 'node-b'), 'Trends query did not use node-b telemetryDeviceId')
       assert.ok(!seenTrends.some((item) => item.deviceId === telemetryIdA), 'Stale node-a trends query ran under node-b route')
     } finally {

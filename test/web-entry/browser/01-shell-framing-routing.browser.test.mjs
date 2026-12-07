@@ -159,7 +159,7 @@ async function assertFrameBlocked(parentURL, targetOrigin) {
   })
 }
 
-test('runtime base path and framing policy work in Chromium', async(t) => {
+test('runtime base path and framing policy work in Chromium', { timeout: 120_000 }, async(t) => {
   await t.test('unset policy preserves cross-origin embedding', async() => {
     const target = await suite.getTarget()
     const parent = await startParent({ iframeURL: `${target}${deepRoute}` })
@@ -228,9 +228,9 @@ test('runtime base path and framing policy work in Chromium', async(t) => {
       await suite.closeServer(allowedParentServer)
     }
   })
-}, { timeout: 120_000 })
+})
 
-test('unknown routes render a local, responsive HAMi page', async(t) => {
+test('unknown routes render a local, responsive HAMi page', { timeout: 60_000 }, async(t) => {
   const target = await suite.getTarget()
   const unknownRoute = `${basePath}missing/reports/does-not-exist?source=browser#summary`
 
@@ -282,7 +282,7 @@ test('unknown routes render a local, responsive HAMi page', async(t) => {
       await frame.locator('.home-page-title').waitFor()
     })
   })
-}, { timeout: 60_000 })
+})
 
 test('About dialog layers Escape over tooltips and keeps overflowing vendor tabs keyboard-accessible', async() => {
   const target = await suite.getTarget()
@@ -321,7 +321,7 @@ test('About dialog layers Escape over tooltips and keeps overflowing vendor tabs
   })
 })
 
-test('browser language boots English without Chinese leaks and runtime switching updates TDesign services', async() => {
+test('browser language boots English without Chinese leaks and runtime switching updates TDesign services', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US' }, async(page) => {
     await page.goto(`${target}${basePath}overview`, { waitUntil: 'domcontentloaded' })
@@ -349,9 +349,9 @@ test('browser language boots English without Chinese leaks and runtime switching
     await page.locator('html[lang="en"]').waitFor()
     assert.equal(await englishButton.getAttribute('aria-pressed'), 'true')
   })
-}, { timeout: 60_000 })
+})
 
-test('legacy base+query redirect and scope=physical bookmark resolve cleanly in the browser', async() => {
+test('legacy base+query redirect and scope=physical bookmark resolve cleanly in the browser', { timeout: 30_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US' }, async(page) => {
     await page.goto(`${target}${basePath}admin/vgpu/node/admin?schedulingEligibility=unschedulable`, { waitUntil: 'domcontentloaded' })
@@ -365,7 +365,7 @@ test('legacy base+query redirect and scope=physical bookmark resolve cleanly in 
     await page.goBack({ waitUntil: 'domcontentloaded' })
     await page.waitForURL((url) => url.pathname === `${basePath}nodes`)
   })
-}, { timeout: 30_000 })
+})
 
 test('router recovers once from transient chunk 404 during rolling upgrade and avoids reload loops', async() => {
   const target = await suite.getTarget()

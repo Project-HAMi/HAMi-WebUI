@@ -25,7 +25,7 @@ import {
 
 const suite = createBrowserSuite()
 
-test('dense identity views keep long-image tooltips, narrow +1 focus/Escape, and responsive node icons readable', async() => {
+test('dense identity views keep long-image tooltips, narrow +1 focus/Escape, and responsive node icons readable', { timeout: 45_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 900 } }, async(page) => {
     const assertIconGeometry = async(selector, outerSize) => {
@@ -76,7 +76,7 @@ test('dense identity views keep long-image tooltips, narrow +1 focus/Escape, and
     await assertIconGeometry('.resource-card-icon', [40, 40])
     await assertNoHorizontalOverflow(page)
   })
-}, { timeout: 45_000 })
+})
 
 test('compact Top5 switches work via keyboard without refetching and stay anchored across Abnormal table filtering', { timeout: 45_000 }, async() => {
   const target = await suite.getTarget()
@@ -259,7 +259,7 @@ test('detail loading shells follow page layout, 1280px skeleton parity, and read
   }
 })
 
-test('detail pages expose truthful asynchronous resource states', async(t) => {
+test('detail pages expose truthful asynchronous resource states', { timeout: 60_000 }, async(t) => {
   const target = await suite.getTarget()
 
   await t.test('delayed card detail shows busy skeleton with zero trends before resolve', async() => {
@@ -338,7 +338,7 @@ test('detail pages expose truthful asynchronous resource states', async(t) => {
       }
     })
   })
-}, { timeout: 60_000 })
+})
 
 test('list loading tables reuse fixed column geometry at 1440/600 and retain rows during refresh', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()

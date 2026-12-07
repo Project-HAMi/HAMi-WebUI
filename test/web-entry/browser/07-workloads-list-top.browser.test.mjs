@@ -41,7 +41,7 @@ function pendingWorkloadFixture(pod) {
   }
 }
 
-test('workload rankings stay anchored, lazy-load Compute Top5, keep same-status no-op, and expose +1 node keyboard access', async() => {
+test('workload rankings stay anchored, lazy-load Compute Top5, keep same-status no-op, and expose +1 node keyboard access', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
     await page.clock.install()
@@ -154,14 +154,13 @@ test('workload rankings stay anchored, lazy-load Compute Top5, keep same-status 
     await page.keyboard.press('Enter')
     await page.waitForURL((url) => url.pathname.endsWith('/workloads/wl-production'))
   })
-}, { timeout: 60_000 })
+})
 
-test('workload list exposes deterministic loading, empty, error and refresh states', async() => {
+test('workload list exposes deterministic loading, empty, error and refresh states', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', reducedMotion: 'no-preference' }, async(page) => {
     const responses = []
     let receivedRequests = 0
-    let completedRequests = 0
 
     const enqueue = (handler) => responses.push(handler)
     const fulfill = (route, items, status = 200) => fulfillWorkloadFixture(route, status === 200
@@ -176,7 +175,6 @@ test('workload list exposes deterministic loading, empty, error and refresh stat
       assert.ok(handler, 'Workload list issued an unexpected request')
       receivedRequests += 1
       await handler(route)
-      completedRequests += 1
     })
 
     const initialGate = createGate()
@@ -238,7 +236,12 @@ test('workload list exposes deterministic loading, empty, error and refresh stat
       await assertTablePosition()
 
       const slowRefreshGate = createGate()
+      const settledRequests = new Set()
+      let staleRefreshRequest = null
+      page.on('requestfinished', (request) => settledRequests.add(request))
+      page.on('requestfailed', (request) => settledRequests.add(request))
       enqueue(async(route) => {
+        staleRefreshRequest = route.request()
         await slowRefreshGate.promise
         await fulfill(route, [workload('stale-worker')])
       })
@@ -250,9 +253,8 @@ test('workload list exposes deterministic loading, empty, error and refresh stat
       await refreshButton.click()
       await page.locator('.workload-table .ellipsis-text').filter({ hasText: 'newest-worker' }).waitFor()
 
-      const completedBeforeSlowRelease = completedRequests
       slowRefreshGate.release()
-      await waitUntil(() => completedRequests === completedBeforeSlowRelease + 1)
+      await waitUntil(() => staleRefreshRequest && settledRequests.has(staleRefreshRequest), 'Stale refresh request did not settle')
       assert.equal(await page.locator('.workload-table .ellipsis-text').filter({ hasText: 'newest-worker' }).count(), 1)
       assert.equal(await page.locator('.workload-table .ellipsis-text').filter({ hasText: 'stale-worker' }).count(), 0)
       assert.equal(responses.length, 0)
@@ -260,9 +262,9 @@ test('workload list exposes deterministic loading, empty, error and refresh stat
       initialGate.release()
     }
   })
-}, { timeout: 60_000 })
+})
 
-test('workload status tabs filter containers, preserve URL across Back, dismiss help via Escape, and strip closed bookmark', async() => {
+test('workload status tabs filter containers, preserve URL across Back, dismiss help via Escape, and strip closed bookmark', { timeout: 45_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US' }, async(page) => {
     const workloads = [
@@ -307,8 +309,10 @@ test('workload status tabs filter containers, preserve URL across Back, dismiss 
 
     // Status tab filter updates URL and survives detail navigation + goBack; same-selection click stays no-op.
     const statusTabs = page.getByRole('group', { name: 'Status', exact: true })
+    const countBeforeSelect = requestedStatuses.length
     await statusTabs.getByRole('button', { name: /^Running/ }).click()
     await waitUntil(() => new URL(page.url()).searchParams.get('status') === 'success')
+    await waitUntil(() => requestedStatuses.slice(countBeforeSelect).includes('success'), 'Running filter must request success rows')
     const countAfterSelect = requestedStatuses.length
     await statusTabs.getByRole('button', { name: /^Running/ }).click()
     await delay(60)
@@ -320,9 +324,9 @@ test('workload status tabs filter containers, preserve URL across Back, dismiss 
     await waitUntil(async() => await statusTabs.getByRole('button', { name: /^Running/ }).getAttribute('aria-pressed') === 'true', 'Returning from detail reset the status tab')
     await waitUntil(async() => await page.locator('.workload-table .workload-status').count() === 1)
   })
-}, { timeout: 45_000 })
+})
 
-test('one workload table combines pending requests and allocations with shared filters, pagination, and scheduling drawer', async() => {
+test('one workload table combines pending requests and allocations with shared filters, pagination, and scheduling drawer', { timeout: 60_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
     const makePendingPod = (index) => ({
@@ -408,6 +412,8 @@ test('one workload table combines pending requests and allocations with shared f
       await waitUntil(() => listQueries.at(-1)?.filters?.status === 'pending' && listQueries.at(-1)?.page === 1)
       await table.getByRole('link', { name: 'already-bound / main', exact: true }).waitFor({ state: 'hidden' })
       assert.equal(detailRequests, 0, 'Filtering must not read Events')
+      await statusTabs.getByRole('button', { name: 'All', exact: true }).click()
+      await table.getByRole('link', { name: 'already-bound / main', exact: true }).waitFor()
 
       // Pending diagnosis drawer: 403 notice, Esc tooltip before drawer, bound replacement, plain-text evidence, 409 & 404 transitions.
       await pendingEntry.click()
@@ -428,6 +434,8 @@ test('one workload table combines pending requests and allocations with shared f
       await dialog.getByRole('button', { name: 'Refresh scheduling information', exact: true }).click()
       await dialog.locator('.scheduling-summary[data-scheduling-stage="bound"]').waitFor()
       await dialog.getByRole('link', { name: 'View workload details for main', exact: true }).waitFor()
+      await table.getByRole('link', { name: 'pending-00 / main', exact: true }).waitFor()
+      assert.equal(await pendingEntry.count(), 0, 'Bound refresh must replace the pending diagnosis button in the table')
       await dialog.locator('summary').filter({ hasText: 'Original scheduling records' }).click()
       await dialog.getByText('Historical CardInsufficientMemory <b>literal evidence</b>', { exact: true }).waitFor()
       assert.equal(await dialog.locator('pre b').count(), 0, 'Original messages must remain plain text')
@@ -446,9 +454,9 @@ test('one workload table combines pending requests and allocations with shared f
       firstDetail.release()
     }
   })
-}, { timeout: 60_000 })
+})
 
-test('closing a scheduling diagnosis prevents its delayed response from replacing another Pod', async() => {
+test('closing a scheduling diagnosis prevents its delayed response from replacing another Pod', { timeout: 30_000 }, async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US' }, async(page) => {
     const pods = ['first', 'second'].map((name, index) => ({
@@ -458,11 +466,18 @@ test('closing a scheduling diagnosis prevents its delayed response from replacin
     }))
     const delayed = createGate()
     const requested = []
+    const settledRequests = new Set()
+    let firstPodRequest = null
+    page.on('requestfinished', (request) => settledRequests.add(request))
+    page.on('requestfailed', (request) => settledRequests.add(request))
     await page.route(workloadListPattern, (route) => fulfillWorkloadFixture(route, { items: pods.map(pendingWorkloadFixture) }))
     await page.route('**/api/v1/scheduling/pods/*/*?*', async(route) => {
       const uid = new URL(route.request().url()).searchParams.get('uid')
       requested.push(uid)
-      if (uid === pods[0].uid) await delayed.promise
+      if (uid === pods[0].uid) {
+        firstPodRequest = route.request()
+        await delayed.promise
+      }
       await route.fulfill({ contentType: 'application/json', body: JSON.stringify({
         pod: pods.find((pod) => pod.uid === uid), events: [], eventStatus: 'empty',
       }) })
@@ -483,7 +498,7 @@ test('closing a scheduling diagnosis prevents its delayed response from replacin
       await dialog.getByRole('heading', { name: 'second', exact: true }).waitFor()
       await dialog.getByText('No events found. They may not have been recorded yet or may have expired.', { exact: true }).waitFor()
       delayed.release()
-      await delay(100)
+      await waitUntil(() => firstPodRequest && settledRequests.has(firstPodRequest), 'Cancelled first Pod scheduling request did not settle')
       assert.match(await dialog.locator('.scheduling-summary').innerText(), /Node selection or affinity/)
       assert.doesNotMatch(await dialog.locator('.scheduling-summary').innerText(), /Insufficient allocatable GPU memory/)
       assert.equal(await page.locator('.t-notification').count(), 0)
@@ -492,7 +507,7 @@ test('closing a scheduling diagnosis prevents its delayed response from replacin
       delayed.release()
     }
   })
-}, { timeout: 30_000 })
+})
 
 test('scheduling loading preserves its snapshot and refresh record position', { timeout: 45_000 }, async() => {
   const target = await suite.getTarget()
@@ -560,7 +575,14 @@ test('workload keywords search after a pause, at once on Enter or clear, and not
     await waitUntil(async() => await search.inputValue() === 'TEAM-A' && await tableRows.count() === 1)
     await waitUntil(() => new URL(page.url()).searchParams.get('q') === 'TEAM-A' && !new URL(page.url()).searchParams.has('name'))
 
+    // Ordinary debounced typing searches once after pause without pressing Enter.
     let count = queries.length
+    await search.fill('infer')
+    await page.clock.runFor(450)
+    await waitUntil(async() => keywords().at(-1) === 'infer' && await tableRows.count() === 1)
+    assert.equal(queries.length, count + 1, 'Ordinary typing must search once after debounce')
+
+    count = queries.length
     await search.fill('worker')
     await search.press('Enter')
     await waitUntil(() => keywords().at(-1) === 'worker')

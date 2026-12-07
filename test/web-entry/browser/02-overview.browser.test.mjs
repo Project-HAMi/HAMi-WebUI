@@ -68,7 +68,7 @@ test('overview details fetch verified device links on demand and keep missing re
       utilizationRatio: 0, memoryUsageRatio: i === 0 ? null : 0.5,
     }))
     await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({ json: makePhysicalInventory([node], devices) }))
-    await page.route('**/api/v1/devices', (route) => {
+    await page.route((url) => url.pathname.endsWith('/api/v1/devices'), (route) => {
       lists++
       return route.fulfill({ json: { list: devices.map((d) => ({
         nodeName: node.name, nodeUid: node.uid, uuid: d.deviceId, vendor: d.provider,
@@ -363,8 +363,9 @@ test('overview loading regions keep page containers while data arrives', { timeo
         ready.push({ width, ...await measure() })
         if (width === 1280) await captureTrendScreenshot(page, 'ready-overview-en-US-1280')
       }
-      assert.ok(ready.every((state) => state.chart.every((height) => height === 250)))
+      assert.ok(ready.every((state) => state.chart.length > 0 && state.chart.every((height) => height === 250)))
       for (const [index, state] of ready.entries()) {
+        assert.deepEqual(state.chart, pending[index].chart, 'Charts must reserve their height while loading')
         assert.equal(state.resources, pending[index].resources, 'Resource tabs must reserve their height while loading')
       }
     } finally {
@@ -402,6 +403,7 @@ test('overview gauges share the initial trend time and advance together on a vis
       page.goto(target + deepRoute, { waitUntil: 'domcontentloaded' }),
     ])
     await page.locator('.home-bottom-trend-row .echarts canvas').first().waitFor()
+    await waitUntil(async() => await page.locator('[role="tab"][aria-busy="true"]').count() === 0, 'Initial resource snapshots did not settle before polling clock advance')
     assertInventoryRounds(1)
     await waitUntil(() => trendRequests.length === 1, 'Missing initial overview telemetry trends')
     const firstEnd = trendRequests[0].range.end
