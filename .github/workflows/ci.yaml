@@ -25,6 +25,7 @@ jobs:
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          predicate-quantifier: 'some-with-excludes'
           filters: |
             unified:
               - 'brand/svg/**'
@@ -32,9 +33,10 @@ jobs:
               - '.dockerignore'
               - '.github/workflows/ci.yaml'
               - 'Dockerfile'
-              - 'Makefile'
               - 'package.json'
               - 'packages/web/**'
+              - '!packages/web/**/*.test.*'
+              - '!packages/web/test/**'
               - 'patches/**'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
@@ -54,14 +56,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          image: tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-          platforms: arm64
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Start pinned Kubernetes API in background
+        shell: bash
+        run: bash test/unified-image/kind-smoke.sh start
 
       - name: Build application image (amd64)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -73,39 +73,9 @@ jobs:
           tags: hami-webui:unified-runtime-smoke-amd64
           cache-from: type=gha,scope=unified-development
 
-      - name: Build application image (arm64)
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: unified
-          platforms: linux/arm64
-          load: true
-          tags: hami-webui:unified-runtime-smoke-arm64
-          cache-from: type=gha,scope=unified-development
-
-      - name: Start pinned Kubernetes API
+      - name: Wait for pinned Kubernetes API
         shell: bash
-        run: |
-          set -euo pipefail
-          kind_version=v0.27.0
-          kind_sha256=a6875aaea358acf0ac07786b1a6755d08fd640f4c79b7a2e46681cc13f49a04b
-          kind_bin="${RUNNER_TEMP}/bin/kind"
-          mkdir -p "$(dirname "${kind_bin}")"
-          curl --fail --silent --show-error --location \
-            "https://github.com/kubernetes-sigs/kind/releases/download/${kind_version}/kind-linux-amd64" \
-            --output "${kind_bin}"
-          echo "${kind_sha256}  ${kind_bin}" | sha256sum --check
-          chmod 0755 "${kind_bin}"
-          dirname "${kind_bin}" >>"${GITHUB_PATH}"
-
-          "${kind_bin}" create cluster \
-            --name hami-webui-unified-smoke \
-            --image kindest/node:v1.30.10@sha256:4de75d0e82481ea846c0ed1de86328d821c1e6a6a91ac37bf804e5313670e507 \
-            --wait 120s
-          "${kind_bin}" get kubeconfig \
-            --name hami-webui-unified-smoke \
-            --internal >"${RUNNER_TEMP}/hami-webui-unified-smoke.kubeconfig"
-          chmod 0600 "${RUNNER_TEMP}/hami-webui-unified-smoke.kubeconfig"
+        run: bash test/unified-image/kind-smoke.sh wait
 
       - name: Test amd64 runtime
         run: |
@@ -115,21 +85,10 @@ jobs:
             kind \
             "${RUNNER_TEMP}/hami-webui-unified-smoke.kubeconfig"
 
-      - name: Test arm64 runtime
-        run: |
-          test/unified-image/runtime-smoke.sh \
-            hami-webui:unified-runtime-smoke-arm64 \
-            linux/arm64 \
-            kind \
-            "${RUNNER_TEMP}/hami-webui-unified-smoke.kubeconfig"
-
       - name: Delete smoke cluster
         if: always()
         shell: bash
-        run: |
-          if [[ -x "${RUNNER_TEMP}/bin/kind" ]]; then
-            "${RUNNER_TEMP}/bin/kind" delete cluster --name hami-webui-unified-smoke
-          fi
+        run: bash test/unified-image/kind-smoke.sh delete
 
   pr-images-required:
     name: pr-images-required
@@ -165,8 +124,47 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Start pinned Kubernetes API in background
+        shell: bash
+        run: bash test/unified-image/kind-smoke.sh start
+
+      - name: Build application image for arm64 runtime smoke
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: unified
+          platforms: linux/arm64
+          load: true
+          build-args: |
+            VERSION=main
+            COMMIT=${{ github.sha }}
+          tags: hami-webui:main-runtime-smoke-arm64
+          cache-from: type=gha,scope=unified-development
+
+      - name: Wait for pinned Kubernetes API
+        shell: bash
+        run: bash test/unified-image/kind-smoke.sh wait
+
+      - name: Test arm64 runtime before publishing
+        run: |
+          test/unified-image/runtime-smoke.sh \
+            hami-webui:main-runtime-smoke-arm64 \
+            linux/arm64 \
+            kind \
+            "${RUNNER_TEMP}/hami-webui-unified-smoke.kubeconfig"
+
+      - name: Delete smoke cluster before push
+        shell: bash
+        run: bash test/unified-image/kind-smoke.sh delete
 
       - name: Log in to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -199,3 +197,8 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha,scope=unified-development
           cache-to: type=gha,mode=max,scope=unified-development
+
+      - name: Ensure smoke cluster cleanup on failure
+        if: failure() || cancelled()
+        shell: bash
+        run: bash test/unified-image/kind-smoke.sh delete

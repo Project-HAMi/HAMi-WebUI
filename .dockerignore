@@ -44,10 +44,12 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 
-# Test files
+# Test files (keep *_test.go so Dockerfile `go mod tidy -diff` sees test module requirements)
 test
+packages/web/test
 *.spec.ts
 *.test.ts
+**/*.test.mjs
 jest.config.*
 .eslintrc.*
 .prettierrc.*
