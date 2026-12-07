@@ -35,7 +35,9 @@ jobs:
               - 'Dockerfile'
               - 'package.json'
               - 'packages/web/**'
-              - '!packages/web/**/*.test.*'
+              - '!packages/web/**/*.test.mjs'
+              - '!packages/web/**/*.test.js'
+              - '!packages/web/**/*.test.ts'
               - '!packages/web/test/**'
               - 'patches/**'
               - 'pnpm-lock.yaml'
@@ -133,39 +135,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Start pinned Kubernetes API in background
-        shell: bash
-        run: bash test/unified-image/kind-smoke.sh start
-
-      - name: Build application image for arm64 runtime smoke
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: unified
-          platforms: linux/arm64
-          load: true
-          build-args: |
-            VERSION=main
-            COMMIT=${{ github.sha }}
-          tags: hami-webui:main-runtime-smoke-arm64
-          cache-from: type=gha,scope=unified-development
-
-      - name: Wait for pinned Kubernetes API
-        shell: bash
-        run: bash test/unified-image/kind-smoke.sh wait
-
-      - name: Test arm64 runtime before publishing
-        run: |
-          test/unified-image/runtime-smoke.sh \
-            hami-webui:main-runtime-smoke-arm64 \
-            linux/arm64 \
-            kind \
-            "${RUNNER_TEMP}/hami-webui-unified-smoke.kubeconfig"
-
-      - name: Delete smoke cluster before push
-        shell: bash
-        run: bash test/unified-image/kind-smoke.sh delete
-
       - name: Log in to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -179,26 +148,84 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push development image
+      - name: Start pinned Kubernetes API in background
+        shell: bash
+        run: bash test/unified-image/kind-smoke.sh start
+
+      - name: Build and push candidate development image by digest
+        id: build-candidate
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: unified
           platforms: linux/amd64,linux/arm64
-          push: true
+          outputs: |
+            type=image,"name=projecthami/hami-webui,ghcr.io/project-hami/hami-webui",push-by-digest=true,name-canonical=true,push=true
           build-args: |
             VERSION=main
             COMMIT=${{ github.sha }}
-          tags: |
-            projecthami/hami-webui:main
-            ghcr.io/project-hami/hami-webui:main
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha,scope=unified-development
           cache-to: type=gha,mode=max,scope=unified-development
 
-      - name: Ensure smoke cluster cleanup on failure
-        if: failure() || cancelled()
+      - name: Wait for pinned Kubernetes API
+        shell: bash
+        run: bash test/unified-image/kind-smoke.sh wait
+
+      - name: Test exact candidate arm64 digest runtime before publishing
+        env:
+          CANDIDATE_DIGEST: ${{ steps.build-candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${CANDIDATE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "unexpected candidate digest: ${CANDIDATE_DIGEST}" >&2
+            exit 1
+          }
+          ghcr_index="ghcr.io/project-hami/hami-webui@${CANDIDATE_DIGEST}"
+          dockerhub_index="projecthami/hami-webui@${CANDIDATE_DIGEST}"
+          for index_ref in "${ghcr_index}" "${dockerhub_index}"; do
+            observed=$(docker buildx imagetools inspect "${index_ref}" --raw | sha256sum | awk '{print "sha256:" $1}')
+            [[ "${observed}" == "${CANDIDATE_DIGEST}" ]] || {
+              echo "candidate index digest mismatch for ${index_ref}: expected ${CANDIDATE_DIGEST}, got ${observed}" >&2
+              exit 1
+            }
+          done
+          arm64_digest=$(docker buildx imagetools inspect "${ghcr_index}" \
+            --format '{{range .Manifest.Manifests}}{{if and (eq .Platform.OS "linux") (eq .Platform.Architecture "arm64")}}{{.Digest}}{{end}}{{end}}')
+          [[ "${arm64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "failed to resolve linux/arm64 child digest from ${ghcr_index}: ${arm64_digest}" >&2
+            exit 1
+          }
+          arm64_ref="ghcr.io/project-hami/hami-webui@${arm64_digest}"
+          docker pull --platform linux/arm64 "${arm64_ref}"
+          test/unified-image/runtime-smoke.sh \
+            "${arm64_ref}" \
+            linux/arm64 \
+            kind \
+            "${RUNNER_TEMP}/hami-webui-unified-smoke.kubeconfig"
+
+      - name: Promote verified candidate digest to :main
+        env:
+          CANDIDATE_DIGEST: ${{ steps.build-candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --tag projecthami/hami-webui:main \
+            "projecthami/hami-webui@${CANDIDATE_DIGEST}"
+          docker buildx imagetools create \
+            --tag ghcr.io/project-hami/hami-webui:main \
+            "ghcr.io/project-hami/hami-webui@${CANDIDATE_DIGEST}"
+          for target_ref in projecthami/hami-webui:main ghcr.io/project-hami/hami-webui:main; do
+            observed=$(docker buildx imagetools inspect "${target_ref}" --raw | sha256sum | awk '{print "sha256:" $1}')
+            [[ "${observed}" == "${CANDIDATE_DIGEST}" ]] || {
+              echo "promoted digest mismatch for ${target_ref}: expected ${CANDIDATE_DIGEST}, got ${observed}" >&2
+              exit 1
+            }
+          done
+
+      - name: Delete smoke cluster
+        if: always()
         shell: bash
         run: bash test/unified-image/kind-smoke.sh delete

@@ -48,8 +48,9 @@ Thumbs.db
 test
 packages/web/test
 *.spec.ts
-*.test.ts
 **/*.test.mjs
+**/*.test.js
+**/*.test.ts
 jest.config.*
 .eslintrc.*
 .prettierrc.*

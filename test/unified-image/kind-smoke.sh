@@ -21,6 +21,7 @@ log_file="${state_dir}/start.log"
 pid_file="${state_dir}/pid"
 rc_file="${state_dir}/rc"
 printed_file="${state_dir}/printed"
+script_path=$0
 
 print_log_once() {
   if [[ -f "${log_file}" && ! -f "${printed_file}" ]]; then
@@ -31,33 +32,56 @@ print_log_once() {
   fi
 }
 
+pgroup_alive() {
+  local pgid=$1
+  kill -0 -- "-${pgid}" 2>/dev/null || kill -0 "${pgid}" 2>/dev/null
+}
+
 case "${action}" in
+  _run-start)
+    # Executed in a separate bash process so `set -euo pipefail` is never
+    # disabled by an outer `if` / `||` status check.
+    if [[ ! -x "${kind_bin}" ]]; then
+      tmp_bin="${kind_bin}.tmp.$$"
+      rm -f "${tmp_bin}"
+      curl --fail --silent --show-error --location \
+        "https://github.com/kubernetes-sigs/kind/releases/download/${kind_version}/kind-linux-amd64" \
+        --output "${tmp_bin}"
+      echo "${kind_sha256}  ${tmp_bin}" | sha256sum -c
+      chmod 0755 "${tmp_bin}"
+      mv "${tmp_bin}" "${kind_bin}"
+    fi
+    "${kind_bin}" create cluster \
+      --name "${cluster_name}" \
+      --image "${kind_node_image}" \
+      --wait 120s
+    "${kind_bin}" get kubeconfig \
+      --name "${cluster_name}" \
+      --internal >"${kubeconfig_path}"
+    chmod 0600 "${kubeconfig_path}"
+    ;;
+
+  _supervise-start)
+    rc=0
+    if bash "${script_path}" _run-start; then
+      rc=0
+    else
+      rc=$?
+    fi
+    printf '%s\n' "${rc}" >"${rc_file}.tmp"
+    mv "${rc_file}.tmp" "${rc_file}"
+    exit "${rc}"
+    ;;
+
   start)
     rm -rf "${state_dir}"
     mkdir -p "${state_dir}" "$(dirname "${kind_bin}")"
-    (
-      rc=0
-      (
-        set -euo pipefail
-        if [[ ! -x "${kind_bin}" ]]; then
-          curl --fail --silent --show-error --location \
-            "https://github.com/kubernetes-sigs/kind/releases/download/${kind_version}/kind-linux-amd64" \
-            --output "${kind_bin}"
-          echo "${kind_sha256}  ${kind_bin}" | sha256sum --check
-          chmod 0755 "${kind_bin}"
-        fi
-        "${kind_bin}" create cluster \
-          --name "${cluster_name}" \
-          --image "${kind_node_image}" \
-          --wait 120s
-        "${kind_bin}" get kubeconfig \
-          --name "${cluster_name}" \
-          --internal >"${kubeconfig_path}"
-        chmod 0600 "${kubeconfig_path}"
-      ) || rc=$?
-      printf '%s\n' "${rc}" >"${rc_file}.tmp"
-      mv "${rc_file}.tmp" "${rc_file}"
-    ) </dev/null >"${log_file}" 2>&1 &
+    if command -v setsid >/dev/null 2>&1; then
+      setsid bash "${script_path}" _supervise-start </dev/null >"${log_file}" 2>&1 &
+    else
+      python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+        bash "${script_path}" _supervise-start </dev/null >"${log_file}" 2>&1 &
+    fi
     printf '%s\n' "$!" >"${pid_file}"
     ;;
 
@@ -71,7 +95,7 @@ case "${action}" in
       fi
       if [[ -f "${pid_file}" ]]; then
         bg_pid=$(cat "${pid_file}")
-        if ! kill -0 "${bg_pid}" 2>/dev/null && [[ ! -f "${rc_file}" ]]; then
+        if ! pgroup_alive "${bg_pid}" && [[ ! -f "${rc_file}" ]]; then
           sleep 1
           if [[ ! -f "${rc_file}" ]]; then
             print_log_once
@@ -97,13 +121,19 @@ case "${action}" in
   delete)
     if [[ -f "${pid_file}" ]]; then
       bg_pid=$(cat "${pid_file}")
-      if kill -0 "${bg_pid}" 2>/dev/null; then
-        pkill -P "${bg_pid}" 2>/dev/null || true
-        kill "${bg_pid}" 2>/dev/null || true
+      if pgroup_alive "${bg_pid}"; then
+        kill -TERM -- "-${bg_pid}" 2>/dev/null || kill -TERM "${bg_pid}" 2>/dev/null || true
         for _ in {1..10}; do
-          kill -0 "${bg_pid}" 2>/dev/null || break
+          pgroup_alive "${bg_pid}" || break
           sleep 1
         done
+        if pgroup_alive "${bg_pid}"; then
+          kill -KILL -- "-${bg_pid}" 2>/dev/null || kill -KILL "${bg_pid}" 2>/dev/null || true
+          for _ in {1..5}; do
+            pgroup_alive "${bg_pid}" || break
+            sleep 1
+          done
+        fi
       fi
     fi
     print_log_once
