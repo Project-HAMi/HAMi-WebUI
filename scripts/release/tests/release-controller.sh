@@ -82,16 +82,39 @@ if ! grep -Fq 'externalPrometheus.enabled=true' <<<"${bootstrap_package_step}" |
   exit 1
 fi
 
-# Development and candidate publication must build the same unified target and
-# publish only the two canonical registry references.
+# Development publication must build the unified target by digest to the two
+# canonical registries without tagging :main directly, then promote only those
+# two :main references from the verified candidate digest.
 yq -e '
   [.jobs."publish-development-image".steps[] |
     select((.uses // "") | test("^docker/build-push-action@[0-9a-f]{40}$")) |
     select(.with.context == "." and .with.target == "unified") |
-    select((.with.tags | split("\n") | map(select(. != "")) | sort | join(",")) ==
-      "ghcr.io/project-hami/hami-webui:main,projecthami/hami-webui:main")] |
+    select((.with.tags // "") == "") |
+    select((.with.outputs | split("\n") | map(select(. != "")) | join(",")) ==
+      "type=image,\"name=projecthami/hami-webui,ghcr.io/project-hami/hami-webui\",push-by-digest=true,name-canonical=true,push=true")] |
   length == 1
 ' .github/workflows/ci.yaml >/dev/null
+
+# shellcheck disable=SC2016
+yq -e '
+  [.jobs."publish-development-image".steps[] |
+    select(.name == "Promote verified candidate digest to :main") |
+    select(.env.CANDIDATE_DIGEST == "${{ steps.build-candidate.outputs.digest }}")] |
+  length == 1
+' .github/workflows/ci.yaml >/dev/null
+
+dev_promote_step="$(yq -r '
+  .jobs."publish-development-image".steps[] |
+  select(.name == "Promote verified candidate digest to :main") |
+  .run
+' .github/workflows/ci.yaml)"
+dev_promoted_tags="$(awk '$1 == "--tag" {print $2}' <<<"${dev_promote_step}" | LC_ALL=C sort | paste -sd, -)"
+if [[ "${dev_promoted_tags}" != "ghcr.io/project-hami/hami-webui:main,projecthami/hami-webui:main" ]] ||
+  ! grep -Fq "\"projecthami/hami-webui@\${CANDIDATE_DIGEST}\"" <<<"${dev_promote_step}" ||
+  ! grep -Fq "\"ghcr.io/project-hami/hami-webui@\${CANDIDATE_DIGEST}\"" <<<"${dev_promote_step}"; then
+  echo "Development promotion step must tag only the two canonical :main references from CANDIDATE_DIGEST" >&2
+  exit 1
+fi
 
 # shellcheck disable=SC2016
 yq -e '

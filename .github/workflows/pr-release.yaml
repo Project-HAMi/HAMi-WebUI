@@ -27,6 +27,7 @@ jobs:
         with:
           filters: |
             release:
+              - '.github/workflows/ci.yaml'
               - '.github/workflows/release.yaml'
               - '.github/workflows/pr-release.yaml'
               - 'charts/hami-webui/Chart.yaml'
@@ -56,7 +57,7 @@ jobs:
           echo "${tool_dir}" >>"${GITHUB_PATH}"
 
       - name: Validate workflow syntax and expressions
-        run: actionlint .github/workflows/release.yaml .github/workflows/pr-release.yaml
+        run: actionlint .github/workflows/ci.yaml .github/workflows/release.yaml .github/workflows/pr-release.yaml
 
       - name: Check release shell scripts
         run: shellcheck scripts/verify-install-docs.sh scripts/release/*.sh scripts/release/tests/*.sh
