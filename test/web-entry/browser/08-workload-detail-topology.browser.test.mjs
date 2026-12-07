@@ -532,13 +532,24 @@ test('workload detail handles duplicate-ID nodeUid forwarding, single-fetch redi
 
     // F08: Verify scheduling reason and wait duration are forwarded across WorkloadDetail header, WorkloadMembersTable, and Pod Inspector.
     const assertPendingTooltip = async(scope) => {
-      await scope.getByRole('button', { name: 'View workload status details' }).focus()
-      const tip = page.locator('.t-tooltip .t-popup__content').filter({ hasText: 'Insufficient allocatable GPU memory' }).last()
-      await tip.waitFor({ state: 'visible' })
-      const tipText = await tip.innerText()
+      const btn = scope.getByRole('button', { name: 'View workload status details' })
+      const ownDescription = await btn.evaluate((el) => {
+        const id = el.getAttribute('aria-describedby')
+        return id ? (document.getElementById(id)?.textContent ?? '') : ''
+      })
+      assert.match(ownDescription, /Insufficient allocatable GPU memory/)
+      assert.match(ownDescription, /Waiting for 25m/)
+      assert.doesNotMatch(ownDescription, /No scheduling feedback is available yet/)
+      await btn.focus()
+      const visibleTips = page.locator('.t-tooltip .t-popup__content:visible')
+      await visibleTips.first().waitFor({ state: 'visible' })
+      assert.equal(await visibleTips.count(), 1)
+      const tipText = await visibleTips.first().innerText()
+      assert.match(tipText, /Insufficient allocatable GPU memory/)
       assert.match(tipText, /Waiting for 25m/)
       assert.doesNotMatch(tipText, /No scheduling feedback is available yet/)
       await page.keyboard.press('Escape')
+      await waitUntil(async() => await visibleTips.count() === 0)
     }
     await page.locator('.workload-group-status').waitFor()
     await assertPendingTooltip(page.locator('.workload-group-status'))
