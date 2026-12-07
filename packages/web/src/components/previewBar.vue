@@ -306,6 +306,7 @@ ul {
     }
 
     :deep(.home-block-content) {
+      container: preview-donut / inline-size;
       flex: 1;
       display: flex;
       flex-direction: column;
@@ -313,7 +314,6 @@ ul {
     }
 
     .nodeCard-body {
-      container: preview-donut / inline-size;
       flex: 1;
       display: flex;
       flex-direction: column;
