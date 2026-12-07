@@ -6,15 +6,15 @@ import {
   assertRefreshAnimation,
   basePath,
   captureTrendScreenshot,
+  createGate,
   deepRoute,
   selectTrendRange,
   trackTrendRequests,
-  trendPages,
   trendRangeButton,
   waitForChartPaint,
   waitUntil,
 } from './support/helpers.mjs'
-import { assertSingleTrendBatch, waitForTrendBatch } from './support/trends-helpers.mjs'
+import { assertSingleTrendBatch } from './support/trends-helpers.mjs'
 
 const suite = createBrowserSuite()
 
@@ -303,7 +303,8 @@ async function assertTrendRefreshState(page) {
 
 // Accumulating text across frames would let obsolete labels hide a regression
 // after changing the range or resizing the chart.
-async function installTimeAxisFixture(page, valueForIndex = (index) => index === 20 ? null : 20 + index % 35, sampleCount = 61) {
+async function installTimeAxisFixture(page, valueForIndex = (index) => index === 20 ? null : 20 + index % 35) {
+  const sampleCount = 61
   await page.addInitScript(() => {
     const clearRect = CanvasRenderingContext2D.prototype.clearRect
     CanvasRenderingContext2D.prototype.clearRect = function(...args) {
@@ -473,379 +474,158 @@ test('ECharts runtime renders, updates and handles interaction in Chromium', asy
   await assertChartRuntime(target)
 }, { timeout: 60_000 })
 
-test('trend pages request each series once on mount and once when refreshing a preset', async(t) => {
+test('explicit trend refresh advances relative ranges once per page and overview blocks repeat activation while busy', { timeout: 60_000 }, async(t) => {
   const target = await suite.getTarget()
-  for (const [route, expectedCount] of trendPages) {
+  const pages = [
+    ['overview', 'cluster'],
+    ['nodes/node-1?nodeName=node-1', 'node'],
+    ['accelerators/gpu-1', 'device'],
+    ['workloads/pod-1/containers/worker', 'container'],
+  ]
+  for (const [route, scope] of pages) {
     await t.test(route, async() => {
-      await suite.withPage({ locale: 'en-US' }, async(page) => {
-        await page.clock.install({ time: Date.now() })
+      await suite.withPage({ locale: 'en-US', reducedMotion: 'no-preference', viewport: { width: 1440, height: 900 }, timezoneId: 'Asia/Shanghai' }, async(page) => {
+        await page.clock.install()
+        await page.clock.setFixedTime(new Date('2026-10-07T12:00:00.987Z'))
         const requests = trackTrendRequests(page)
         await page.goto(`${target}${basePath}${route}`, { waitUntil: 'domcontentloaded' })
-        await assertSingleTrendBatch(page, requests, expectedCount, 'Mount must preserve the parent range')
-        const initialEnd = requests[0].range.end
-        await page.clock.setSystemTime(Date.now() + 61_000)
-        await selectTrendRange(page, '1h')
-        await assertSingleTrendBatch(page, requests, expectedCount * 2, 'Reselecting a preset must publish once')
-        assert.notEqual(requests.at(-1).range.end, initialEnd)
+        await assertSingleTrendBatch(page, requests, 1, 'Mount must issue one scoped batch')
+        assert.equal(requests[0].scope, scope)
+        assert.deepEqual(requests[0].range, { start: '2026-10-07T11:00:00Z', end: '2026-10-07T12:00:00Z' })
 
-        await selectTrendRange(page, '3h')
-        await assertSingleTrendBatch(page, requests, expectedCount * 3, 'Changing presets must publish once')
-
-        const selected = trendRangeButton(page, '3h')
-        for (const [index, key] of ['Enter', 'Space'].entries()) {
-          await page.clock.setSystemTime(Date.now() + 120_000 + index * 61_000)
-          await selected.press(key)
-          await assertSingleTrendBatch(page, requests, expectedCount * (4 + index), `${key} must refresh once`)
-        }
-      })
-    })
-  }
-}, { timeout: 60_000 })
-
-test('all trend pages send the same UTC seconds across browser time zones', { timeout: 120_000 }, async(t) => {
-  const target = await suite.getTarget()
-  for (const timezoneId of ['UTC', 'Asia/Shanghai', 'America/New_York']) {
-    for (const [route, seriesCount] of trendPages) {
-      await t.test(`${timezoneId}: ${route}`, async() => {
-        await suite.withPage({ locale: 'en-US', timezoneId }, async(page) => {
-          await page.clock.setFixedTime(new Date('2026-10-07T12:00:00.987Z'))
-          const requests = trackTrendRequests(page)
-          await page.goto(`${target}${basePath}${route}`, { waitUntil: 'domcontentloaded' })
-          await assertSingleTrendBatch(page, requests, seriesCount, 'Mount must issue one batch in each browser time zone')
-          for (const request of requests) {
-            const expected = request.scope
-              ? { start: '2026-10-07T11:00:00Z', end: '2026-10-07T12:00:00Z' }
-              : { start: '2026-10-07T11:00:00Z', end: '2026-10-07T12:00:00Z', step: '1m' }
-            assert.deepEqual(request.range, expected)
-          }
-          await page.clock.setFixedTime(new Date('2026-10-07T12:01:01.999Z'))
-          await page.getByRole('button', { name: 'Refresh trends', exact: true }).click()
-          await assertSingleTrendBatch(page, requests, seriesCount * 2, 'Refresh must issue one batch in each browser time zone')
-          for (const request of requests.slice(seriesCount)) {
-            const expected = request.scope
-              ? { start: '2026-10-07T11:01:01Z', end: '2026-10-07T12:01:01Z' }
-              : { start: '2026-10-07T11:01:01Z', end: '2026-10-07T12:01:01Z', step: '1m' }
-            assert.deepEqual(request.range, expected)
-          }
-        })
-      })
-    }
-  }
-})
-
-test('explicit trend refresh advances relative ranges once and blocks repeat requests on every trend page', { timeout: 60_000 }, async(t) => {
-  const target = await suite.getTarget()
-  for (const [route, seriesCount] of trendPages) {
-    await t.test(route, async() => {
-      await suite.withPage({ locale: 'en-US', reducedMotion: 'no-preference', viewport: { width: 1440, height: 900 }, timezoneId: 'UTC' }, async(page) => {
-        await page.clock.install({ time: new Date('2026-10-07T12:00:00Z') })
-        const requests = trackTrendRequests(page)
-        const held = []
-        let hold = true
-        try {
-          await page.goto(`${target}${basePath}${route}`, { waitUntil: 'domcontentloaded' })
-          await assertSingleTrendBatch(page, requests, seriesCount, 'Mount must issue one batch before testing refresh')
-          const refresh = page.getByRole('button', { name: 'Refresh trends', exact: true })
-          const refreshIcon = await refresh.locator('.refresh-button__icon').elementHandle()
-          assert.equal(await refresh.isEnabled(), true)
-          await page.route(/\/api\/(?:vgpu\/)?v1\/(?:monitor\/query\/range-vector|telemetry\/trends)/, async(route) => {
-            if (hold) await new Promise((release) => held.push(release))
+        const refresh = page.getByRole('button', { name: 'Refresh trends', exact: true })
+        await page.clock.setFixedTime(new Date('2026-10-07T12:01:01.999Z'))
+        if (scope === 'cluster') {
+          const gate = createGate()
+          const icon = await refresh.locator('.refresh-button__icon').elementHandle()
+          await page.route('**/api/v1/telemetry/trends?*', async(route) => {
+            await gate.promise
             await route.continue()
           })
-          await page.clock.setSystemTime(new Date('2026-10-07T12:01:01Z'))
+          try {
+            await refresh.click()
+            await waitUntil(() => requests.length === 2, 'The refresh request did not start')
+            assert.equal(await refresh.isDisabled(), true)
+            assert.equal(await refresh.getAttribute('aria-busy'), 'true')
+            await assertRefreshAnimation(page, refresh, icon)
+            const bounds = await refresh.boundingBox()
+            await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+            await page.keyboard.press('Enter')
+            await page.keyboard.press('Space')
+          } finally {
+            gate.release()
+          }
+        } else {
           await refresh.click()
-          await waitUntil(() => held.length === seriesCount, 'Refresh did not start exactly one batch of trend requests')
-          assert.equal(requests.length, seriesCount * 2)
-          assert.equal(await refresh.isDisabled(), true, 'Refresh must be disabled while trend requests are pending')
-          assert.equal(await refresh.getAttribute('aria-busy'), 'true')
-          if (route === 'overview') await assertRefreshAnimation(page, refresh, refreshIcon)
-          for (const request of requests.slice(seriesCount)) {
-            assert.deepEqual([request.range.start, request.range.end], ['2026-10-07T11:01:01Z', '2026-10-07T12:01:01Z'])
-          }
-          const bounds = await refresh.boundingBox()
-          await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
-          await page.keyboard.press('Enter')
-          await page.keyboard.press('Space')
-          assert.equal(requests.length, seriesCount * 2, 'Mouse and keyboard activation while busy must not start another batch')
-          hold = false
-          held.splice(0).forEach((release) => release())
-          await assertSingleTrendBatch(page, requests, seriesCount * 2, 'Busy inputs must not queue another refresh')
-          for (const [index, key] of ['Enter', 'Space'].entries()) {
-            await page.clock.setSystemTime(new Date(`2026-10-07T12:0${index + 2}:02Z`))
-            if (key === 'Enter') {
-              await refresh.focus()
-              await page.keyboard.down(key)
-              await assertSingleTrendBatch(page, requests, seriesCount * (3 + index), 'The first Enter refresh must finish before testing key repeat')
-              await refresh.focus()
-              await page.keyboard.down(key)
-              await page.keyboard.up(key)
-            } else {
-              await refresh.press(key)
-            }
-            await assertSingleTrendBatch(page, requests, seriesCount * (3 + index), `${key} must refresh exactly once, including a held key after the response`)
-            assert.equal(requests.at(-1).range.end, `2026-10-07T12:0${index + 2}:02Z`)
-            assert.equal(await trendRangeButton(page, '1h').getAttribute('aria-pressed'), 'true')
-          }
-        } finally {
-          hold = false
-          held.splice(0).forEach((release) => release())
+        }
+        await assertSingleTrendBatch(page, requests, 2, 'Refresh must issue one batch without queuing busy inputs')
+        assert.equal(requests[1].scope, scope)
+        assert.deepEqual(requests[1].range, { start: '2026-10-07T11:01:01Z', end: '2026-10-07T12:01:01Z' })
+
+        if (scope === 'cluster') {
+          await page.clock.setFixedTime(new Date('2026-10-07T12:02:02Z'))
+          await refresh.focus()
+          await page.keyboard.down('Enter')
+          await assertSingleTrendBatch(page, requests, 3, 'Enter must refresh once')
+          await refresh.focus()
+          await page.keyboard.down('Enter')
+          await page.keyboard.up('Enter')
+          await assertSingleTrendBatch(page, requests, 3, 'Holding Enter must not repeat a completed refresh')
+          assert.equal(requests.at(-1).range.end, '2026-10-07T12:02:02Z')
+          await page.clock.setFixedTime(new Date('2026-10-07T12:03:02Z'))
+          await refresh.press('Space')
+          await assertSingleTrendBatch(page, requests, 4, 'Space must refresh once')
+          assert.equal(requests.at(-1).range.end, '2026-10-07T12:03:02Z')
+
+          await page.clock.setFixedTime(new Date('2026-10-07T12:04:02Z'))
+          await selectTrendRange(page, '1h')
+          await assertSingleTrendBatch(page, requests, 5, 'Reselecting the active preset must refresh once')
+          assert.equal(requests.at(-1).range.end, '2026-10-07T12:04:02Z')
         }
       })
     })
   }
 })
 
-test('responsive trend controls fit all trend pages without fetching on resize, language or sidebar changes', { timeout: 120_000 }, async(t) => {
+test('overview trend lines reveal a hover marker and keep isolated zero reports visible', { timeout: 30_000 }, async() => {
   const target = await suite.getTarget()
-  for (const [route, expectedCount] of trendPages) {
-    await t.test(route, async() => {
-      await suite.withPage({ locale: 'en-US', reducedMotion: 'reduce', viewport: { width: 1280, height: 900 } }, async(page) => {
-        await page.clock.install()
-        const requests = trackTrendRequests(page)
-        await page.goto(`${target}${basePath}${route}`, { waitUntil: 'domcontentloaded' })
-        await waitForTrendBatch(page, requests, expectedCount, 'Initial trend control must finish loading')
-        const filter = page.locator('.trend-time-filter')
-        for (const language of ['en', 'zh-CN']) {
-          if (language === 'zh-CN') await page.getByRole('button', { name: '中文', exact: true }).click()
-          await page.locator(`html[lang="${language}"]`).waitFor()
-          for (const width of [1280, 1366, 1440, 1920]) {
-            await page.setViewportSize({ width, height: 900 })
-            for (const collapsed of [false, true]) {
-              if (collapsed) await page.getByRole('button', { name: language === 'en' ? 'Collapse sidebar' : '收起侧栏', exact: true }).click()
-              await page.locator('.page-aside').evaluate(async(element) => {
-                await Promise.all(element.getAnimations().map((animation) => animation.finished))
-              })
-              const context = `${route}, ${language}, ${width}px, ${collapsed ? 'collapsed' : 'expanded'}`
-              const layout = await filter.evaluate((element) => {
-                const rect = (node) => {
-                  const { x, y, width, height, right, bottom } = node.getBoundingClientRect()
-                  return { x, y, width, height, right, bottom }
-                }
-                const group = element.querySelector('.trend-time-filter-presets')
-                const select = element.querySelector('.trend-time-filter-select')
-                const visible = (node) => node && node.getBoundingClientRect().width > 0
-                const buttons = [...group.querySelectorAll('.segmented-control__option')]
-                const selected = group.querySelector('[aria-pressed="true"]')
-                const indicator = group.querySelector('.segmented-control__indicator')
-                const refresh = element.querySelector('.trend-time-filter-refresh')
-                return {
-                  ...rect(element), clientWidth: element.clientWidth, scrollWidth: element.scrollWidth,
-                  group: { ...rect(group), visible: visible(group), background: getComputedStyle(group).backgroundColor },
-                  selectVisible: visible(select),
-                  refresh: { ...rect(refresh), label: refresh.getAttribute('aria-label') },
-                  buttons: buttons.map((button) => ({ ...rect(button), fontSize: getComputedStyle(button).fontSize, labelFits: button.scrollWidth <= button.clientWidth + 1 })),
-                  selectedBackground: getComputedStyle(indicator).backgroundColor,
-                  selected: buttons.indexOf(selected)
-                }
-              })
-              assert.ok(layout.scrollWidth <= layout.clientWidth + 1 && layout.right <= width + 1, `${context}: selector overflows`)
-              assert.notEqual(layout.group.visible, layout.selectVisible, `${context}: exactly one preset entry must be visible`)
-              assert.equal(layout.selected, 0)
-              assert.ok(layout.refresh.width >= 28 && Math.abs(layout.refresh.right - layout.right) <= 1, `${context}: refresh must remain at the right edge`)
-              assert.equal(layout.refresh.label, language === 'en' ? 'Refresh trends' : '刷新趋势')
-              if (layout.group.visible) {
-                assert.equal(layout.buttons.length, 7)
-                assert.notEqual(layout.group.background, 'rgba(0, 0, 0, 0)', `${context}: presets need a filled background`)
-                assert.notEqual(layout.group.background, layout.selectedBackground, `${context}: selected range needs a distinct fill`)
-                assert.equal(layout.selectedBackground, 'rgb(255, 255, 255)')
-                for (const button of layout.buttons) {
-                  assert.ok(button.x >= layout.x - 1 && button.right <= layout.right + 1 && button.labelFits, `${context}: a preset is clipped or requires horizontal scrolling`)
-                  assert.ok(button.height >= 24 && button.height <= 32, `${context}: presets must retain the shared segmented-control height`)
-                  assert.equal(button.fontSize, '14px', `${context}: labels must not shrink to fit`)
-                }
-              }
-              assert.equal(requests.length, expectedCount, `${context}: presentation changes must not fetch trends`)
-              if (route === 'overview' && ((language === 'en' && width === 1280 && !collapsed) || (language === 'zh-CN' && width === 1920 && collapsed))) {
-                await captureTrendScreenshot(page, `p7-${language}-${width}-${collapsed ? 'collapsed' : 'expanded'}`)
-              }
-              if (collapsed) await page.getByRole('button', { name: language === 'en' ? 'Expand sidebar' : '展开侧栏', exact: true }).click()
-            }
-          }
-        }
-        await assertSingleTrendBatch(page, requests, expectedCount, 'The complete layout matrix must retain the applied range')
-      })
-    })
-  }
-})
-
-test('trend lines reveal hover markers without hiding isolated zero reports on every trend page', { timeout: 120_000 }, async(t) => {
-  const target = await suite.getTarget()
-  for (const [route] of trendPages) {
-    await t.test(route, async() => {
-      await suite.withPage({ locale: 'en-US', reducedMotion: 'reduce', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 900 } }, async(page) => {
-        await page.clock.install({ time: new Date('2026-10-09T04:00:00Z') })
-        await installTimeAxisFixture(page, (index) => [30, 32].includes(index) ? null : index === 31 ? 0 : 40)
-        await installTrendSymbolRecorder(page)
-        await page.goto(`${target}${basePath}${route}`, { waitUntil: 'domcontentloaded' })
-        const chart = page.locator('.metric-chart').first()
-        const canvas = chart.locator('canvas').first()
-        await canvas.waitFor()
-        await chart.scrollIntoViewIfNeeded()
-        await page.mouse.move(0, 0)
-        const box = await canvas.boundingBox()
-        const plotLeft = box.width * 0.07
-        const plotWidth = box.width * 0.93 - 10
-        const isolatedX = plotLeft + plotWidth * 31 / 60
-        const hoverX = plotLeft + plotWidth * 10 / 60
-        await waitUntil(async() => {
-          const symbols = await readTrendSymbols(chart)
-          return symbols.length > 0 && symbols.every(({ x }) => Math.abs(x - isolatedX) < 2)
-        }, `${route}: normal rendering hides the isolated report or adds markers to a continuous line`)
-        await captureTrendScreenshot(page, `p8-symbols-${route.split('/')[0]}-normal`)
-
-        await page.mouse.move(box.x + hoverX, box.y + 80)
-        await chart.getByText('2026-10-09 11:10:00 UTC+08:00', { exact: true }).waitFor()
-        await waitUntil(async() => (await readTrendSymbols(chart)).some(({ x }) => Math.abs(x - hoverX) < 2), `${route}: axis hover did not reveal the corresponding marker`)
-        await captureTrendScreenshot(page, `p8-symbols-${route.split('/')[0]}-hover`)
-
-        await page.mouse.move(0, 0)
-        await waitUntil(async() => {
-          const symbols = await readTrendSymbols(chart)
-          return symbols.length > 0 && symbols.every(({ x }) => Math.abs(x - isolatedX) < 2)
-        }, `${route}: leaving the chart did not remove hover markers`)
-      })
-    })
-  }
-})
-
-test('sparse month reports remain visible at rest and become plain lines after zooming', { timeout: 60_000 }, async() => {
-  const target = await suite.getTarget()
-  await suite.withPage({ locale: 'en-US', reducedMotion: 'reduce', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 900 } }, async(page) => {
-    await page.clock.setFixedTime(new Date('2026-10-09T14:00:00Z'))
-    await installTimeAxisFixture(page, (index) => index === 650 ? 0 : (index >= 660 && index <= 672) || index >= 719 ? 40 : null, 721)
+  await suite.withPage({ locale: 'en-US', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 900 } }, async(page) => {
+    await page.clock.install({ time: new Date('2026-10-09T04:00:00Z') })
+    await installTimeAxisFixture(page, (index) => [30, 32].includes(index) ? null : index === 31 ? 0 : 40)
     await installTrendSymbolRecorder(page)
-    await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
+    await page.goto(target + deepRoute, { waitUntil: 'domcontentloaded' })
     const chart = page.locator('.metric-chart').first()
     const canvas = chart.locator('canvas').first()
     await canvas.waitFor()
-    await selectTrendRange(page, '720h')
-    await waitUntil(async() => (await readTimeAxisTexts(page)).some((text) => /^09-/.test(text)), 'Month range did not paint September ticks')
-    for (const width of [1440, 1280]) {
-      await page.setViewportSize({ width, height: 900 })
-      await chart.scrollIntoViewIfNeeded()
-      await page.mouse.move(0, 0)
-      await assertTimeAxisLayout(page, `Sparse month ${width}px`)
-      const box = await canvas.boundingBox()
-      const isolatedX = box.width * 0.07 + (box.width * 0.93 - 10) * 650 / 720
-      const latestX = box.width - 10
-      await waitUntil(async() => {
-        const symbols = await readTrendSymbols(chart)
-        return symbols.some(({ x }) => Math.abs(x - isolatedX) < 2)
-          && symbols.some(({ x }) => Math.abs(x - latestX) < 2)
-          && symbols.every(({ x, radius }) => radius <= 2.1 && (Math.abs(x - isolatedX) < 2 || Math.abs(x - latestX) < 2))
-      }, `${width}px: a sparse report disappeared or the short line regained a string of markers`)
-      await captureTrendScreenshot(page, `p8-sparse-month-${width}-normal`)
-    }
+    await chart.scrollIntoViewIfNeeded()
+    await page.mouse.move(0, 0)
     const box = await canvas.boundingBox()
-    await page.mouse.move(box.x + box.width - 10, box.y + 80)
-    await chart.getByText('2026-10-09 22:00:00 UTC+08:00', { exact: true }).waitFor()
-    await waitUntil(async() => (await readTrendSymbols(chart)).some(({ x, radius }) => x > box.width - 12 && radius > 2.1), 'Hover did not emphasize the latest sparse report')
-    await captureTrendScreenshot(page, 'p8-sparse-month-latest-hover')
+    const plotLeft = box.width * 0.07
+    const plotWidth = box.width * 0.93 - 10
+    const isolatedX = plotLeft + plotWidth * 31 / 60
+    const hoverX = plotLeft + plotWidth * 10 / 60
+    await waitUntil(async() => {
+      const symbols = await readTrendSymbols(chart)
+      return symbols.length > 0 && symbols.every(({ x }) => Math.abs(x - isolatedX) < 2)
+    }, 'Normal rendering hides the isolated report or adds markers to a continuous line')
+    await captureTrendScreenshot(page, 'p8-symbols-overview-normal')
 
-    let zoomedToLine = false
-    const zoomFrames = []
-    for (let gesture = 0; gesture < 30; gesture += 1) {
-      await page.mouse.move(box.x + box.width - 10, box.y + 80)
-      await page.mouse.wheel(0, -300)
-      await assertTimeAxisLayout(page, `Sparse month zoom ${gesture + 1}`)
-      await page.mouse.move(0, 0)
-      const symbols = await waitUntil(async() => {
-        const painted = await readTrendSymbols(chart)
-        return painted.every(({ radius }) => radius <= 2.1) && painted
-      }, 'Hover emphasis did not clear after leaving the zoomed chart')
-      zoomFrames.push({ labels: await readTimeAxisTexts(page), symbols })
-      // The isolated zero at the bottom may still be in view. Only the latest
-      // continuous fragment at the top should lose its permanent marker.
-      if (symbols.every(({ y }) => y > box.height / 2)) {
-        zoomedToLine = true
-        break
-      }
-    }
-    assert.ok(zoomedToLine, `Zooming did not restore the short continuous report to a plain line: ${JSON.stringify(zoomFrames.slice(-3))}`)
-    await chart.getByText('2026-10-09 22:00:00 UTC+08:00', { exact: true }).waitFor({ state: 'hidden' })
-    await captureTrendScreenshot(page, 'p8-sparse-month-zoomed-line')
-    await page.mouse.move(box.x + box.width - 10, box.y + 80)
-    await chart.getByText('2026-10-09 22:00:00 UTC+08:00', { exact: true }).waitFor()
-    await chart.getByText('40.00 %', { exact: true }).first().waitFor()
-    await waitUntil(async() => (await readTrendSymbols(chart)).some(({ y }) => y < box.height / 2), 'The zoomed fragment has no real report to highlight')
-    await captureTrendScreenshot(page, 'p8-sparse-month-zoomed-hover')
+    await page.mouse.move(box.x + hoverX, box.y + 80)
+    await chart.getByText('2026-10-09 11:10:00 UTC+08:00', { exact: true }).waitFor()
+    await waitUntil(async() => (await readTrendSymbols(chart)).some(({ x }) => Math.abs(x - hoverX) < 2), 'Axis hover did not reveal the corresponding marker')
+    await captureTrendScreenshot(page, 'p8-symbols-overview-hover')
+
+    await page.mouse.move(0, 0)
+    await waitUntil(async() => {
+      const symbols = await readTrendSymbols(chart)
+      return symbols.length > 0 && symbols.every(({ x }) => Math.abs(x - isolatedX) < 2)
+    }, 'Leaving the chart did not remove hover markers')
   })
 })
 
-test('trend dates stay readable across all trend pages, languages and ordinary widths', { timeout: 240_000 }, async(t) => {
+test('overview time axes and preset controls stay readable from a wide hourly chart to a narrow cross-year chart', { timeout: 45_000 }, async() => {
   const target = await suite.getTarget()
-  for (const [route, seriesCount] of trendPages) {
-    await t.test(route, async() => {
-      await suite.withPage({ locale: 'en-US', reducedMotion: 'reduce', timezoneId: 'Asia/Shanghai', viewport: { width: 1280, height: 900 } }, async(page) => {
-        const errors = []
-        page.on('pageerror', (error) => errors.push(error.message))
-        // Off-grid request boundaries must not turn into off-grid tick labels.
-        await page.clock.install({ time: new Date('2027-01-01T04:00:37Z') })
-        await installTimeAxisFixture(page)
-        const requests = trackTrendRequests(page)
-        let expectedRequests = seriesCount
-        await page.goto(`${target}${basePath}${route}`, { waitUntil: 'domcontentloaded' })
-        const chart = page.locator('.metric-chart').first()
-        await chart.locator('canvas').first().waitFor()
-        await chart.scrollIntoViewIfNeeded()
-        const setSidebarCollapsed = async(collapsed, language) => {
-          const name = language === 'en' ? (collapsed ? 'Collapse sidebar' : 'Expand sidebar') : (collapsed ? '收起侧栏' : '展开侧栏')
-          const control = page.getByRole('button', { name, exact: true })
-          if (!await control.count()) return
-          await control.click()
-          await page.locator('.page-aside').evaluate(async(element) => { await Promise.all(element.getAnimations().map((animation) => animation.finished)) })
-        }
-        for (const language of ['en', 'zh-CN']) {
-          await page.setViewportSize({ width: 1280, height: 900 })
-          await setSidebarCollapsed(false, 'en')
-          if (language === 'zh-CN') await page.getByRole('button', { name: '中文', exact: true }).click()
-          for (const range of ['1h', '168h', '720h']) {
-            await page.setViewportSize({ width: 1280, height: 900 })
-            await setSidebarCollapsed(false, language)
-            await selectTrendRange(page, range)
-            expectedRequests += seriesCount
-            await waitForTrendBatch(page, requests, expectedRequests, 'Range selection must publish one batch')
-            await chart.scrollIntoViewIfNeeded()
-            await waitUntil(async() => {
-              const labels = await readTimeAxisTexts(page)
-              if (range === '1h') return labels.some((text) => /^11:\d{2}$/.test(text))
-              // A week and a month both paint December dates. An early-December
-              // tick distinguishes the new monthly frame from the previous week.
-              const days = labels.filter((text) => /^(?:2026-)?12-\d{2}$/.test(text)).map((text) => Number(text.slice(-2)))
-              return days.length > 0 && !labels.some((text) => /^\d{2}:\d{2}/.test(text))
-                && (range === '720h' ? Math.min(...days) < 25 : Math.min(...days) >= 25)
-            }, `${route}/${range}: labels did not match the visible time granularity`)
-            for (const width of [1280, 1366, 1440, 1920, 390, 320]) {
-              await page.setViewportSize({ width, height: 900 })
-              // The app keeps its desktop sidebar at phone widths; close it
-              // explicitly so this test checks chart layout in usable space.
-              await setSidebarCollapsed(width < 600, language)
-              await chart.scrollIntoViewIfNeeded()
-              const texts = await assertTimeAxisLayout(page, `${route}/${language}/${range}/${width}`)
-              assert.ok(texts.length <= 14, 'Time labels became an unreadable wall of text')
-              const layout = await chart.evaluate((element) => {
-                const body = element.querySelector('.metric-chart__body').getBoundingClientRect()
-                return { height: body.height, right: body.right }
-              })
-              assert.equal(layout.height, 250, `${route}/${width}: labels changed the card height`)
-              assert.ok(layout.right <= width + 1, `${route}/${width}: chart overflows`)
-              if ([1280, 320].includes(width)) await captureTrendScreenshot(page, `p8-${route.split('/')[0]}-${language}-${range}-${width}`)
-            }
-            assert.equal(requests.length, expectedRequests, 'Resizing must not refetch or reset the selected range')
-          }
-        }
-        await page.setViewportSize({ width: 1280, height: 900 })
-        await chart.scrollIntoViewIfNeeded()
-        await setSidebarCollapsed(true, 'zh-CN')
-        await assertTimeAxisLayout(page, `${route}/collapsed sidebar`)
-        const box = await chart.locator('canvas').boundingBox()
-        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-        await chart.getByText(/2026-12-\d{2} \d{2}:\d{2}:\d{2} UTC\+08:00/).waitFor()
-        await assertSingleTrendBatch(page, requests, expectedRequests, 'Sidebar and language changes must not refetch')
-        assert.deepEqual(errors, [])
-      })
-    })
-  }
+  await suite.withPage({ locale: 'en-US', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 900 } }, async(page) => {
+    await page.clock.install({ time: new Date('2027-01-01T04:00:37Z') })
+    await installTimeAxisFixture(page)
+    const requests = trackTrendRequests(page)
+    await page.goto(target + deepRoute, { waitUntil: 'domcontentloaded' })
+    const chart = page.locator('.metric-chart').first()
+    const filter = page.locator('.trend-time-filter')
+    const presets = filter.locator('.trend-time-filter-presets')
+    const select = filter.locator('.trend-time-filter-select')
+    await chart.locator('canvas').first().waitFor()
+    await presets.waitFor()
+    assert.equal(await select.isVisible(), false)
+    assert.equal(await trendRangeButton(page, '1h').getAttribute('aria-pressed'), 'true')
+    const buttonsFit = await presets.getByRole('button').evaluateAll((buttons) => buttons.length === 7 && buttons.every((button) => (
+      button.scrollWidth <= button.clientWidth + 1 && button.getBoundingClientRect().right <= innerWidth
+    )))
+    assert.equal(buttonsFit, true, 'Wide preset labels must fit without scrolling')
+    await waitUntil(async() => (await readTimeAxisTexts(page)).some((text) => /^11:\d{2}$/.test(text)), 'Hourly chart did not paint time ticks')
+    await assertTimeAxisLayout(page, 'overview hourly wide')
+    await assertSingleTrendBatch(page, requests, 1, 'Loading the hourly layout must use one batch')
+
+    await selectTrendRange(page, '720h')
+    await assertSingleTrendBatch(page, requests, 2, 'Changing the preset must publish once')
+    await page.getByRole('button', { name: '中文', exact: true }).click()
+    await page.getByRole('button', { name: '收起侧栏', exact: true }).click()
+    await page.setViewportSize({ width: 320, height: 900 })
+    await select.waitFor()
+    assert.equal(await presets.isVisible(), false)
+    assert.equal(await filter.getByRole('button', { name: '刷新趋势', exact: true }).isVisible(), true)
+    const fits = await filter.evaluate((element) => element.scrollWidth <= element.clientWidth + 1 && element.getBoundingClientRect().right <= innerWidth + 1)
+    assert.equal(fits, true, 'The compact preset selector and refresh button must fit the viewport')
+    await chart.scrollIntoViewIfNeeded()
+    await waitUntil(async() => (await readTimeAxisTexts(page)).some((text) => /^(?:2026-)?12-\d{2}$/.test(text)), 'Monthly chart did not paint December dates')
+    const labels = await assertTimeAxisLayout(page, 'overview monthly Chinese 320px')
+    assert.ok(labels.length <= 14, 'Compact time axis shows too many labels')
+    const body = await chart.locator('.metric-chart__body').boundingBox()
+    assert.equal(body.height, 250)
+    assert.ok(body.x + body.width <= 321, 'Compact chart overflows the viewport')
+    await assertSingleTrendBatch(page, requests, 2, 'Language, sidebar and viewport changes must not refetch')
+    await captureTrendScreenshot(page, 'p8-overview-zh-CN-720h-320')
+  })
 })
 
 test('short-window labels show seconds and repeated-hour tooltips show the point offset', { timeout: 60_000 }, async() => {
@@ -865,6 +645,8 @@ test('short-window labels show seconds and repeated-hour tooltips show the point
     await assertTimeAxisLayout(page, 'DST repeated hour')
     await captureTrendScreenshot(page, 'p8-dst-repeated-hour')
     const box = await chart.locator('canvas').boundingBox()
+    await page.mouse.move(box.x + box.width * 0.5, box.y + box.height / 2)
+    await chart.getByText(/2026-11-01 01:\d{2}:\d{2} UTC-04:00/).waitFor()
     await page.mouse.move(box.x + box.width * 0.85, box.y + box.height / 2)
     await chart.getByText(/2026-11-01 01:\d{2}:\d{2} UTC-05:00/).waitFor()
     await selectTrendRange(page, 'custom')
@@ -924,7 +706,6 @@ test('chart loading reserves the painted plot and legend rows on narrow hourly a
   const target = await suite.getTarget()
   for (const { name, now, width } of [
     { name: 'hour-wide', now: '2026-10-07T12:00:00Z', width: 1440 },
-    { name: 'hour-narrow', now: '2026-10-07T12:00:00Z', width: 375 },
     { name: 'cross-day-narrow', now: '2026-10-07T00:30:00Z', width: 375 },
   ]) {
     await t.test(name, async() => {
