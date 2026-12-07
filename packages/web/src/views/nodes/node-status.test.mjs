@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
+  countNodesBySchedulingEligibility,
+  countNodeTypeOptions,
   getNodeSchedulingEligibilityStatus,
   getNodeReadinessStatus,
   getNodeSchedulingStatus,
@@ -107,6 +109,21 @@ test('eligibility filtering uses the same combined Ready and cordon boundary', (
   assert.equal(matchesNodeSchedulingEligibility(notReady, 'schedulable'), false);
   assert.equal(matchesNodeSchedulingEligibility(cordoned, 'temporarilyUnschedulable'), true);
   assert.equal(matchesNodeSchedulingEligibility(external, 'temporarilyUnschedulable'), true);
+});
+
+test('local node filter option counters apply cross-facet filters and deduplicate repeated types per node', () => {
+  const nodes = [
+    { name: 'n1', isReady: true, isSchedulable: true, type: ['A100', 'A100', 'H100'] },
+    { name: 'n2', isReady: true, isSchedulable: false, type: ['A100'] },
+    { name: 'n3', isReady: true, isSchedulable: true, type: ['H100'] },
+  ];
+  assert.equal(countNodesBySchedulingEligibility(nodes, ''), 3);
+  assert.equal(countNodesBySchedulingEligibility(nodes, 'schedulable'), 2);
+  assert.equal(countNodesBySchedulingEligibility(nodes, 'temporarilyUnschedulable'), 1);
+
+  assert.deepEqual(Object.fromEntries(countNodeTypeOptions(nodes, '')), { A100: 2, H100: 2 });
+  assert.deepEqual(Object.fromEntries(countNodeTypeOptions(nodes, 'schedulable')), { A100: 1, H100: 2 });
+  assert.deepEqual(Object.fromEntries(countNodeTypeOptions(nodes, 'temporarilyUnschedulable')), { A100: 1 });
 });
 
 test('node list and detail share one combined scheduling eligibility status', () => {

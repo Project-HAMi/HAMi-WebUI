@@ -74,7 +74,11 @@ import VChart from 'vue-echarts';
 import BlockBox from '@/components/BlockBox.vue';
 import EllipsisText from '@/components/EllipsisText.vue';
 import TabTop from '@/components/TabTop.vue';
-import { buildDonutDistributionOption, syncDonutHighlight } from '@/components/donut-distribution.mjs';
+import {
+  buildDonutDistributionOption,
+  formatKnownModelLabel,
+  syncDonutHighlight,
+} from '@/components/donut-distribution.mjs';
 import { donutSliceColors } from '@/metrics/vendor-colors.mjs';
 
 const props = defineProps({
@@ -177,9 +181,10 @@ const centerSecondary = computed(() => {
     return t('dashboard.vendorCount', { count }, count);
   }
   const knownCount = pieData.value.filter((item) => item.rawName !== '').length;
-  return knownCount > 0
-    ? t('dashboard.modelCount', { count: knownCount }, knownCount)
-    : t('dashboard.unknownModel');
+  return formatKnownModelLabel(knownCount, {
+    formatCount: (count) => t('dashboard.modelCount', { count }, count),
+    unknown: t('dashboard.unknownModel'),
+  });
 });
 
 const pieDataWithPercent = computed(() => {

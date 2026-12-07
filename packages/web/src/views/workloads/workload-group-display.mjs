@@ -1,4 +1,5 @@
 import { h, resolveComponent } from 'vue';
+import { formatRankingValue } from '../../components/tab-top-state.mjs';
 import { timeParse } from '../../utils/index.js';
 
 const round2 = (value) => {
@@ -173,6 +174,96 @@ export const readClusterCapacity = (reply) => {
   return {
     memoryGiB: Number.isFinite(memMiB) && memMiB > 0 ? memMiB / 1024 : null,
     compute: Number.isFinite(cores) && cores > 0 ? cores / 100 : null,
+  };
+};
+
+export const formatPartialMetricAmount = (value, unit, partial) => (
+  partial && value === 0
+    ? '--'
+    : `${partial ? '≥' : ''}${formatRankingValue(value, unit)}`
+);
+
+export const projectNamespaceAllocation = ({
+  entries = [],
+  metric = 'memory',
+  capacity = null,
+  unit = '',
+  formatShare = (share) => `${Math.round(share * 1000) / 10}%`,
+  palette = [],
+} = {}) => {
+  const isMemory = metric === 'memory';
+  const hasClusterCapacity = Number.isFinite(capacity) && capacity > 0;
+  const rawRows = (Array.isArray(entries) ? entries : [])
+    .map((entry) => ({
+      namespace: entry.namespace,
+      workloads: Number(entry.workloads || 0),
+      value: isMemory ? Number(entry.memoryMib || 0) / 1024 : Number(entry.computeCores || 0) / 100,
+      coresKnown: entry.coresKnown !== false,
+      memoryKnown: entry.memoryKnown !== false,
+    }))
+    .filter((entry) => entry.namespace && (
+      isMemory ? (entry.value > 0 || !entry.memoryKnown) : (entry.value > 0 || !entry.coresKnown)
+    ))
+    .sort((a, b) => b.value - a.value || a.namespace.localeCompare(b.namespace));
+
+  const allocatedSum = rawRows.reduce((acc, item) => acc + item.value, 0);
+  const hasPartial = isMemory
+    ? rawRows.some((row) => !row.memoryKnown)
+    : rawRows.some((row) => !row.coresKnown);
+  // Percentages are against cluster allocatable capacity when confirmed, never clamped on overcommit.
+  const denominator = hasClusterCapacity ? capacity : allocatedSum;
+  const isOvercommitted = hasClusterCapacity && allocatedSum > capacity + 1e-6;
+
+  const rows = rawRows.map((item, index) => {
+    const share = denominator > 0 ? item.value / denominator : 0;
+    const partial = isMemory ? !item.memoryKnown : !item.coresKnown;
+    const nothingCounted = partial && item.value === 0;
+    const showShare = denominator > 0 && !nothingCounted && (hasClusterCapacity || !hasPartial);
+    return {
+      ...item,
+      color: palette.length ? palette[index % palette.length] : '',
+      partial,
+      share,
+      valueDisplay: formatPartialMetricAmount(item.value, unit, partial),
+      shareDisplay: showShare ? `${partial ? '≥' : ''}${formatShare(share)}` : '--',
+    };
+  });
+
+  const remainingCapacity = hasClusterCapacity && !isOvercommitted
+    ? Math.max(0, capacity - allocatedSum)
+    : 0;
+  const unallocatedValue = !hasPartial ? remainingCapacity : 0;
+  const unknownRemainderValue = hasPartial ? remainingCapacity : 0;
+  const overcommitAmountDisplay = isOvercommitted
+    ? formatPartialMetricAmount(allocatedSum - capacity, unit, hasPartial)
+    : '';
+  const summaryPercent = hasClusterCapacity && capacity && !(hasPartial && allocatedSum === 0)
+    ? `${hasPartial ? '≥' : ''}${formatShare(allocatedSum / capacity)}`
+    : '';
+  const centerPrimary = summaryPercent || formatPartialMetricAmount(allocatedSum, '', hasPartial);
+  const centerSecondary = hasClusterCapacity
+    ? `${formatPartialMetricAmount(allocatedSum, '', hasPartial)} / ${formatRankingValue(capacity, unit)}`
+    : unit;
+
+  let footerKind = null;
+  if (unallocatedValue > 0.01) footerKind = 'free';
+  else if (unknownRemainderValue > 0.01) footerKind = 'unknown';
+  else if (isOvercommitted) footerKind = 'over';
+  else if (!hasClusterCapacity) footerKind = 'fallback';
+
+  return {
+    rows,
+    allocatedSum,
+    hasClusterCapacity,
+    hasPartial,
+    isOvercommitted,
+    unallocatedValue,
+    unknownRemainderValue,
+    overcommitAmountDisplay,
+    summaryPercent,
+    centerPrimary,
+    centerSecondary,
+    footerKind,
   };
 };
 

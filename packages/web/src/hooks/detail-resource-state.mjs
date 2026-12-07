@@ -38,6 +38,10 @@ export const isEmptyDetailPayload = (payload) => {
   );
 };
 
+export const isMissingDetailError = (error, reason) => Boolean(
+  error && error.name === 'ApiClientError' && error.status === 404 && error.reason === reason,
+);
+
 export const classifyDetailPayload = (
   payload,
   { identityKeys, expectedIdentity = {} },

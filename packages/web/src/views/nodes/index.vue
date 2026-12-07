@@ -99,6 +99,8 @@ import { matchesKeywords, parseKeywords } from '@/utils/keyword-search.mjs';
 import useFetchList from '@/hooks/useFetchList';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
 import {
+  countNodesBySchedulingEligibility,
+  countNodeTypeOptions,
   getNodeSchedulingEligibilityStatus,
   matchesNodeSchedulingEligibility,
 } from '@/views/nodes/node-status.mjs';
@@ -270,16 +272,9 @@ const handlePageChange = ({ current, pageSize }) => {
 const statusNodeCount = computed(() => {
   const nodes = keywordNodes.value.filter((node) => hasType(node, filters.type));
   return (status) => tableStatus.value === REQUEST_STATUS.READY
-    ? nodes.filter((node) => matchesNodeSchedulingEligibility(node, status)).length : undefined;
+    ? countNodesBySchedulingEligibility(nodes, status) : undefined;
 });
-const typeNodeCounts = computed(() => {
-  const counts = new Map();
-  for (const node of keywordNodes.value) {
-    if (!matchesNodeSchedulingEligibility(node, filters.schedulingEligibility)) continue;
-    for (const type of new Set(node.type ?? [])) counts.set(type, (counts.get(type) ?? 0) + 1);
-  }
-  return counts;
-});
+const typeNodeCounts = computed(() => countNodeTypeOptions(keywordNodes.value, filters.schedulingEligibility));
 // Counts stay hidden until the list loads; a loaded empty list still shows 0.
 const nodeCount = (count = 0) => (tableStatus.value === REQUEST_STATUS.READY ? { count, countLabel: t('node.nodeCount', { count }, count) } : {});
 const clearFilters = () => {

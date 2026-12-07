@@ -53,6 +53,10 @@ export const buildDonutDistributionOption = (data = []) => {
   };
 };
 
+export const formatKnownModelLabel = (knownCount, { formatCount, unknown }) => (
+  knownCount > 0 ? formatCount(knownCount) : unknown
+);
+
 export const syncDonutHighlight = (chart, target) => {
   if (!chart?.dispatchAction || chart.isDisposed?.()) return;
   chart.dispatchAction({ type: 'downplay', seriesIndex: 0 });

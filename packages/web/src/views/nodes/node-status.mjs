@@ -83,3 +83,15 @@ export const matchesNodeSchedulingEligibility = (node, eligibility) => {
   if (eligibility === 'temporarilyUnschedulable') return !schedulable;
   return true;
 };
+
+export const countNodeTypeOptions = (nodes = [], schedulingEligibility = '') => {
+  const counts = new Map();
+  for (const node of nodes) {
+    if (!matchesNodeSchedulingEligibility(node, schedulingEligibility)) continue;
+    for (const type of new Set(node.type ?? [])) counts.set(type, (counts.get(type) ?? 0) + 1);
+  }
+  return counts;
+};
+
+export const countNodesBySchedulingEligibility = (nodes = [], status = '') =>
+  nodes.filter((node) => matchesNodeSchedulingEligibility(node, status)).length;

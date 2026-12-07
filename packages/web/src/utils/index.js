@@ -33,6 +33,10 @@ export function roundToDecimal(num, decimalPlaces) {
   return num;
 }
 
+export const formatFixedPercent = (value, digits = 2) => (
+  Number.isFinite(value) ? `${roundToDecimal(value, digits).toFixed(digits)}%` : '--'
+);
+
 export const getResourceColor = (percentage) => {
   if (percentage >= 80) {
     return '#DC2626';
