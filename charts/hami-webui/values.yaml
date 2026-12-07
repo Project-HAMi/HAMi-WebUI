@@ -12,13 +12,15 @@ vendorNodeSelectors:
   MLU: mlu=on
   Metax: metax-tech.com/gpu.installed=true
 
-# GPU request keys for the pending-workload view. Empty uses the NVIDIA defaults;
-# a list replaces them, so include every count, compute and memory key.
+# Additional accelerator request keys for the pending-workload view (additive,
+# up to 64 custom keys). Default NVIDIA keys and exact keys loaded from
+# hami.deviceConfig are always included.
+# Upgrade note: a nonempty list no longer replaces the default NVIDIA keys.
 scheduling:
   resourceNames: []
 
-# HAMi's device configuration, read for Ascend models and templates. WebUI gets
-# read access to this one ConfigMap.
+# HAMi's device configuration, read for vendor resource keys and Ascend models/templates.
+# WebUI gets read access to this one ConfigMap.
 hami:
   deviceConfig:
     enabled: true

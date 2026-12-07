@@ -102,7 +102,7 @@ The command removes all the Kubernetes components associated with the chart and 
 | frontend.basePath | string | `"/"` | Public URL prefix served by the official Go Web entry; a non-stripping Ingress Prefix must cover it. |
 | frontend.frameAncestors | list or null | `null` | CSP framing allowlist. `null` preserves existing behavior, `[]` blocks framing, and a list allows explicit parents. |
 | fullnameOverride | string | `""`                                                                               |  |
-| hami.deviceConfig.enabled | bool | `true` | Read HAMi's device configuration for Ascend models and templates. Grants read access to that one ConfigMap. |
+| hami.deviceConfig.enabled | bool | `true` | Read HAMi's device configuration for vendor resource keys and Ascend models/templates. Grants read access to that one ConfigMap. |
 | hami.deviceConfig.key | string | `"device-config.yaml"` | Data key holding the device configuration. |
 | hami.deviceConfig.name | string | `"hami-scheduler-device"` | HAMi device configuration ConfigMap, `<HAMi release>-scheduler-device`. |
 | hami.deviceConfig.namespace | string | `"kube-system"` | Namespace where HAMi is installed. |
@@ -161,7 +161,7 @@ The command removes all the Kubernetes components associated with the chart and 
 | resources.limits.memory | string | `"750Mi"` | Memory limit for the single application container. |
 | resources.requests.cpu | string | `"250m"` | CPU request for the single application container. |
 | resources.requests.memory | string | `"750Mi"` | Memory request for the single application container. |
-| scheduling.resourceNames | list | `[]` | GPU request keys for pending-workload discovery. Empty uses default NVIDIA keys; a nonempty list replaces them. Custom keys retain raw quantities. See the [scheduling diagnostics guide](../../docs/operations/scheduling-diagnostics.md). |
+| scheduling.resourceNames | list | `[]` | Additional accelerator request keys for pending-workload discovery (additive, up to 64 entries). Default NVIDIA keys and exact keys loaded from `hami.deviceConfig` are always included; custom keys retain raw quantities. **Upgrade note:** a nonempty list no longer replaces the default NVIDIA keys. See the [scheduling diagnostics guide](../../docs/operations/scheduling-diagnostics.md). |
 | securityContext | object | `{}`                                                                               |  |
 | service.port | int | `3000` | Public SPA and browser API Service port. The internal metrics Service keeps port 8000 separate. |
 | service.type | string | `"ClusterIP"`                                                                      |  |

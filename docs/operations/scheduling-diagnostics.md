@@ -43,8 +43,10 @@ events stay collapsed at the end.
   device constraints, and namespace quotas are also distinct from free capacity.
 - A Pod condition's transition time is not the time of its most recent failed
   scheduling attempt.
-- WebUI recognizes HAMi's device feedback, including custom filter rules and
-  scheduling mode mismatches. It also recognizes common Kubernetes reasons:
+- WebUI recognizes HAMi's device feedback, including custom filter rules,
+  scheduling mode mismatches, and GPU interconnect link constraints
+  (`GPULinkNotFit` / `amd.com/link-bind`, emitted by HAMi v2.11.0+ /
+  `Project-HAMi/HAMi#3191`). It also recognizes common Kubernetes reasons:
   insufficient CPU or host memory, unavailable GPU resources, taints, node
   affinity, cordoned nodes, Pod affinity and anti-affinity, the per-node Pod
   limit, host port conflicts, and volume problems.
@@ -102,7 +104,7 @@ a Pod's allocation until the Pod ends.
 
 ## Configure request discovery
 
-By default workload discovery recognizes positive requests for these exact keys:
+By default, scheduling diagnostics and unallocated request container rows always recognize positive requests for these baseline NVIDIA keys:
 
 ```text
 nvidia.com/gpu
@@ -111,20 +113,28 @@ nvidia.com/gpumem
 nvidia.com/gpumem-percentage
 ```
 
-For custom HAMi resource names or another accelerator, configure the exact keys:
+When `hami.deviceConfig` is enabled and loaded, scheduling request discovery also automatically includes every exact accelerator resource key configured in HAMi's `device-config.yaml` (across NVIDIA, Ascend, Hygon, MetaX, Cambricon, MThreads, AMD, RemoteGPU, and other configured vendors). When the device configuration is unavailable or disabled, discovery falls back to the baseline NVIDIA keys plus any operator-configured keys.
+
+To add extra custom accelerator resource names (additive to the baseline NVIDIA keys and loaded catalog keys), configure the exact keys:
 
 ```yaml
-# Helm values. A nonempty list replaces the defaults.
+# Helm values. Additive: default NVIDIA keys and loaded hami.deviceConfig keys remain active.
 scheduling:
   resourceNames:
     - example.com/gpu
     - example.com/gpu-memory
 ```
 
+> **Upgrade note:** Previously, a nonempty `scheduling.resourceNames` list replaced the default NVIDIA keys. It is now additive—baseline NVIDIA keys and exact keys loaded from `hami.deviceConfig` are always retained.
+
 The corresponding standalone backend setting is `scheduling.resource_names`.
-Names must be qualified Kubernetes resource names. At most 64 unique keys are
-accepted. Include all relevant count, compute, and memory keys. Keys are not
-discovered by looking for the substring `gpu`.
+Names must be qualified Kubernetes resource names. At most 64 custom keys are
+accepted. This exact-key matching applies to scheduling candidates, request
+container rows, and scheduling detail lookups; keys are never guessed from
+vendor prefixes or substrings such as `gpu`. The grouped Workloads view may
+still list a Pod requesting a recognized prefix resource (such as
+`nvidia.com/mig-*`) without scheduling details unless that exact key is also
+configured.
 
 Default NVIDIA resource quantities have known display units. Custom keys keep
 their original names and quantities; their values are not guessed to mean a

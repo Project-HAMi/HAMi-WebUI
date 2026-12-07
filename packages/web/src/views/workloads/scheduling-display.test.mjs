@@ -3,7 +3,7 @@ import test from 'node:test';
 import english from '../../locales/en.js';
 import chinese from '../../locales/zh.js';
 import {
-  describeSchedulingConstraints, formatSchedulingAgo, formatSchedulingDuration, formatSchedulingResource, formatSchedulingWait, formatToleration, getSchedulingChecks,
+  SCHEDULING_REASON_ICONS, describeSchedulingConstraints, formatSchedulingAgo, formatSchedulingDuration, formatSchedulingResource, formatSchedulingWait, formatToleration, getSchedulingChecks,
   getSchedulingDetailError, getSchedulingReasons, getSchedulingRequestTiles, getWorkloadRequestTotals, getSchedulingSummary, schedulingIdentity, tokenizeJSON,
 } from './scheduling-display.mjs';
 
@@ -113,6 +113,33 @@ test('multiple constraints are summarized without repeating aliases or exposing 
   assert.equal(getSchedulingReasons({ reasonCodes: ['NoFeedback'] }, t)[0].label, zh.reason.noFeedback);
 });
 
+test('GPULinkNotFit explains interconnect constraints alone and alongside card count limits in both languages', () => {
+  for (const messages of [zh, en]) {
+    language = messages;
+    const solo = { stage: 'waiting', reasonCodes: ['GPULinkNotFit'], reasonSource: 'hami' };
+    assert.equal(getSchedulingSummary(solo, t), messages.reason.gpuLink);
+    assert.deepEqual(getSchedulingReasons(solo, t), [{ key: 'gpuLink', label: messages.reason.gpuLink }]);
+    assert.deepEqual(getSchedulingChecks(solo, t), [messages.check.gpuLink]);
+
+    const combined = { stage: 'waiting', reasonCodes: ['AllocatedCardsInsufficientRequest', 'GPULinkNotFit'], reasonSource: 'hami' };
+    assert.equal(getSchedulingSummary(combined, t), messages.multipleReasons);
+    assert.deepEqual(getSchedulingReasons(combined, t), [
+      { key: 'devices', label: messages.reason.devices },
+      { key: 'gpuLink', label: messages.reason.gpuLink },
+    ]);
+    assert.deepEqual(getSchedulingChecks(combined, t), [messages.check.resources, messages.check.gpuLink]);
+  }
+  assert.equal(SCHEDULING_REASON_ICONS.gpuLink, 'vgpu-card');
+  for (const key of Object.keys(en.reason)) {
+    if (['gated', 'noFeedback', 'unknown'].includes(key)) continue;
+    assert.ok(SCHEDULING_REASON_ICONS[key], `Missing SchedulingDrawer icon mapping for reason key: ${key}`);
+  }
+  assert.doesNotMatch(en.check.gpuLink, /\bpairs\b/i);
+  assert.match(en.check.gpuLink, /requested count/i);
+  assert.match(zh.check.gpuLink, /申请数量/);
+  language = zh;
+});
+
 test('container requests use the same total resource basis as allocated rows', () => {
   const request = { container: 'main', containerKind: 'regular', resources: [
     { name: 'nvidia.com/gpu', kind: 'count', value: '2' },
@@ -195,6 +222,7 @@ test('scheduling constraints become readable groups and keep unparsed values', (
     { name: 'nodeSelector.pool', value: 'inference' },
     { name: 'nvidia.com/use-gputype', value: 'A100, H100,' },
     { name: 'hami.io/gpu-scheduler-policy', value: 'binpack,spread' },
+    { name: 'amd.com/link-bind', value: 'true' },
     { name: 'priorityClassName', value: 'research-high' },
     { name: 'tolerations', value: JSON.stringify([{ key: 'dedicated', operator: 'Equal', value: 'training', effect: 'NoSchedule' }, { operator: 'Exists' }]) },
     { name: 'affinity', value: JSON.stringify(affinity) },
@@ -205,6 +233,7 @@ test('scheduling constraints become readable groups and keep unparsed values', (
   assert.deepEqual(view.device, [
     { key: 'useGpuType', name: 'nvidia.com/use-gputype', values: ['A100', 'H100'] },
     { key: 'gpuPolicy', name: 'hami.io/gpu-scheduler-policy', values: ['binpack,spread'] },
+    { key: 'linkBind', name: 'amd.com/link-bind', values: ['true'] },
   ]);
   assert.equal(view.priorityClassName, 'research-high');
   assert.deepEqual(view.tolerations, ['dedicated=training:NoSchedule', 'op=Exists']);

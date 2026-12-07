@@ -15,6 +15,7 @@ const REASONS = Object.freeze({
   ResourceQuotaNotFit: 'quota',
   CardNotFoundCustomFilterRule: 'customFilter',
   ModeNotFit: 'mode',
+  GPULinkNotFit: 'gpuLink',
   InsufficientCPU: 'cpu',
   InsufficientHostMemory: 'hostMemory',
   ExtendedResourceUnavailable: 'extendedResource',
@@ -30,6 +31,15 @@ const REASONS = Object.freeze({
   SchedulingGated: 'gated',
   NoFeedback: 'noFeedback',
   UnknownSchedulingReason: 'unknown',
+});
+
+export const SCHEDULING_REASON_ICONS = Object.freeze({
+  memory: 'node-memory-total', hostMemory: 'node-memory-total', cpu: 'node-cpu-total',
+  core: 'vgpu-core', coreExhausted: 'vgpu-core',
+  slots: 'vgpu-card', devices: 'vgpu-card', model: 'vgpu-card', uuid: 'vgpu-card', health: 'vgpu-card', cordoned: 'vgpu-card',
+  exclusive: 'vgpu-card', numa: 'vgpu-card', mig: 'vgpu-card', customFilter: 'vgpu-card', mode: 'vgpu-card', gpuLink: 'vgpu-card',
+  quota: 'vgpu-resource', extendedResource: 'vgpu-resource', pvc: 'vgpu-resource', pvcMissing: 'vgpu-resource', volumeAffinity: 'vgpu-resource',
+  taint: 'vgpu-node', affinity: 'vgpu-node', nodeUnschedulable: 'vgpu-node', podAffinity: 'vgpu-node', podCapacity: 'vgpu-node', hostPort: 'vgpu-node',
 });
 
 export const getSchedulingReasons = (pod = {}, t) => [...new Set(
@@ -61,6 +71,7 @@ export const getSchedulingChecks = (pod = {}, t, containerName) => {
     if (reason === 'memory') return 'memory';
     if (['core', 'coreExhausted'].includes(reason)) return 'compute';
     if (['slots', 'devices'].includes(reason)) return 'resources';
+    if (reason === 'gpuLink') return 'gpuLink';
     if (['model', 'uuid', 'exclusive', 'numa', 'mig', 'customFilter', 'mode'].includes(reason)) return 'deviceConstraints';
     if (['health', 'cordoned'].includes(reason)) return 'deviceHealth';
     if (reason === 'quota') return 'quota';
@@ -174,6 +185,7 @@ const DEVICE_CONSTRAINTS = Object.freeze({
   'hami.io/node-scheduler-policy': 'nodePolicy',
   'hami.io/gpu-scheduler-policy': 'gpuPolicy',
   'nvidia.com/numa-bind': 'numaBind',
+  'amd.com/link-bind': 'linkBind',
 });
 
 const DEVICE_LIST_CONSTRAINTS = new Set(['useGpuType', 'noUseGpuType', 'useGpuUuid', 'noUseGpuUuid']);
