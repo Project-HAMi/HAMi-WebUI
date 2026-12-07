@@ -2,6 +2,15 @@ name: PR Go Checks
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'server/go.mod'
+      - 'server/go.sum'
+      - 'server/.go-version'
+      - 'server/Makefile'
+      - '.github/workflows/pr-go.yaml'
   pull_request:
     branches:
       - main
@@ -20,9 +29,11 @@ concurrency:
 jobs:
   # Only run the Go jobs when the backend (server/) or this workflow changed.
   changes:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     outputs:
       go: ${{ github.event_name != 'pull_request' || steps.filter.outputs.go == 'true' }}
+      protoc_arm64: ${{ github.event_name != 'pull_request' || steps.filter.outputs.protoc_arm64 == 'true' }}
     steps:
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -34,6 +45,53 @@ jobs:
               - 'scripts/verify-toolchain-versions.sh'
               - 'test/contracts/**'
               - '.github/workflows/pr-go.yaml'
+            protoc_arm64:
+              - 'server/hack/install-protoc.sh'
+              - '.github/workflows/pr-go.yaml'
+
+  # Warm trusted main-branch Go module/build and codegen tool caches whenever
+  # dependency or generator versions change so new PRs start warm.
+  warm-go-cache:
+    name: Warm main Go caches
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/.go-version
+          cache-dependency-path: server/go.sum
+      - name: Restore codegen tools cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-codegen-bin
+          key: go-codegen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/Makefile', 'server/.go-version') }}
+      - name: Install checksum-verified protoc
+        run: |
+          bash hack/install-protoc.sh "${RUNNER_TEMP}/protoc"
+          echo "${RUNNER_TEMP}/protoc/bin" >>"${GITHUB_PATH}"
+      - name: Ensure codegen tools (wire / kratos / protoc-gen-*)
+        shell: bash
+        run: |
+          set -euo pipefail
+          gobin="${RUNNER_TEMP}/go-codegen-bin"
+          mkdir -p "${gobin}"
+          export GOBIN="${gobin}"
+          export PATH="${gobin}:${PATH}"
+          echo "${gobin}" >>"${GITHUB_PATH}"
+          if ! make check-proto-tools >/dev/null 2>&1; then
+            make install-deps
+            make check-proto-tools
+          fi
+      - name: Warm Go module and compile cache
+        run: |
+          make generate
+          go build -mod=readonly ./...
 
   # `make generate` (proto + wire) is mandatory before build/vet/test because
   # the generated code is NOT committed (server/.gitignore ignores *.pb.go and
@@ -41,7 +99,7 @@ jobs:
   build-test:
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.go == 'true'
+    if: github.event_name != 'push' && needs.changes.outputs.go == 'true'
     defaults:
       run:
         working-directory: server
@@ -56,12 +114,28 @@ jobs:
           cache-dependency-path: server/go.sum
       - name: Verify toolchain versions
         run: bash ../scripts/verify-toolchain-versions.sh
+      - name: Restore codegen tools cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-codegen-bin
+          key: go-codegen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/Makefile', 'server/.go-version') }}
       - name: Install checksum-verified protoc
         run: |
           bash hack/install-protoc.sh "${RUNNER_TEMP}/protoc"
           echo "${RUNNER_TEMP}/protoc/bin" >>"${GITHUB_PATH}"
       - name: Install codegen tools (wire / kratos / protoc-gen-*)
-        run: make install-deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          gobin="${RUNNER_TEMP}/go-codegen-bin"
+          mkdir -p "${gobin}"
+          export GOBIN="${gobin}"
+          export PATH="${gobin}:${PATH}"
+          echo "${gobin}" >>"${GITHUB_PATH}"
+          if ! make check-proto-tools >/dev/null 2>&1; then
+            make install-deps
+            make check-proto-tools
+          fi
       - name: Generate, build, vet, and test
         run: make verify
       - name: golangci-lint
@@ -80,7 +154,7 @@ jobs:
     name: Verify arm64 protoc installer
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.go == 'true'
+    if: github.event_name != 'push' && needs.changes.outputs.protoc_arm64 == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,7 +175,7 @@ jobs:
       - changes
       - build-test
       - protoc-arm64
-    if: always()
+    if: github.event_name != 'push' && always()
     steps:
       - name: Aggregate Go check results
         run: |
@@ -109,16 +183,12 @@ jobs:
             echo "Go change detection did not complete successfully: ${{ needs.changes.result }}"
             exit 1
           fi
-          if [[ "${{ needs.changes.outputs.go }}" != "true" ]]; then
-            echo "No Go-relevant changes; skipping."
-            exit 0
+          if [[ "${{ needs.changes.outputs.go }}" == "true" && "${{ needs.build-test.result }}" != "success" ]]; then
+            echo "Go build-test did not complete successfully: ${{ needs.build-test.result }}"
+            exit 1
           fi
-          for result in \
-            "${{ needs.build-test.result }}" \
-            "${{ needs.protoc-arm64.result }}"; do
-            if [[ "${result}" != "success" ]]; then
-              echo "Go checks did not complete successfully: ${result}"
-              exit 1
-            fi
-          done
+          if [[ "${{ needs.changes.outputs.protoc_arm64 }}" == "true" && "${{ needs.protoc-arm64.result }}" != "success" ]]; then
+            echo "arm64 protoc check did not complete successfully: ${{ needs.protoc-arm64.result }}"
+            exit 1
+          fi
           echo "All Go checks passed."
