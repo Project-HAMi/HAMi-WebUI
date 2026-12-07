@@ -66,17 +66,11 @@ jobs:
         with:
           go-version-file: server/.go-version
           cache-dependency-path: server/go.sum
-      - name: Compute codegen tool cache key
-        id: codegen-key
-        shell: bash
-        run: |
-          hash=$(grep -E '^[A-Z0-9_]+_VERSION[[:space:]]*\?=' Makefile | sort | sha256sum | awk '{print $1}')
-          echo "hash=${hash}" >>"${GITHUB_OUTPUT}"
       - name: Restore codegen tools cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/go-codegen-bin
-          key: go-codegen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/.go-version') }}-${{ steps.codegen-key.outputs.hash }}
+          key: go-codegen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/Makefile', 'server/.go-version') }}
       - name: Install checksum-verified protoc
         run: |
           bash hack/install-protoc.sh "${RUNNER_TEMP}/protoc"
@@ -120,17 +114,11 @@ jobs:
           cache-dependency-path: server/go.sum
       - name: Verify toolchain versions
         run: bash ../scripts/verify-toolchain-versions.sh
-      - name: Compute codegen tool cache key
-        id: codegen-key
-        shell: bash
-        run: |
-          hash=$(grep -E '^[A-Z0-9_]+_VERSION[[:space:]]*\?=' Makefile | sort | sha256sum | awk '{print $1}')
-          echo "hash=${hash}" >>"${GITHUB_OUTPUT}"
       - name: Restore codegen tools cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/go-codegen-bin
-          key: go-codegen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/.go-version') }}-${{ steps.codegen-key.outputs.hash }}
+          key: go-codegen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/Makefile', 'server/.go-version') }}
       - name: Install checksum-verified protoc
         run: |
           bash hack/install-protoc.sh "${RUNNER_TEMP}/protoc"
