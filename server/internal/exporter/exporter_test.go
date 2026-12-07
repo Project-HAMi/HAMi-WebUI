@@ -2,11 +2,15 @@ package exporter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,11 +18,13 @@ import (
 	viewv1 "vgpu/api/observability/v1"
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
+	"vgpu/internal/data/prom"
 	"vgpu/internal/provider/metax"
 	"vgpu/internal/resourceview"
 
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/model"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
@@ -324,7 +330,7 @@ func TestOptionalDeviceTelemetryDistinguishesMissingNonFiniteAndZero(t *testing.
 		for _, tt := range tests {
 			t.Run(reader.name+"/"+tt.name, func(t *testing.T) {
 				generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{tt.response}}}
-				value, err := reader.read(generator, biz.NvidiaGPUDevice)
+				value, err := reader.read(generator, biz.CambriconGPUDevice)
 				if tt.wantPresent {
 					if err != nil || value != tt.wantValue {
 						t.Fatalf("optional telemetry = (%v, %v), want (%v, nil)", value, err, tt.wantValue)
@@ -399,31 +405,6 @@ func TestFanSpeedAppliesProviderCapabilitiesAndSentinels(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestLastXIDErrorCodeUsesNvidiaMetricAndRejectsUnsupportedProvider(t *testing.T) {
-	t.Run("NVIDIA", func(t *testing.T) {
-		querier := &fakeInstantQuerier{responses: []*pb.InstantResponse{instantValue(79)}}
-		generator := &MetricsGenerator{monitorService: querier}
-		value, err := generator.lastXIDErrorCode(context.Background(), biz.NvidiaGPUDevice, "GPU-1")
-		if err != nil || value != 79 {
-			t.Fatalf("last XID error code = (%v, %v), want (79, nil)", value, err)
-		}
-		if len(querier.queries) != 1 || querier.queries[0] != `avg(DCGM_FI_DEV_XID_ERRORS{UUID="GPU-1"})` {
-			t.Fatalf("queries = %v, want the NVIDIA XID query", querier.queries)
-		}
-	})
-
-	t.Run("unsupported provider", func(t *testing.T) {
-		querier := &fakeInstantQuerier{}
-		generator := &MetricsGenerator{monitorService: querier}
-		if _, err := generator.lastXIDErrorCode(context.Background(), "unsupported", "GPU-1"); err == nil {
-			t.Fatal("unsupported provider returned a nil error")
-		}
-		if len(querier.queries) != 0 {
-			t.Fatalf("unsupported provider made %d queries, want 0", len(querier.queries))
-		}
-	})
 }
 
 func TestLastXIDErrorMetricDescriptorNamesTheRawDiagnosticCode(t *testing.T) {
@@ -726,15 +707,15 @@ func TestGenerateDeviceMetricsExportsOnlyPresentFiniteOptionalTelemetry(t *testi
 		t.Run(tt.name, func(t *testing.T) {
 			responses := map[string]*pb.InstantResponse{}
 			if tt.response != nil {
-				responses[`avg(DCGM_FI_DEV_GPU_TEMP{UUID="`+tt.deviceID+`"})`] = tt.response
-				responses[`avg(DCGM_FI_DEV_MEMORY_TEMP{UUID="`+tt.deviceID+`"})`] = tt.response
-				responses[`avg(DCGM_FI_DEV_POWER_USAGE{UUID="`+tt.deviceID+`"})`] = tt.response
-				responses[`avg(DCGM_FI_DEV_FAN_SPEED{UUID="`+tt.deviceID+`"})`] = tt.response
+				responses[`avg(mlu_temperature{uuid="`+tt.deviceID+`"})`] = tt.response
+				responses[`avg(mlu_memory_temperature{uuid="`+tt.deviceID+`",memory_die=""})`] = tt.response
+				responses[`avg(mlu_power_usage{uuid="`+tt.deviceID+`",vf=""})`] = tt.response
+				responses[`avg(mlu_fan_speed{uuid="`+tt.deviceID+`"})`] = tt.response
 			}
 			generator := newDeviceMetricsTestGenerator(
 				&biz.DeviceInfo{
 					Id: tt.deviceID, Devmem: 40960, Devcore: 100, Count: 1,
-					Type: "A100", NodeName: "node-optional", Provider: biz.NvidiaGPUDevice,
+					Type: "MLU370", NodeName: "node-optional", Provider: biz.CambriconGPUDevice,
 				},
 				responses,
 			)
@@ -743,12 +724,12 @@ func TestGenerateDeviceMetricsExportsOnlyPresentFiniteOptionalTelemetry(t *testi
 			if err := generator.GenerateDeviceMetrics(context.Background()); err != nil {
 				t.Fatalf("GenerateDeviceMetrics() error = %v", err)
 			}
-			labels := []string{"node-optional", biz.NvidiaGPUDevice, "A100", tt.deviceID, "", ""}
+			labels := []string{"node-optional", biz.CambriconGPUDevice, "MLU370", tt.deviceID, "", ""}
 			for _, gauge := range []*prometheus.GaugeVec{
 				HamiDeviceTemperature,
 				HamiDeviceMemoryTemperature,
 				HamiDevicePower,
-				HamiDeviceFanSpeedP,
+				HamiDeviceFanSpeedR,
 			} {
 				assertGaugeTracked(t, generator, gauge, labels, tt.wantTracked)
 				if tt.wantTracked {
@@ -819,35 +800,41 @@ func TestGenerateDeviceMetricsAppliesFanCapabilitiesAndSentinels(t *testing.T) {
 }
 
 func TestGenerateDeviceMetricsExportsOnlyPresentXIDErrorCodes(t *testing.T) {
+	now := time.Unix(1760000000, 0).UTC()
+	ptr := func(v float64) *float64 { return &v }
 	tests := []struct {
 		name        string
 		deviceID    string
-		response    *pb.InstantResponse
+		value       *float64
 		wantTracked bool
 		wantValue   float64
 	}{
 		{name: "missing", deviceID: "GPU-xid-missing"},
-		{name: "no error", deviceID: "GPU-xid-zero", response: instantValue(0), wantTracked: true},
-		{name: "informational code", deviceID: "GPU-xid-45", response: instantValue(45), wantTracked: true, wantValue: 45},
-		{name: "fallen off bus code", deviceID: "GPU-xid-79", response: instantValue(79), wantTracked: true, wantValue: 79},
-		{name: "NaN", deviceID: "GPU-xid-nan", response: instantValue(float32(math.NaN()))},
-		{name: "positive infinity", deviceID: "GPU-xid-pos-inf", response: instantValue(float32(math.Inf(1)))},
-		{name: "negative infinity", deviceID: "GPU-xid-neg-inf", response: instantValue(float32(math.Inf(-1)))},
+		{name: "no error", deviceID: "GPU-xid-zero", value: ptr(0), wantTracked: true},
+		{name: "informational code", deviceID: "GPU-xid-45", value: ptr(45), wantTracked: true, wantValue: 45},
+		{name: "fallen off bus code", deviceID: "GPU-xid-79", value: ptr(79), wantTracked: true, wantValue: 79},
+		{name: "NaN", deviceID: "GPU-xid-nan", value: ptr(math.NaN())},
+		{name: "positive infinity", deviceID: "GPU-xid-pos-inf", value: ptr(math.Inf(1))},
+		{name: "negative infinity", deviceID: "GPU-xid-neg-inf", value: ptr(math.Inf(-1))},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			responses := map[string]*pb.InstantResponse{}
-			if tt.response != nil {
-				responses[`avg(DCGM_FI_DEV_XID_ERRORS{UUID="`+tt.deviceID+`"})`] = tt.response
-			}
 			generator := newDeviceMetricsTestGenerator(
 				&biz.DeviceInfo{
 					Id: tt.deviceID, Devmem: 40960, Devcore: 100, Count: 1,
 					Type: "A100", NodeName: "node-xid", Provider: biz.NvidiaGPUDevice,
 				},
-				responses,
+				nil,
 			)
+			generator.now = func() time.Time { return now }
+			if tt.value != nil {
+				generator.deviceExtras = map[resourceview.DeviceIdentity]deviceTelemetryExtras{
+					{Provider: biz.NvidiaGPUDevice, Node: "node-xid", DeviceID: tt.deviceID}: {
+						lastErrorCode: telemetryScalar{value: *tt.value, sampleAt: now, known: true},
+					},
+				}
+			}
 			t.Cleanup(func() { deleteTrackedTestCells(generator) })
 
 			if err := generator.GenerateDeviceMetrics(context.Background()); err != nil {
@@ -1540,22 +1527,22 @@ func TestSGPUTaskQueriesResolvePhysicalUUID(t *testing.T) {
 
 func TestSumMigInstanceMemoryAndDeviceSupplementalObservations(t *testing.T) {
 	const uuid = "GPU-parent"
-	sample := func(id, field string, value float64, extra ...map[string]string) *pb.Sample {
-		metric := map[string]string{
-			"UUID":     uuid,
-			"GPU_I_ID": id,
-			"instance": "exporter",
-			"__name__": "DCGM_FI_DEV_FB_" + field,
+	sample := func(id, field string, value float64, extra ...map[string]string) *model.Sample {
+		metric := model.Metric{
+			"UUID":                model.LabelValue(uuid),
+			"GPU_I_ID":            model.LabelValue(id),
+			"instance":            "exporter",
+			model.MetricNameLabel: model.LabelValue("DCGM_FI_DEV_FB_" + field),
 		}
 		for _, kv := range extra {
 			for k, v := range kv {
-				metric[k] = v
+				metric[model.LabelName(k)] = model.LabelValue(v)
 			}
 		}
-		return &pb.Sample{Metric: metric, Value: float32(value)}
+		return &model.Sample{Metric: metric, Value: model.SampleValue(value)}
 	}
 
-	rows := []*pb.Sample{sample("0", "USED", 10240), sample("0", "FREE", 10240)}
+	rows := model.Vector{sample("0", "USED", 10240), sample("0", "FREE", 10240)}
 	for _, id := range []string{"2", "3", "4", "5", "6"} {
 		rows = append(rows, sample(id, "USED", 5120), sample(id, "FREE", 5120))
 	}
@@ -1577,19 +1564,19 @@ func TestSumMigInstanceMemoryAndDeviceSupplementalObservations(t *testing.T) {
 	}
 
 	usedZero := sample("0", "USED", 0)
-	if u, tot, ok := sumMigInstanceMemory([]*pb.Sample{usedZero}, uuid); !ok || u != 0 || tot != nil {
+	if u, tot, ok := sumMigInstanceMemory(model.Vector{usedZero}, uuid); !ok || u != 0 || tot != nil {
 		t.Fatalf("measured zero without FREE = (%d, %v, %v), want (0, nil, true)", u, tot, ok)
 	}
-	if u, tot, ok := sumMigInstanceMemory([]*pb.Sample{usedZero, sample("0", "FREE", 1024)}, uuid); !ok || u != 0 || tot == nil || *tot != 1024*1024*1024 {
+	if u, tot, ok := sumMigInstanceMemory(model.Vector{usedZero, sample("0", "FREE", 1024)}, uuid); !ok || u != 0 || tot == nil || *tot != 1024*1024*1024 {
 		t.Fatalf("measured zero with FREE = (%d, %v, %v), want (0, 1GiB, true)", u, tot, ok)
 	}
-	if _, _, ok := sumMigInstanceMemory([]*pb.Sample{usedZero, sample("1", "FREE", 5120)}, uuid); ok {
+	if _, _, ok := sumMigInstanceMemory(model.Vector{usedZero, sample("1", "FREE", 5120)}, uuid); ok {
 		t.Fatal("expected missing GI usage on GI 1 to be rejected")
 	}
 
 	pod := map[string]string{"pod": "training", "container": "worker"}
 	process := map[string]string{"pod": "training", "container": "worker", "pod_uid": "workload-uid"}
-	procRows := []*pb.Sample{
+	procRows := model.Vector{
 		sample("0", "USED", 10240, pod),
 		sample("0", "FREE", 10240, pod),
 		sample("0", "USED", 512, process),
@@ -1602,16 +1589,71 @@ func TestSumMigInstanceMemoryAndDeviceSupplementalObservations(t *testing.T) {
 	if _, _, ok := sumMigInstanceMemory(procRows[2:], uuid); ok {
 		t.Fatal("expected process-only GI rows to be rejected")
 	}
-	if _, _, ok := sumMigInstanceMemory([]*pb.Sample{
+	if _, _, ok := sumMigInstanceMemory(model.Vector{
 		usedZero,
 		sample("1", "USED", 5120, map[string]string{"pod_uid": "workload-uid"}),
 	}, uuid); ok {
 		t.Fatal("expected missing instance-wide reading on GI 1 to withhold MIG aggregate")
 	}
 
+	// Sub-MiB bytes + floored legacy MiB on MIG instances reconcile cleanly and retain exact bytes,
+	// including >70 GiB values whose exact byte count exceeds float32 mantissa precision.
+	const largeUsedBytes int64 = 70<<30 - 4096 // 75,161,923,584 bytes -> floor 71,679 MiB
+	const largeFreeBytes int64 = 10<<30 + 4096 // 10,737,422,336 bytes -> floor 10,240 MiB
+	floorRows := model.Vector{
+		sample("0", "USED", 71679),
+		sample("0", "USED_BYTES", float64(largeUsedBytes)),
+		sample("0", "FREE", 10240),
+		sample("0", "FREE_BYTES", float64(largeFreeBytes)),
+	}
+	if u, tot, ok := sumMigInstanceMemory(floorRows, uuid); !ok || tot == nil || u != largeUsedBytes || *tot != largeUsedBytes+largeFreeBytes {
+		t.Fatalf("large sub-MiB floor MIG reconciliation = (%d, %v, %v), want (%d, %d, true)", u, tot, ok, largeUsedBytes, largeUsedBytes+largeFreeBytes)
+	}
+	if _, _, ok := sumMigInstanceMemory(model.Vector{sample("0", "USED", 71680), sample("0", "USED_BYTES", float64(largeUsedBytes))}, uuid); ok {
+		t.Fatal("expected mismatched floored MIG MiB vs bytes to be rejected")
+	}
+
 	now := time.Unix(1760000000, 0).UTC()
 	migUUID := "GPU-mig-1"
+	migIdentity := resourceview.DeviceIdentity{
+		Provider: biz.NvidiaGPUDevice,
+		Node:     "node-1",
+		NodeUID:  "node-uid-1",
+		DeviceID: migUUID,
+	}
+	promServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q := r.FormValue("query")
+		if !strings.Contains(q, "DCGM_FI_DEV_FB_(USED|FREE)") {
+			t.Fatalf("unexpected MIG prom query: %s", q)
+		}
+		type entry struct {
+			Metric map[string]string `json:"metric"`
+			Value  [2]any            `json:"value"`
+		}
+		ts := float64(now.UnixMilli()) / 1000
+		rows := []entry{
+			{Metric: map[string]string{"UUID": migUUID, "GPU_I_ID": "0", "instance": "exp", "__name__": "DCGM_FI_DEV_FB_USED"}, Value: [2]any{ts, "71679"}},
+			{Metric: map[string]string{"UUID": migUUID, "GPU_I_ID": "0", "instance": "exp", "__name__": "DCGM_FI_DEV_FB_USED_BYTES"}, Value: [2]any{ts, strconv.FormatInt(largeUsedBytes, 10)}},
+			{Metric: map[string]string{"UUID": migUUID, "GPU_I_ID": "0", "instance": "exp", "__name__": "DCGM_FI_DEV_FB_FREE"}, Value: [2]any{ts, "10240"}},
+			{Metric: map[string]string{"UUID": migUUID, "GPU_I_ID": "0", "instance": "exp", "__name__": "DCGM_FI_DEV_FB_FREE_BYTES"}, Value: [2]any{ts, strconv.FormatInt(largeFreeBytes, 10)}},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data":   map[string]any{"resultType": "vector", "result": rows},
+		})
+	}))
+	defer promServer.Close()
+	promClient, err := prom.NewClient(promServer.URL, 2*time.Second, prom.HTTPConfig{}, log.NewStdLogger(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tempQty, _ := supplementalFloatQuantity(52, "celsius", now)
+	powerQty, _ := supplementalFloatQuantity(135, "watts", now)
 	gen := &MetricsGenerator{
+		promClient: promClient,
 		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{{
 			Id:       migUUID,
 			AliasId:  migUUID,
@@ -1622,21 +1664,15 @@ func TestSumMigInstanceMemoryAndDeviceSupplementalObservations(t *testing.T) {
 			Mode:     "mig",
 			Devmem:   81920,
 		}}}, log.NewStdLogger(io.Discard)),
+		observations: resourceview.DeviceObservations{
+			migIdentity: {
+				TemperatureCelsius: tempQty,
+				PowerWatts:         powerQty,
+			},
+		},
 		monitorService: &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
-			q := req.GetQuery()
-			switch {
-			case strings.Contains(q, "DCGM_FI_DEV_GPU_TEMP"):
-				return instantValue(52), nil
-			case strings.Contains(q, "DCGM_FI_DEV_POWER_USAGE"):
-				return instantValue(135), nil
-			case strings.Contains(q, "DCGM_FI_DEV_FB_(USED|FREE)"):
-				return &pb.InstantResponse{Data: []*pb.Sample{
-					{Metric: map[string]string{"UUID": migUUID, "GPU_I_ID": "0", "instance": "exp", "__name__": "DCGM_FI_DEV_FB_USED"}, Value: 2048},
-					{Metric: map[string]string{"UUID": migUUID, "GPU_I_ID": "0", "instance": "exp", "__name__": "DCGM_FI_DEV_FB_FREE"}, Value: 6144},
-				}}, nil
-			default:
-				return &pb.InstantResponse{}, nil
-			}
+			t.Fatalf("MIG fallback must not route through float32 MonitorService: %s", req.GetQuery())
+			return nil, nil
 		}},
 		now: func() time.Time { return now },
 		log: log.NewHelper(log.NewStdLogger(io.Discard)),
@@ -1660,11 +1696,11 @@ func TestSumMigInstanceMemoryAndDeviceSupplementalObservations(t *testing.T) {
 	if v, ok := obs.PowerWatts.KnownValue(); !ok || v != 135 {
 		t.Fatalf("PowerWatts = (%v, %v), want (135, true)", v, ok)
 	}
-	if obs.MigMemoryUsedBytes.Value == nil || obs.MigMemoryUsedBytes.Value.Value() != 2048*1024*1024 {
-		t.Fatalf("MigMemoryUsedBytes = %+v, want 2GiB", obs.MigMemoryUsedBytes.Value)
+	if obs.MigMemoryUsedBytes.Value == nil || obs.MigMemoryUsedBytes.Value.Value() != largeUsedBytes {
+		t.Fatalf("MigMemoryUsedBytes = %+v, want %d", obs.MigMemoryUsedBytes.Value, largeUsedBytes)
 	}
-	if obs.MigMemoryTotalBytes.Value == nil || obs.MigMemoryTotalBytes.Value.Value() != 8192*1024*1024 {
-		t.Fatalf("MigMemoryTotalBytes = %+v, want 8GiB", obs.MigMemoryTotalBytes.Value)
+	if obs.MigMemoryTotalBytes.Value == nil || obs.MigMemoryTotalBytes.Value.Value() != largeUsedBytes+largeFreeBytes {
+		t.Fatalf("MigMemoryTotalBytes = %+v, want %d", obs.MigMemoryTotalBytes.Value, largeUsedBytes+largeFreeBytes)
 	}
 }
 

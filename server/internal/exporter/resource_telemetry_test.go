@@ -52,11 +52,16 @@ func TestPhysicalExporterObservationsEndToEnd(t *testing.T) {
 		}
 		var rows model.Vector
 		add := func(name string, l model.Metric, v float64) {
+			if !strings.Contains(expr, sampleValuePrefix+name) {
+				return
+			}
 			l = l.Clone()
 			l[model.MetricNameLabel] = model.LabelValue(name)
+			l[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
 			rows = append(rows, &model.Sample{Metric: l, Value: model.SampleValue(v), Timestamp: model.Time(evalAt.UnixMilli())})
 			ts := l.Clone()
-			ts[model.MetricNameLabel] = model.LabelValue(sampleTimePrefix + name)
+			delete(ts, model.MetricNameLabel)
+			ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
 			rows = append(rows, &model.Sample{Metric: ts, Value: model.SampleValue(float64(original.UnixMilli()) / 1000), Timestamp: model.Time(evalAt.UnixMilli())})
 		}
 		a := model.Metric{"job": "npu", "instance": "h:8082", "node": "host"}
@@ -196,8 +201,10 @@ func TestTimestampMismatchAndDuplicateTargets(t *testing.T) {
 		t.Fatal("duplicate target marked usable")
 	}
 	query := func(context.Context, string, time.Time) (model.Value, error) {
-		return model.Vector{{Metric: model.Metric{"__name__": "up", "instance": "a"}, Value: 1},
-			{Metric: model.Metric{"__name__": sampleTimePrefix + "up", "instance": "b"}, Value: 1794661258}}, nil
+		return model.Vector{
+			{Metric: model.Metric{"__name__": "up", sampleRoleLabel: sampleValuePrefix + "up", "instance": "a"}, Value: 1},
+			{Metric: model.Metric{sampleRoleLabel: sampleTimePrefix + "up", "instance": "b"}, Value: 1794661258},
+		}, nil
 	}
 	_, err := queryFamilies(context.Background(), query, []string{"up"}, "", now)
 	if !errors.Is(err, provider.ErrTelemetryInvalid) {
@@ -210,20 +217,37 @@ func TestTelemetryTimestampsAreTakenAtTheRawSelector(t *testing.T) {
 	// Prometheus, even when that function changed only labels.
 	filter := `{node="test"}`
 	names := []string{"util", "used"}
+	at := time.UnixMilli(1760000000000).UTC()
+	sampled := at.Add(-5 * time.Second)
 	query := func(_ context.Context, expr string, _ time.Time) (model.Value, error) {
+		if strings.Contains(expr, "or on(__name__)") {
+			t.Fatalf("query uses VictoriaMetrics-incompatible or on(__name__): %s", expr)
+		}
 		for _, name := range names {
 			selector := name + filter
-			if !strings.Contains(expr, "timestamp("+selector+")") || !strings.Contains(expr, sampleTimePrefix+name) {
-				t.Fatalf("original sample time lost: %s", expr)
+			if !strings.Contains(expr, "timestamp("+selector+")") ||
+				!strings.Contains(expr, sampleTimePrefix+name) ||
+				!strings.Contains(expr, sampleValuePrefix+name) {
+				t.Fatalf("original sample time or role tag lost: %s", expr)
 			}
 		}
 		if strings.Count(expr, "timestamp(") != len(names) {
 			t.Fatal("unexpected timestamp evaluations", expr)
 		}
-		return model.Vector{}, nil
+		return model.Vector{
+			{Metric: model.Metric{"__name__": "util", sampleRoleLabel: sampleValuePrefix + "util", "node": "test"}, Value: 42},
+			{Metric: model.Metric{sampleRoleLabel: sampleTimePrefix + "util", "node": "test"}, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000)},
+		}, nil
 	}
-	if _, err := queryFamilies(context.Background(), query, names, filter, time.Now()); err != nil {
+	got, err := queryFamilies(context.Background(), query, names, filter, at)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(got["util"]) != 1 || got["util"][0].Value != 42 {
+		t.Fatalf("decoded util samples = %+v, want 1 sample with value 42", got["util"])
+	}
+	if _, leaked := got["util"][0].Labels[sampleRoleLabel]; leaked {
+		t.Fatalf("internal role label leaked into decoded sample labels: %+v", got["util"][0].Labels)
 	}
 }
 
@@ -247,8 +271,10 @@ func TestTelemetryEvaluationSharesPrometheusMillisecondBoundary(t *testing.T) {
 			sampled = sampleAt
 		}
 		labels[model.MetricNameLabel] = model.LabelValue(name)
+		labels[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
 		ts := labels.Clone()
-		ts[model.MetricNameLabel] = model.LabelValue(sampleTimePrefix + name)
+		delete(ts, model.MetricNameLabel)
+		ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
 		return model.Vector{{Metric: labels, Value: 1}, {Metric: ts, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000)}}, nil
 	}
 	if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
@@ -360,9 +386,10 @@ func TestTelemetryBatchSplits64To16OnOverflowSeriesLimitAndChunkTimeout(t *testi
 	}
 	facts := resourceview.Snapshot{At: at, NodeCoverage: completeCoverage("node", "shared_node_informer", 1), Devices: devices}
 	sampleRow := func(name, uuid string, val float64) model.Vector {
-		l := model.Metric{model.MetricNameLabel: model.LabelValue(name), "UUID": model.LabelValue(uuid), "node": "host", "job": "dcgm", "instance": "host:9400"}
+		l := model.Metric{model.MetricNameLabel: model.LabelValue(name), sampleRoleLabel: model.LabelValue(sampleValuePrefix + name), "UUID": model.LabelValue(uuid), "node": "host", "job": "dcgm", "instance": "host:9400"}
 		ts := l.Clone()
-		ts[model.MetricNameLabel] = model.LabelValue(sampleTimePrefix + name)
+		delete(ts, model.MetricNameLabel)
+		ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
 		return model.Vector{
 			{Metric: l, Value: model.SampleValue(val), Timestamp: model.Time(at.UnixMilli())},
 			{Metric: ts, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000), Timestamp: model.Time(at.UnixMilli())},
@@ -478,11 +505,15 @@ func TestTelemetryUpQueryIsScopedToObservedInstancesAndChunked(t *testing.T) {
 	query := func(_ context.Context, expr string, _ time.Time) (model.Value, error) {
 		var rows model.Vector
 		add := func(name string, l model.Metric, v float64) {
+			if !strings.Contains(expr, sampleValuePrefix+name) {
+				return
+			}
 			m := l.Clone()
 			m[model.MetricNameLabel] = model.LabelValue(name)
+			m[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
 			rows = append(rows, &model.Sample{Metric: m, Value: model.SampleValue(v), Timestamp: model.Time(at.UnixMilli())})
 			ts := l.Clone()
-			ts[model.MetricNameLabel] = model.LabelValue(sampleTimePrefix + name)
+			ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
 			rows = append(rows, &model.Sample{Metric: ts, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000), Timestamp: model.Time(at.UnixMilli())})
 		}
 		if strings.Contains(expr, "timestamp(up") {
@@ -550,11 +581,15 @@ func TestTelemetryUpQueryIsScopedToObservedInstancesAndChunked(t *testing.T) {
 	coalesceQuery := func(_ context.Context, expr string, _ time.Time) (model.Value, error) {
 		var rows model.Vector
 		add := func(name string, l model.Metric, v float64) {
+			if !strings.Contains(expr, sampleValuePrefix+name) {
+				return
+			}
 			m := l.Clone()
 			m[model.MetricNameLabel] = model.LabelValue(name)
+			m[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
 			rows = append(rows, &model.Sample{Metric: m, Value: model.SampleValue(v), Timestamp: model.Time(at.UnixMilli())})
 			ts := l.Clone()
-			ts[model.MetricNameLabel] = model.LabelValue(sampleTimePrefix + name)
+			ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
 			rows = append(rows, &model.Sample{Metric: ts, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000), Timestamp: model.Time(at.UnixMilli())})
 		}
 		if strings.Contains(expr, "timestamp(up") {
@@ -604,11 +639,15 @@ func TestTelemetryCircuitOpenShortCircuitsRemainingBatches(t *testing.T) {
 		}
 		var rows model.Vector
 		add := func(name string, l model.Metric, v float64) {
+			if !strings.Contains(expr, sampleValuePrefix+name) {
+				return
+			}
 			m := l.Clone()
 			m[model.MetricNameLabel] = model.LabelValue(name)
+			m[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
 			rows = append(rows, &model.Sample{Metric: m, Value: model.SampleValue(v), Timestamp: model.Time(at.UnixMilli())})
 			ts := l.Clone()
-			ts[model.MetricNameLabel] = model.LabelValue(sampleTimePrefix + name)
+			ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
 			rows = append(rows, &model.Sample{Metric: ts, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000), Timestamp: model.Time(at.UnixMilli())})
 		}
 		if strings.Contains(expr, "timestamp(up") {
@@ -638,5 +677,108 @@ func TestTelemetryCircuitOpenShortCircuitsRemainingBatches(t *testing.T) {
 		if u := g.DeviceObservations()[dev.Identity].UtilizationRatio; u.State.State != resourceview.Stale {
 			t.Fatalf("%s state = %+v, want Stale", dev.Identity.DeviceID, u.State)
 		}
+	}
+}
+
+func TestTelemetryBatchStaysWithinQueryLengthBudget(t *testing.T) {
+	const vmDefaultMaxQueryLen = 16_384
+	at := time.UnixMilli(1760000000000).UTC()
+	sampled := at.Add(-10 * time.Second)
+
+	for _, tc := range []struct {
+		name     string
+		count    int
+		idFormat string
+	}{
+		{name: "16 standard UUIDs", count: 16, idFormat: "GPU-00000000-1234-5678-9abc-%012d"},
+		{name: "32 standard UUIDs", count: 32, idFormat: "GPU-00000000-1234-5678-9abc-%012d"},
+		{name: "64 standard UUIDs", count: 64, idFormat: "GPU-00000000-1234-5678-9abc-%012d"},
+		{name: "64 extra-long IDs", count: 64, idFormat: "GPU-long-" + strings.Repeat("x", 140) + "-%04d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			devices := make([]resourceview.Device, 0, tc.count)
+			for i := 0; i < tc.count; i++ {
+				id := resourceview.DeviceIdentity{
+					Provider: biz.NvidiaGPUDevice,
+					Node:     "gpunode",
+					NodeUID:  "node-uid-1",
+					DeviceID: fmt.Sprintf(tc.idFormat, i),
+				}
+				devices = append(devices, resourceview.Device{
+					Identity: id,
+					Kind:     "physical",
+					Model:    "H100",
+					States:   map[string]*viewv1.FieldState{"kind": {State: resourceview.Known}},
+				})
+			}
+			facts := resourceview.Snapshot{
+				At:           at,
+				NodeCoverage: completeCoverage("node", "shared_node_informer", 1),
+				Nodes:        []resourceview.Node{{Name: "gpunode", UID: "node-uid-1"}},
+				Devices:      devices,
+			}
+			g := &MetricsGenerator{
+				resourceSource: &sequenceFacts{available: []resourceview.Snapshot{facts}},
+				now:            func() time.Time { return at },
+			}
+			maxLen := 0
+			var exprCount int
+			query := func(_ context.Context, expr string, evalAt time.Time) (model.Value, error) {
+				if !evalAt.Equal(at) {
+					t.Fatalf("sub-query evalAt = %v, want %v", evalAt, at)
+				}
+				if strings.Contains(expr, "or on(__name__)") {
+					t.Fatalf("unexpected or on(__name__) in query")
+				}
+				if len(expr) > telemetryMaxQueryBytes || len(expr) >= vmDefaultMaxQueryLen {
+					t.Fatalf("query length %d exceeds budget %d (VM limit %d)", len(expr), telemetryMaxQueryBytes, vmDefaultMaxQueryLen)
+				}
+				if len(expr) > maxLen {
+					maxLen = len(expr)
+				}
+				exprCount++
+				var rows model.Vector
+				add := func(name string, l model.Metric, v float64) {
+					if !strings.Contains(expr, sampleValuePrefix+name) {
+						return
+					}
+					m := l.Clone()
+					m[model.MetricNameLabel] = model.LabelValue(name)
+					m[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
+					rows = append(rows, &model.Sample{Metric: m, Value: model.SampleValue(v), Timestamp: model.Time(at.UnixMilli())})
+					ts := l.Clone()
+					ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
+					rows = append(rows, &model.Sample{Metric: ts, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000), Timestamp: model.Time(at.UnixMilli())})
+				}
+				if strings.Contains(expr, "timestamp(up") {
+					add("up", model.Metric{"job": "dcgm", "instance": "gpunode:9400", "node": "gpunode"}, 1)
+					return rows, nil
+				}
+				for _, dev := range devices {
+					if strings.Contains(expr, dev.Identity.DeviceID) {
+						base := model.Metric{
+							"job": "dcgm", "instance": "gpunode:9400", "node": "gpunode",
+							"UUID": model.LabelValue(dev.Identity.DeviceID),
+						}
+						add("DCGM_FI_DEV_GPU_UTIL_RATIO", base, 0.5)
+						add("DCGM_FI_DEV_GPU_TEMP_CELSIUS", base, 48)
+					}
+				}
+				return rows, nil
+			}
+			if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+				t.Fatalf("refreshResourceSnapshot() error = %v", err)
+			}
+			t.Logf("%s: %d queries, max query length = %d bytes", tc.name, exprCount, maxLen)
+			obs := g.DeviceObservations()
+			for _, dev := range devices {
+				if v, ok := obs[dev.Identity].TemperatureCelsius.KnownValue(); !ok || v != 48 {
+					t.Fatalf("%s temperature = (%v, %t), want (48, true)", dev.Identity.DeviceID, v, ok)
+				}
+				if v, ok := obs[dev.Identity].UtilizationRatio.KnownValue(); !ok || v != 0.5 {
+					t.Fatalf("%s utilization = (%v, %t), want (0.5, true)", dev.Identity.DeviceID, v, ok)
+				}
+			}
+		})
 	}
 }

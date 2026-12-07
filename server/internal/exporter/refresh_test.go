@@ -80,11 +80,11 @@ func TestMetricsRefreshTwoCycleTelemetrySemantics(t *testing.T) {
 	for index, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			resetRefreshSelfMetrics(t)
-			deviceID := "GPU-refresh-" + string(rune('a'+index))
+			deviceID := "MLU-refresh-" + string(rune('a'+index))
 			nodeName := "node-refresh-" + string(rune('a'+index))
 			device := &biz.DeviceInfo{
 				Id: deviceID, Devmem: 40960, Devcore: 100, Count: 1,
-				Type: "A100", NodeName: nodeName, Provider: biz.NvidiaGPUDevice,
+				Type: "MLU370", NodeName: nodeName, Provider: biz.CambriconGPUDevice,
 			}
 			response := instantValue(42)
 			var queryErr error
@@ -100,11 +100,11 @@ func TestMetricsRefreshTwoCycleTelemetrySemantics(t *testing.T) {
 
 			generator.runOnce(context.Background())
 			labels := map[string]string{
-				"node": nodeName, "provider": biz.NvidiaGPUDevice, "device_type": "A100",
+				"node": nodeName, "provider": biz.CambriconGPUDevice, "device_type": "MLU370",
 				"device_uuid": deviceID, "driver_version": "", "device_no": "",
 			}
 			assertGaugeLabelsPresent(t, HamiDeviceTemperature, labels, true)
-			if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues(nodeName, biz.NvidiaGPUDevice, "A100", deviceID, "", "")); got != 42 {
+			if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues(nodeName, biz.CambriconGPUDevice, "MLU370", deviceID, "", "")); got != 42 {
 				t.Fatalf("first temperature = %v, want 42", got)
 			}
 
@@ -115,7 +115,7 @@ func TestMetricsRefreshTwoCycleTelemetrySemantics(t *testing.T) {
 
 			assertGaugeLabelsPresent(t, HamiDeviceTemperature, labels, tt.wantTemperature)
 			if tt.wantTemperature {
-				if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues(nodeName, biz.NvidiaGPUDevice, "A100", deviceID, "", "")); got != tt.wantTemperatureVal {
+				if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues(nodeName, biz.CambriconGPUDevice, "MLU370", deviceID, "", "")); got != tt.wantTemperatureVal {
 					t.Fatalf("second temperature = %v, want %v", got, tt.wantTemperatureVal)
 				}
 			}
@@ -133,16 +133,16 @@ func TestMetricsRefreshTwoCycleTelemetrySemantics(t *testing.T) {
 func TestMetricsRefreshCommitsSuccessfulTelemetryWhenAnotherQueryFails(t *testing.T) {
 	resetRefreshSelfMetrics(t)
 	const (
-		deviceID = "GPU-refresh-mixed"
+		deviceID = "MLU-refresh-mixed"
 		nodeName = "node-refresh-mixed"
 	)
 	device := &biz.DeviceInfo{
 		Id: deviceID, Devmem: 40960, Devcore: 100, Count: 1,
-		Type: "A100", NodeName: nodeName, Provider: biz.NvidiaGPUDevice,
+		Type: "MLU370", NodeName: nodeName, Provider: biz.CambriconGPUDevice,
 	}
 	value := float32(42)
 	failTemperature := false
-	temperatureQuery := `avg(DCGM_FI_DEV_GPU_TEMP{UUID="GPU-refresh-mixed"})`
+	temperatureQuery := `avg(mlu_temperature{uuid="MLU-refresh-mixed"})`
 	querier := &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
 		if failTemperature && req.GetQuery() == temperatureQuery {
 			return nil, errors.New("temperature query failed")
@@ -155,7 +155,7 @@ func TestMetricsRefreshCommitsSuccessfulTelemetryWhenAnotherQueryFails(t *testin
 
 	generator.runOnce(context.Background())
 	labels := map[string]string{
-		"node": nodeName, "provider": biz.NvidiaGPUDevice, "device_type": "A100",
+		"node": nodeName, "provider": biz.CambriconGPUDevice, "device_type": "MLU370",
 		"device_uuid": deviceID, "driver_version": "", "device_no": "",
 	}
 	assertGaugeLabelsPresent(t, HamiDeviceTemperature, labels, true)
@@ -168,7 +168,7 @@ func TestMetricsRefreshCommitsSuccessfulTelemetryWhenAnotherQueryFails(t *testin
 
 	assertGaugeLabelsPresent(t, HamiDeviceTemperature, labels, false)
 	assertGaugeLabelsPresent(t, HamiDevicePower, labels, true)
-	if got := testutil.ToFloat64(HamiDevicePower.WithLabelValues(nodeName, biz.NvidiaGPUDevice, "A100", deviceID, "", "")); got != 84 {
+	if got := testutil.ToFloat64(HamiDevicePower.WithLabelValues(nodeName, biz.CambriconGPUDevice, "MLU370", deviceID, "", "")); got != 84 {
 		t.Fatalf("successful telemetry in degraded cycle = %v, want 84", got)
 	}
 	if got := testutil.ToFloat64(HamiWebUIMetricsRefreshSuccess); got != 0 {
@@ -212,12 +212,12 @@ func TestMetricsRefreshDoesNotDegradeForUnsupportedHygonTelemetry(t *testing.T) 
 func TestMetricsRefreshFatalAuthorityFailureDropsEntireStage(t *testing.T) {
 	resetRefreshSelfMetrics(t)
 	oldDevice := &biz.DeviceInfo{
-		Id: "GPU-refresh-fatal-old", Devmem: 40960, Devcore: 100, Count: 1,
-		Type: "A100", NodeName: "node-refresh-fatal", Provider: biz.NvidiaGPUDevice,
+		Id: "MLU-refresh-fatal-old", Devmem: 40960, Devcore: 100, Count: 1,
+		Type: "MLU370", NodeName: "node-refresh-fatal", Provider: biz.CambriconGPUDevice,
 	}
 	newDevice := &biz.DeviceInfo{
-		Id: "GPU-refresh-fatal-new", Devmem: 40960, Devcore: 100, Count: 1,
-		Type: "A100", NodeName: "node-refresh-fatal", Provider: biz.NvidiaGPUDevice,
+		Id: "MLU-refresh-fatal-new", Devmem: 40960, Devcore: 100, Count: 1,
+		Type: "MLU370", NodeName: "node-refresh-fatal", Provider: biz.CambriconGPUDevice,
 	}
 	devices := []*biz.DeviceInfo{oldDevice}
 	listCalls := 0
@@ -239,7 +239,7 @@ func TestMetricsRefreshFatalAuthorityFailureDropsEntireStage(t *testing.T) {
 
 	generator.runOnce(context.Background())
 	oldLabels := map[string]string{
-		"node": "node-refresh-fatal", "provider": biz.NvidiaGPUDevice, "device_type": "A100",
+		"node": "node-refresh-fatal", "provider": biz.CambriconGPUDevice, "device_type": "MLU370",
 		"device_uuid": oldDevice.Id, "driver_version": "", "device_no": "",
 	}
 	assertGaugeLabelsPresent(t, HamiDeviceTemperature, oldLabels, true)
@@ -249,11 +249,11 @@ func TestMetricsRefreshFatalAuthorityFailureDropsEntireStage(t *testing.T) {
 	now = time.Unix(400, 0)
 	generator.runOnce(context.Background())
 
-	if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues("node-refresh-fatal", biz.NvidiaGPUDevice, "A100", oldDevice.Id, "", "")); got != 42 {
+	if got := testutil.ToFloat64(HamiDeviceTemperature.WithLabelValues("node-refresh-fatal", biz.CambriconGPUDevice, "MLU370", oldDevice.Id, "", "")); got != 42 {
 		t.Fatalf("old value after fatal cycle = %v, want 42", got)
 	}
 	newLabels := map[string]string{
-		"node": "node-refresh-fatal", "provider": biz.NvidiaGPUDevice, "device_type": "A100",
+		"node": "node-refresh-fatal", "provider": biz.CambriconGPUDevice, "device_type": "MLU370",
 		"device_uuid": newDevice.Id, "driver_version": "", "device_no": "",
 	}
 	assertGaugeLabelsPresent(t, HamiDeviceTemperature, newLabels, false)
@@ -269,8 +269,8 @@ func TestMetricsRefreshFatalAuthorityFailureDropsEntireStage(t *testing.T) {
 func TestMetricsRefreshUsesCycleContextForNestedQueries(t *testing.T) {
 	resetRefreshSelfMetrics(t)
 	device := &biz.DeviceInfo{
-		Id: "GPU-refresh-context", Devmem: 40960, Devcore: 100, Count: 1,
-		Type: "A100", NodeName: "node-refresh-context", Provider: biz.NvidiaGPUDevice,
+		Id: "MLU-refresh-context", Devmem: 40960, Devcore: 100, Count: 1,
+		Type: "MLU370", NodeName: "node-refresh-context", Provider: biz.CambriconGPUDevice,
 	}
 	queryObservedCancellation := false
 	ctx, cancel := context.WithCancel(context.Background())
@@ -299,7 +299,7 @@ func TestMetricsRefreshUsesCycleContextForNestedQueries(t *testing.T) {
 
 func TestQueryDeviceAdditionalTreatsEmptyVectorAsExpectedOmission(t *testing.T) {
 	generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{{}}}}
-	_, err := generator.queryDeviceAdditional(context.Background(), "", biz.NvidiaGPUDevice, "GPU-empty-additional")
+	_, err := generator.queryDeviceAdditional(context.Background(), "", biz.CambriconGPUDevice, "MLU-empty-additional")
 	if !errors.Is(err, errNoMetricData) {
 		t.Fatalf("queryDeviceAdditional() error = %v, want errNoMetricData", err)
 	}
@@ -308,8 +308,8 @@ func TestQueryDeviceAdditionalTreatsEmptyVectorAsExpectedOmission(t *testing.T) 
 func TestMetricsRefreshExpiresRetainedCellsAfterMaxSampleAgeFatalFailures(t *testing.T) {
 	resetRefreshSelfMetrics(t)
 	device := &biz.DeviceInfo{
-		Id: "GPU-expire-1", Devmem: 40960, Devcore: 100, Count: 1,
-		Type: "A100", NodeName: "node-expire", Provider: biz.NvidiaGPUDevice,
+		Id: "MLU-expire-1", Devmem: 40960, Devcore: 100, Count: 1,
+		Type: "MLU370", NodeName: "node-expire", Provider: biz.CambriconGPUDevice,
 	}
 	now := time.Unix(1000, 0)
 	var listErr error
@@ -330,8 +330,8 @@ func TestMetricsRefreshExpiresRetainedCellsAfterMaxSampleAgeFatalFailures(t *tes
 
 	gen.runOnce(context.Background())
 	labels := map[string]string{
-		"node": "node-expire", "provider": biz.NvidiaGPUDevice, "device_type": "A100",
-		"device_uuid": "GPU-expire-1", "driver_version": "", "device_no": "",
+		"node": "node-expire", "provider": biz.CambriconGPUDevice, "device_type": "MLU370",
+		"device_uuid": "MLU-expire-1", "driver_version": "", "device_no": "",
 	}
 	assertGaugeLabelsPresent(t, HamiDeviceTemperature, labels, true)
 

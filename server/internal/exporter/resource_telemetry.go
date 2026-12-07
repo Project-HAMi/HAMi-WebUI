@@ -19,7 +19,14 @@ import (
 	"vgpu/internal/resourceview"
 )
 
-const sampleTimePrefix = "hami_webui_original_timestamp_"
+const (
+	sampleRoleLabel   = "hami_webui_sample_role"
+	sampleValuePrefix = "hami_webui_sample_value_"
+	sampleTimePrefix  = "hami_webui_original_timestamp_"
+	// Keep every instant query comfortably below VictoriaMetrics' default 16 KiB
+	// -search.maxQueryLen limit so expanded multi-family batches never fail with HTTP 422.
+	telemetryMaxQueryBytes = 12_000
+)
 
 var (
 	errTelemetryQuery       = errors.New("physical telemetry query failed")
@@ -28,54 +35,99 @@ var (
 
 type queryAtFunc func(context.Context, string, time.Time) (model.Value, error)
 
+func familyQueryClauses(family, filter string) (valueClause, timeClause string) {
+	selector := family + filter
+	valueClause = fmt.Sprintf("label_replace(%s, %q, %q, %q, %q)", selector, sampleRoleLabel, sampleValuePrefix+family, "", "")
+	timeClause = fmt.Sprintf("label_replace(timestamp(%s), %q, %q, %q, %q)", selector, sampleRoleLabel, sampleTimePrefix+family, "", "")
+	return valueClause, timeClause
+}
+
+func splitFamilyQueries(families []string, filter string, maxBytes int) []string {
+	const joiner = " or "
+	var (
+		exprs []string
+		cur   []string
+		size  int
+	)
+	for _, family := range families {
+		valClause, tsClause := familyQueryClauses(family, filter)
+		pairLen := len(valClause) + len(joiner) + len(tsClause)
+		addLen := pairLen
+		if len(cur) > 0 {
+			addLen += len(joiner)
+		}
+		if len(cur) > 0 && maxBytes > 0 && size+addLen > maxBytes {
+			exprs = append(exprs, strings.Join(cur, joiner))
+			cur = nil
+			size = 0
+			addLen = pairLen
+		}
+		cur = append(cur, valClause, tsClause)
+		size += addLen
+	}
+	if len(cur) > 0 {
+		exprs = append(exprs, strings.Join(cur, joiner))
+	}
+	return exprs
+}
+
 // Apply timestamp directly to each raw selector. An expression such as
 // timestamp(label_replace(selector, ...)) reports the query evaluation time.
-// Distinct names on the timestamp rows let families share one round trip even
-// when two raw families have identical labels.
+// Tagging each value and timestamp selector with a unique regular label keeps
+// plain `or` disjoint across both Prometheus and VictoriaMetrics (which ignores
+// __name__ when matching `or` operands), while splitting by byte length keeps
+// every sub-query within backend query-length limits at one shared evaluation time.
 func queryFamilies(ctx context.Context, query queryAtFunc, families []string, filter string, at time.Time) (provider.TelemetryRawFamilies, error) {
-	var parts []string
-	for _, family := range families {
-		selector := family + filter
-		timestamp := fmt.Sprintf("label_replace(timestamp(%s), %q, %q, %q, %q)", selector, "__name__", sampleTimePrefix+family, "", "")
-		parts = append(parts, selector, timestamp)
-	}
-	expr := strings.Join(parts, " or on(__name__) ")
-	value, err := query(ctx, expr, at)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errTelemetryQuery, err)
-	}
-	rows, ok := value.(model.Vector)
-	if !ok {
-		return nil, fmt.Errorf("%w: expected an instant vector", errTelemetryQuery)
-	}
+	exprs := splitFamilyQueries(families, filter, telemetryMaxQueryBytes)
 	type pair struct{ values, timestamps model.Vector }
 	byName := map[string]*pair{}
 	seriesCount := 0
-	for _, r := range rows {
-		if r == nil || r.Histogram != nil {
-			return nil, provider.ErrTelemetryInvalid
+	for _, expr := range exprs {
+		value, err := query(ctx, expr, at)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errTelemetryQuery, err)
 		}
-		name := string(r.Metric[model.MetricNameLabel])
-		family, isTime := strings.CutPrefix(name, sampleTimePrefix)
-		if family == "" {
-			return nil, provider.ErrTelemetryInvalid
+		rows, ok := value.(model.Vector)
+		if !ok {
+			return nil, fmt.Errorf("%w: expected an instant vector", errTelemetryQuery)
 		}
-		p := byName[family]
-		if p == nil {
-			p = &pair{}
-			byName[family] = p
-		}
-		if isTime {
+		for _, r := range rows {
+			if r == nil || r.Histogram != nil {
+				return nil, provider.ErrTelemetryInvalid
+			}
+			role := string(r.Metric[sampleRoleLabel])
+			var (
+				family string
+				isTime bool
+			)
+			if fam, ok := strings.CutPrefix(role, sampleTimePrefix); ok {
+				family, isTime = fam, true
+			} else if fam, ok := strings.CutPrefix(role, sampleValuePrefix); ok {
+				family = fam
+			} else {
+				return nil, provider.ErrTelemetryInvalid
+			}
+			if family == "" {
+				return nil, provider.ErrTelemetryInvalid
+			}
 			row := *r
 			row.Metric = r.Metric.Clone()
-			delete(row.Metric, model.MetricNameLabel)
-			p.timestamps = append(p.timestamps, &row)
-		} else {
-			seriesCount++
-			if seriesCount > telemetryMaxBatchSeries {
-				return nil, fmt.Errorf("%w: %w", errTelemetryQuery, errTelemetrySeriesLimit)
+			delete(row.Metric, sampleRoleLabel)
+			p := byName[family]
+			if p == nil {
+				p = &pair{}
+				byName[family] = p
 			}
-			p.values = append(p.values, r)
+			if isTime {
+				delete(row.Metric, model.MetricNameLabel)
+				p.timestamps = append(p.timestamps, &row)
+			} else {
+				seriesCount++
+				if seriesCount > telemetryMaxBatchSeries {
+					return nil, fmt.Errorf("%w: %w", errTelemetryQuery, errTelemetrySeriesLimit)
+				}
+				p.values = append(p.values, &row)
+			}
 		}
 	}
 	result := provider.TelemetryRawFamilies{}
@@ -158,16 +210,35 @@ func telemetryPlan(devices []resourceview.Device, dialects []provider.TelemetryD
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
-		for start := 0; start < len(keys); start += telemetryIDsPerQuery {
-			chunk := keys[start:min(start+telemetryIDsPerQuery, len(keys))]
-			groups := make([]telemetryKeyGroup, 0, len(chunk))
-			for _, key := range chunk {
-				groups = append(groups, telemetryKeyGroup{key: key, devices: byKey[key]})
+		var groups []telemetryKeyGroup
+		for _, key := range keys {
+			candidate := append(groups, telemetryKeyGroup{key: key, devices: byKey[key]})
+			if len(groups) > 0 && (len(candidate) > telemetryIDsPerQuery || singleFamilyExceedsBudget(dialect, candidate, telemetryMaxQueryBytes)) {
+				plan = append(plan, telemetryBatch{dialect: dialect, groups: groups})
+				groups = []telemetryKeyGroup{{key: key, devices: byKey[key]}}
+				continue
 			}
+			groups = candidate
+		}
+		if len(groups) > 0 {
 			plan = append(plan, telemetryBatch{dialect: dialect, groups: groups})
 		}
 	}
 	return plan
+}
+
+func singleFamilyExceedsBudget(dialect provider.TelemetryDialect, groups []telemetryKeyGroup, maxBytes int) bool {
+	if len(groups) <= 1 || maxBytes <= 0 {
+		return false
+	}
+	families, filter, _ := buildBatchSpec(dialect, groups)
+	for _, family := range families {
+		valClause, tsClause := familyQueryClauses(family, filter)
+		if len(valClause)+len(" or ")+len(tsClause) > maxBytes {
+			return true
+		}
+	}
+	return false
 }
 
 func buildBatchSpec(dialect provider.TelemetryDialect, groups []telemetryKeyGroup) (families []string, filter string, devices []resourceview.Device) {
@@ -277,6 +348,7 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 		s.resourceSnapshot = nil
 		s.physicalGroups = nil
 		s.observations = nil
+		s.deviceExtras = nil
 		s.observationsMu.Unlock()
 		return err
 	}
@@ -356,19 +428,14 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	sort.Strings(instances)
 	targets := map[provider.TelemetryTarget]provider.TelemetryTargetEvidence{}
 	failedInstances := map[string]error{}
-	for start := 0; start < len(instances); start += telemetryIDsPerQuery {
-		chunk := instances[start:min(start+telemetryIDsPerQuery, len(instances))]
+	for _, chunk := range packInstanceChunks(instances, telemetryIDsPerQuery, telemetryMaxQueryBytes) {
 		if circuitErr != nil {
 			for _, inst := range chunk {
 				failedInstances[inst] = circuitErr
 			}
 			continue
 		}
-		escaped := make([]string, len(chunk))
-		for i, inst := range chunk {
-			escaped[i] = regexp.QuoteMeta(inst)
-		}
-		filter := fmt.Sprintf("{instance=~%q}", strings.Join(escaped, "|"))
+		filter := instanceFilter(chunk)
 		upCtx, upCancel := context.WithTimeout(ctx, chunkTimeout)
 		up, upErr := queryFamilies(upCtx, query, []string{"up"}, filter, at)
 		upCancel()
@@ -386,25 +453,52 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 			targets[target] = evidence
 		}
 	}
+	deviceExtras := map[resourceview.DeviceIdentity]deviceTelemetryExtras{}
 	for _, chunk := range executed {
 		source := chunk.dialect.SourceName()
 		memoryScale := chunk.dialect.MemoryScale()
 		for _, device := range chunk.devices {
 			id := device.Identity
 			key := chunk.dialect.DeviceKey(device)
-			var r provider.PhysicalReadings
+			var (
+				r       provider.PhysicalReadings
+				failErr error
+			)
 			if chunk.err != nil {
+				failErr = chunk.err
 				r = provider.FailedPhysicalReadings(chunk.err)
 			} else if instErr := sampleInstanceError(chunk.byID[key], failedInstances); instErr != nil {
+				failErr = instErr
 				r = provider.FailedPhysicalReadings(instErr)
 			} else {
 				r = chunk.dialect.ReadDevice(device, chunk.byID[key], at, born[id.NodeUID], targets)
 			}
 			old := previous[id]
-			observations[id] = resourceview.DeviceObservation{
+			obs := resourceview.DeviceObservation{
 				UtilizationRatio:    observationQuantity(r.Util, .01, "ratio", source, old.UtilizationRatio, at),
 				MemoryUsedBytes:     observationQuantity(r.Used, memoryScale, "bytes", source, old.MemoryUsedBytes, at),
 				MemoryPhysicalBytes: observationQuantity(r.Total, memoryScale, "bytes", source, old.MemoryPhysicalBytes, at),
+			}
+			if r.Temperature.Provided() {
+				obs.TemperatureCelsius = observationQuantity(r.Temperature, 1, "celsius", source, old.TemperatureCelsius, at)
+			} else if failErr != nil && old.TemperatureCelsius.State != nil {
+				obs.TemperatureCelsius = observationQuantity(provider.TelemetryReading{Err: failErr}, 1, "celsius", source, old.TemperatureCelsius, at)
+			}
+			if r.Power.Provided() {
+				obs.PowerWatts = observationQuantity(r.Power, 1, "watts", source, old.PowerWatts, at)
+			} else if failErr != nil && old.PowerWatts.State != nil {
+				obs.PowerWatts = observationQuantity(provider.TelemetryReading{Err: failErr}, 1, "watts", source, old.PowerWatts, at)
+			}
+			observations[id] = obs
+			extras := deviceTelemetryExtras{
+				memoryTemp:    scalarReading(r.MemoryTemperature),
+				fanSpeedP:     scalarReading(r.FanSpeedPercent),
+				lastErrorCode: scalarReading(r.LastErrorCode),
+				driverVersion: r.DriverVersion,
+				deviceNo:      r.DeviceNo,
+			}
+			if extras.memoryTemp.known || extras.fanSpeedP.known || extras.lastErrorCode.known || extras.driverVersion != "" || extras.deviceNo != "" {
+				deviceExtras[id] = extras
 			}
 		}
 	}
@@ -413,8 +507,40 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	s.physicalGroups = groups
 	s.resourceSnapshot = &snapshot
 	s.observations = observations
+	s.deviceExtras = deviceExtras
 	s.observationsMu.Unlock()
 	return errors.Join(errs...)
+}
+
+func instanceFilter(instances []string) string {
+	escaped := make([]string, len(instances))
+	for i, inst := range instances {
+		escaped[i] = regexp.QuoteMeta(inst)
+	}
+	return fmt.Sprintf("{instance=~%q}", strings.Join(escaped, "|"))
+}
+
+func packInstanceChunks(instances []string, maxCount, maxBytes int) [][]string {
+	var (
+		chunks [][]string
+		cur    []string
+	)
+	for _, inst := range instances {
+		candidate := append(cur, inst)
+		if len(cur) > 0 {
+			valClause, tsClause := familyQueryClauses("up", instanceFilter(candidate))
+			if len(candidate) > maxCount || (maxBytes > 0 && len(valClause)+len(" or ")+len(tsClause) > maxBytes) {
+				chunks = append(chunks, cur)
+				cur = []string{inst}
+				continue
+			}
+		}
+		cur = candidate
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
 }
 
 func sampleInstanceError(samples provider.TelemetryRawFamilies, failedInstances map[string]error) error {

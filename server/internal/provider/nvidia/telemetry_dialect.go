@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ type dcgmMetricSpec struct {
 	LegacyScale       float64
 	CurrentScale      float64
 	WorkloadSensitive bool
+	FloorLegacyMiB    bool
+	IntegerCode       bool
 }
 
 // DCGM reports MIG instances under the parent UUID. Whole-GPU readings have
@@ -27,9 +30,14 @@ const dcgmWholeGPUMatchers = `GPU_I_ID="",GPU_CI_ID=""`
 // Values retain the existing hami_* units. FB_CAPACITY is deliberately absent:
 // its reserved-memory semantics must be verified before changing the denominator.
 var dcgmPhysicalMetrics = map[string]dcgmMetricSpec{
-	"DCGM_FI_DEV_GPU_UTIL": {"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_UTIL_RATIO", 1, 100, true},
-	"DCGM_FI_DEV_FB_USED":  {"DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_FB_USED_BYTES", 1, 1.0 / (1024 * 1024), true},
-	"DCGM_FI_DEV_FB_FREE":  {"DCGM_FI_DEV_FB_FREE", "DCGM_FI_DEV_FB_FREE_BYTES", 1, 1.0 / (1024 * 1024), false},
+	"DCGM_FI_DEV_GPU_UTIL":    {"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_UTIL_RATIO", 1, 100, true, false, false},
+	"DCGM_FI_DEV_FB_USED":     {"DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_FB_USED_BYTES", 1, 1.0 / float64(provider.BytesPerMiB), true, true, false},
+	"DCGM_FI_DEV_FB_FREE":     {"DCGM_FI_DEV_FB_FREE", "DCGM_FI_DEV_FB_FREE_BYTES", 1, 1.0 / float64(provider.BytesPerMiB), false, true, false},
+	"DCGM_FI_DEV_GPU_TEMP":    {"DCGM_FI_DEV_GPU_TEMP", "DCGM_FI_DEV_GPU_TEMP_CELSIUS", 1, 1, false, false, false},
+	"DCGM_FI_DEV_MEMORY_TEMP": {"DCGM_FI_DEV_MEMORY_TEMP", "DCGM_FI_DEV_MEMORY_TEMP_CELSIUS", 1, 1, false, false, false},
+	"DCGM_FI_DEV_POWER_USAGE": {"DCGM_FI_DEV_POWER_USAGE", "DCGM_FI_DEV_BOARD_POWER_WATTS", 1, 1, false, false, false},
+	"DCGM_FI_DEV_FAN_SPEED":   {"DCGM_FI_DEV_FAN_SPEED", "DCGM_FI_DEV_FAN_SPEED_RATIO", 1, 100, false, false, false},
+	"DCGM_FI_DEV_XID_ERRORS":  {"DCGM_FI_DEV_XID_ERRORS", "DCGM_FI_DEV_XID_ERROR", 1, 1, false, false, true},
 }
 
 // NewTelemetryDialect returns the TelemetryDialect for NVIDIA GPUs via DCGM.
@@ -49,6 +57,7 @@ func (inventoryDialect) QuerySpec(escapedKeys []string) ([]string, string) {
 	for _, spec := range dcgmPhysicalMetrics {
 		families = append(families, spec.LegacyName, spec.CurrentName)
 	}
+	sort.Strings(families)
 	return families, fmt.Sprintf("UUID=~%q,%s", strings.Join(escapedKeys, "|"), dcgmWholeGPUMatchers)
 }
 
@@ -82,14 +91,29 @@ func (inventoryDialect) ReadDevice(
 		return provider.TelemetryReading{Selection: value, Err: err}
 	}
 	result := provider.PhysicalReadings{
-		Util: get("DCGM_FI_DEV_GPU_UTIL"),
-		Used: get("DCGM_FI_DEV_FB_USED"),
+		Util:              get("DCGM_FI_DEV_GPU_UTIL"),
+		Used:              get("DCGM_FI_DEV_FB_USED"),
+		Temperature:       get("DCGM_FI_DEV_GPU_TEMP"),
+		MemoryTemperature: get("DCGM_FI_DEV_MEMORY_TEMP"),
+		Power:             get("DCGM_FI_DEV_POWER_USAGE"),
+		FanSpeedPercent:   get("DCGM_FI_DEV_FAN_SPEED"),
+		LastErrorCode:     get("DCGM_FI_DEV_XID_ERRORS"),
 	}
 	free := get("DCGM_FI_DEV_FB_FREE")
 	result.Total.Err = errors.Join(result.Used.Err, free.Err)
 	if result.Total.Err == nil {
 		result.Total.Selection, result.Total.Err = dcgmPhysicalMemoryTotal(result.Used.Selection, free.Selection)
 	}
+	result.DriverVersion, result.DeviceNo = dcgmVerifiedMetadata(
+		result.Util,
+		result.Used,
+		free,
+		result.Temperature,
+		result.MemoryTemperature,
+		result.Power,
+		result.FanSpeedPercent,
+		result.LastErrorCode,
+	)
 	return result
 }
 
@@ -129,7 +153,7 @@ func selectDCGMPhysical(
 			continue
 		}
 		value := sample.Value * scale
-		if !provider.TelemetryFinite(value) || value < 0 || (spec.LegacyName == "DCGM_FI_DEV_GPU_UTIL" && value > 100) || sample.SampleAt.IsZero() || sample.SampleAt.After(evalAt) {
+		if !provider.TelemetryFinite(value) || value < 0 || sample.SampleAt.IsZero() || sample.SampleAt.After(evalAt) {
 			rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryInvalid)
 			continue
 		}
@@ -162,6 +186,14 @@ func selectDCGMPhysical(
 			rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryAmbiguous)
 			continue
 		}
+		// Physical GPU utilization stays within [0, 100]; workload-attributed pod
+		// rows can exceed 1.0 when DCGM sums processes and are excluded above.
+		// Fan speed ratio is intentionally unbounded above 1.0 to match NVIDIA DCGM.
+		if (spec.LegacyName == "DCGM_FI_DEV_GPU_UTIL" && value > 100) ||
+			(spec.IntegerCode && math.Trunc(value) != value) {
+			rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryInvalid)
+			continue
+		}
 		if err := dcgmMergeIdentity(identities, sample.Labels); err != nil {
 			return provider.TelemetrySelection{}, err
 		}
@@ -176,7 +208,7 @@ func selectDCGMPhysical(
 			selected = &candidate
 			continue
 		}
-		if selected.Source != candidate.Source || !selected.SampleAt.Equal(candidate.SampleAt) || !sameDCGMValue(*selected, candidate) {
+		if selected.Source != candidate.Source || !selected.SampleAt.Equal(candidate.SampleAt) || !sameDCGMValue(spec, *selected, candidate) {
 			return provider.TelemetrySelection{}, fmt.Errorf("%w: qualified samples disagree in target, time or value", provider.ErrTelemetryAmbiguous)
 		}
 		// A deterministic preference is applied only after proving equivalence.
@@ -205,11 +237,24 @@ func dcgmHasBusinessIdentity(labels map[string]string, evidence provider.Telemet
 	return false
 }
 
-func sameDCGMValue(a, b provider.TelemetrySelection) bool {
+func sameDCGMValue(spec dcgmMetricSpec, a, b provider.TelemetrySelection) bool {
 	if a.Value == b.Value {
 		return true
 	}
 	if a.RawName == b.RawName {
+		return false
+	}
+	if spec.FloorLegacyMiB {
+		legacy, current := a, b
+		if a.RawName == spec.CurrentName {
+			legacy, current = b, a
+		}
+		// NVIDIA floors legacy MiB counters while retaining exact native bytes in
+		// the *_BYTES family. Scaling by 1/BytesPerMiB (2^-20) is exact in float64,
+		// so math.Floor(current.Value) equals math.Floor(bytes / float64(BytesPerMiB)).
+		return legacy.RawName == spec.LegacyName && current.RawName == spec.CurrentName && legacy.Value == math.Floor(current.Value)
+	}
+	if spec.IntegerCode {
 		return false
 	}
 	// Unit conversions such as 0.29*100 introduce a few float64 ULPs. This
@@ -217,6 +262,30 @@ func sameDCGMValue(a, b provider.TelemetrySelection) bool {
 	aULP := math.Abs(math.Nextafter(a.Value, 0) - a.Value)
 	bULP := math.Abs(math.Nextafter(b.Value, 0) - b.Value)
 	return math.Abs(a.Value-b.Value) <= 4*math.Max(aULP, bULP)
+}
+
+// dcgmVerifiedMetadata extracts driver_version and device_no from any verified
+// physical DCGM readings for the card independently of power availability.
+func dcgmVerifiedMetadata(readings ...provider.TelemetryReading) (driverVersion, deviceNo string) {
+	var (
+		hasSource bool
+		source    provider.TelemetryTarget
+		known     = map[string]string{}
+	)
+	for _, reading := range readings {
+		if reading.Err != nil || reading.Selection.SampleAt.IsZero() {
+			continue
+		}
+		if hasSource && reading.Selection.Source != source {
+			return "", ""
+		}
+		source = reading.Selection.Source
+		hasSource = true
+		if err := dcgmMergeIdentity(known, reading.Selection.Labels); err != nil {
+			return "", ""
+		}
+	}
+	return known["DRIVER_VERSION"], known["device"]
 }
 
 func dcgmMergeIdentity(known, labels map[string]string) error {

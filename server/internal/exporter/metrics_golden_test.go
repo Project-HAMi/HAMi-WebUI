@@ -100,6 +100,8 @@ func TestMetricsContractGoldens(t *testing.T) {
 	utilQty := knownQty("0.42", "ratio", "dcgm")
 	usedQty := knownQty("21474836480", "bytes", "dcgm")
 	totalQty := knownQty("85899345920", "bytes", "dcgm")
+	tempQty := knownQty("52", "celsius", "dcgm")
+	powerQty := knownQty("180", "watts", "dcgm")
 
 	mluUtil := knownQty("0.3", "ratio", "cambricon")
 	mluUsed := knownQty("1073741824", "bytes", "cambricon")
@@ -153,22 +155,12 @@ func TestMetricsContractGoldens(t *testing.T) {
 		query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
 			q := req.GetQuery()
 			switch {
-			case strings.HasPrefix(q, "DCGM_FI_DEV_POWER_USAGE{"):
-				return &pb.InstantResponse{Data: []*pb.Sample{{Metric: map[string]string{
-					"DCGM_FI_DRIVER_VERSION": "550.54",
-					"device":                 "nvidia0",
-				}, Value: 180}}}, nil
 			case strings.HasPrefix(q, "mlu_power_usage{"):
 				return &pb.InstantResponse{Data: []*pb.Sample{{Metric: map[string]string{
 					"driver": "5.10",
 					"sn":     "mlu-sn-0",
 				}, Value: 120}}}, nil
-			case strings.Contains(q, "DCGM_FI_DEV_GPU_TEMP"),
-				strings.Contains(q, "DCGM_FI_DEV_MEMORY_TEMP"),
-				strings.Contains(q, "DCGM_FI_DEV_POWER_USAGE"),
-				strings.Contains(q, "DCGM_FI_DEV_FAN_SPEED"),
-				strings.Contains(q, "DCGM_FI_DEV_XID_ERRORS"),
-				strings.Contains(q, "hami_container_device_utilization_ratio"),
+			case strings.Contains(q, "hami_container_device_utilization_ratio"),
 				strings.Contains(q, "hami_vgpu_memory_used_bytes"),
 				strings.Contains(q, "mlu_fan_speed"):
 				return instantValue(42), nil
@@ -189,8 +181,17 @@ func TestMetricsContractGoldens(t *testing.T) {
 		resourceSnapshot: &snapshot,
 		physicalGroups:   resourceview.GroupPhysicalDevices(snapshot).Groups,
 		observations: resourceview.DeviceObservations{
-			nvidiaID:    {UtilizationRatio: utilQty, MemoryUsedBytes: usedQty, MemoryPhysicalBytes: totalQty},
+			nvidiaID:    {UtilizationRatio: utilQty, MemoryUsedBytes: usedQty, MemoryPhysicalBytes: totalQty, TemperatureCelsius: tempQty, PowerWatts: powerQty},
 			cambriconID: {UtilizationRatio: mluUtil, MemoryUsedBytes: mluUsed, MemoryPhysicalBytes: mluTotal},
+		},
+		deviceExtras: map[resourceview.DeviceIdentity]deviceTelemetryExtras{
+			nvidiaID: {
+				memoryTemp:    telemetryScalar{value: 61, sampleAt: at, known: true},
+				fanSpeedP:     telemetryScalar{value: 55, sampleAt: at, known: true},
+				lastErrorCode: telemetryScalar{value: 0, sampleAt: at, known: true},
+				driverVersion: "550.54",
+				deviceNo:      "nvidia0",
+			},
 		},
 	}
 	t.Cleanup(func() {
