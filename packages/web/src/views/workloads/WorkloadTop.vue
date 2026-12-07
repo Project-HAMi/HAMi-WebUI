@@ -289,6 +289,7 @@ const allocationProjection = computed(() => projectNamespaceAllocation({
 
 const hasClusterCapacity = computed(() => allocationProjection.value.hasClusterCapacity);
 const allocatedSum = computed(() => allocationProjection.value.allocatedSum);
+const isOvercommitted = computed(() => allocationProjection.value.isOvercommitted);
 const hasPartial = computed(() => allocationProjection.value.hasPartial);
 const partialNote = computed(() => t(nsMetric.value === 'memory' ? 'task.group.namespacePartialMemory' : 'task.group.namespacePartialCompute'));
 const nsRows = computed(() => allocationProjection.value.rows);

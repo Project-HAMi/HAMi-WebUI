@@ -729,17 +729,24 @@ test('WorkloadTop donut keeps namespace labels legible, passes canvas outer-radi
     let payloadMode = 'partial'
     await page.route(workloadGroupListPattern, (route) => {
       const isLargeFallback = payloadMode === 'fallback-large'
+      const isOvercommit = payloadMode === 'overcommit'
       const namespaceAllocations = isLargeFallback
         ? [
             { namespace: 'lab-npu', workloads: 21, memoryMib: '1536000', computeCores: 2133, coresKnown: false, memoryKnown: true },
             { namespace: 'lab-team-a', workloads: 6, memoryMib: '408000', computeCores: 1250, coresKnown: false, memoryKnown: true },
             { namespace: 'lab-team-b', workloads: 6, memoryMib: '408005', computeCores: 1250, coresKnown: false, memoryKnown: true },
           ]
-        : [
-            { namespace: 'lab-gpu-training', workloads: 12, memoryMib: '65536', computeCores: 120, coresKnown: true, memoryKnown: true },
-            { namespace: 'ml-inference', workloads: 8, memoryMib: '32768', computeCores: 60, coresKnown: false, memoryKnown: false },
-            { namespace: 'default', workloads: 3, memoryMib: '16384', computeCores: 20, coresKnown: true, memoryKnown: true },
-          ]
+        : isOvercommit
+          ? [
+              { namespace: 'lab-gpu-training', workloads: 12, memoryMib: '98304', computeCores: 140, coresKnown: true, memoryKnown: true },
+              { namespace: 'ml-inference', workloads: 8, memoryMib: '65536', computeCores: 80, coresKnown: false, memoryKnown: false },
+              { namespace: 'default', workloads: 1, memoryMib: '0', computeCores: 0, coresKnown: true, memoryKnown: true },
+            ]
+          : [
+              { namespace: 'lab-gpu-training', workloads: 12, memoryMib: '65536', computeCores: 120, coresKnown: true, memoryKnown: true },
+              { namespace: 'ml-inference', workloads: 8, memoryMib: '32768', computeCores: 60, coresKnown: false, memoryKnown: false },
+              { namespace: 'default', workloads: 3, memoryMib: '16384', computeCores: 20, coresKnown: true, memoryKnown: true },
+            ]
       return route.fulfill({
         json: makeWorkloadListResponse([
           workloadGroupFixture({ uid: 'dep-train', name: 'llama-train', namespace: namespaceAllocations[0].namespace, status: 'success', memoryMib: '65536', computeCores: 120 }),
@@ -749,7 +756,7 @@ test('WorkloadTop donut keeps namespace labels legible, passes canvas outer-radi
           namespaceCounts: Object.fromEntries(namespaceAllocations.map((entry) => [entry.namespace, entry.workloads])),
           deviceCounts: { 'gpu-1': 3 },
           namespaceAllocations,
-          clusterCapacity: isLargeFallback ? null : { memoryMib: '262144', computeCores: 400 },
+          clusterCapacity: isLargeFallback ? null : (isOvercommit ? { memoryMib: '131072', computeCores: 200 } : { memoryMib: '262144', computeCores: 400 }),
         }),
       })
     })
@@ -879,7 +886,16 @@ test('WorkloadTop donut keeps namespace labels legible, passes canvas outer-radi
     const nsFilterCleared = await measureDonutOuterRadii(nsCanvas, nsColors)
     assert.ok(nsFilterCleared.maxOverall <= nsBaseline.maxOverall + 1, JSON.stringify({ nsBaseline, nsFilterCleared }))
 
-    // 3. DONUT-03 & DONUT-05 at 390px collapsed: large unconfirmed totals fit inner hole and lab-team-a/b stay legible.
+    // 3. F06: Overcommitted namespace allocation highlights donut center in warning red (.is-over).
+    payloadMode = 'overcommit'
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+    const overCenter = page.locator('.workload-ns-card .ns-dist__center-main.is-over')
+    await overCenter.waitFor()
+    assert.equal((await overCenter.textContent()).trim(), '≥125%')
+    assert.equal(await overCenter.evaluate((el) => getComputedStyle(el).color), 'rgb(213, 73, 65)')
+    assert.match((await page.locator('.workload-ns-card .ns-dist__foot-label').textContent()).trim(), /Overcommitted by ≥32 GiB/)
+
+    // 4. DONUT-03 & DONUT-05 at 390px collapsed: large unconfirmed totals fit inner hole and lab-team-a/b stay legible.
     payloadMode = 'fallback-large'
     await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     await page.locator('.workload-ns-card .ns-dist__foot-label', { hasText: 'Cluster capacity unconfirmed' }).waitFor()

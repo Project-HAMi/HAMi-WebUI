@@ -357,7 +357,7 @@ test('compact topology renders bilingual 40/41 vs 41/41 counts, NodeLost dual co
 test('workload detail handles duplicate-ID nodeUid forwarding, single-fetch redirectUid, Back clearing, dimming, drawer close, and FilterPopover IME', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
-    await page.clock.install()
+    await page.clock.install({ time: new Date('2026-12-05T10:25:00Z') })
     let oldRsCalls = 0
     let ptjCalls = 0
     let dropSelectedPod = false
@@ -383,12 +383,21 @@ test('workload detail handles duplicate-ID nodeUid forwarding, single-fetch redi
       ],
       cards: [makeCard({ deviceId: 'GPU-a0', model: 'A100', otherWorkloadCount: 0, otherWorkloadCountComplete: true, cardMemoryComplete: true, podUids: ['pod-keep'] })],
     })
+    const pendingScheduling = {
+      uid: 'pod-b-pend',
+      name: 'svc-b-pend-0',
+      namespace: 'prod',
+      stage: 'unschedulable',
+      schedulerName: 'hami-scheduler',
+      reasonCodes: ['CardInsufficientMemory'],
+    }
     const detailB = makeWorkloadDetail({
-      uid: 'dep-b', name: 'svc-b', namespace: 'prod', status: 'pending',
+      uid: 'dep-b', name: 'svc-b', namespace: 'prod', status: 'pending', createTime: '2026-12-05T10:00:00Z',
+      summary: { scheduling: pendingScheduling },
       groups: [{ key: 'rs-b', kind: 'revision', name: 'rs-b', newest: true, podUids: ['pod-b-pend'], pendingPods: 1 }],
       pods: [makePod({
-        podUid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod', status: 'pending',
-        scheduling: { uid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod', stage: 'unschedulable', schedulerName: 'hami-scheduler' },
+        podUid: 'pod-b-pend', name: 'svc-b-pend-0', namespace: 'prod', status: 'pending', createTime: '2026-12-05T10:00:00Z',
+        scheduling: pendingScheduling,
         containers: [makeContainer({ name: 'trainer', status: 'pending', allocationState: 'requested_unobserved' })],
       })],
     })
@@ -484,6 +493,14 @@ test('workload detail handles duplicate-ID nodeUid forwarding, single-fetch redi
     assert.equal(oldRsCalls, 2)
     assert.equal(ptjCalls, 1)
 
+    // F01: Unfiltered old-UID deep link redirects to canonical ptj-1 without firing a duplicate canonical GET.
+    await page.goto(`${target}${basePath}workloads/old-rs-uid`, { waitUntil: 'domcontentloaded' })
+    await page.waitForURL((url) => url.pathname.endsWith('/workloads/ptj-1') && !url.searchParams.has('deviceId'))
+    await page.locator('.topology-canvas').waitFor()
+    await settleTimerWindow(page)
+    assert.equal(oldRsCalls, 3)
+    assert.equal(ptjCalls, 1)
+
     // Same mounted WorkloadDetail instance clears selection on Back.
     await page.goto(`${target}${basePath}workloads/ptj-multi?deviceId=GPU-dup`, { waitUntil: 'domcontentloaded' })
     await page.locator('.topology-canvas').waitFor()
@@ -512,7 +529,27 @@ test('workload detail handles duplicate-ID nodeUid forwarding, single-fetch redi
 
     await page.evaluate(() => document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$router?.push('/workloads/dep-b'))
     await page.waitForURL((url) => url.pathname.endsWith('/workloads/dep-b'))
+
+    // F08: Verify scheduling reason and wait duration are forwarded across WorkloadDetail header, WorkloadMembersTable, and Pod Inspector.
+    const assertPendingTooltip = async(scope) => {
+      await scope.getByRole('button', { name: 'View workload status details' }).focus()
+      const tip = page.locator('.t-tooltip .t-popup__content').filter({ hasText: 'Insufficient allocatable GPU memory' }).last()
+      await tip.waitFor({ state: 'visible' })
+      const tipText = await tip.innerText()
+      assert.match(tipText, /Waiting for 25m/)
+      assert.doesNotMatch(tipText, /No scheduling feedback is available yet/)
+      await page.keyboard.press('Escape')
+    }
+    await page.locator('.workload-group-status').waitFor()
+    await assertPendingTooltip(page.locator('.workload-group-status'))
+    await page.getByRole('button', { name: 'Members', exact: true }).click()
+    const memberRow = page.locator('.workload-members-table tbody tr', { hasText: /svc-b-pend-0/ })
+    await memberRow.waitFor()
+    await assertPendingTooltip(memberRow)
+    await page.getByRole('button', { name: 'Topology', exact: true }).click()
+
     await page.locator('.topology-pod', { hasText: 'svc-b-pend-0' }).click()
+    await assertPendingTooltip(page.locator('.workload-inspector .inspector-head__top .workload-status[data-workload-status="pending"]'))
     await page.locator('.workload-inspector').getByRole('button', { name: 'Check scheduling', exact: true }).click()
     const drawer = page.getByRole('dialog')
     await drawer.waitFor({ state: 'visible' })

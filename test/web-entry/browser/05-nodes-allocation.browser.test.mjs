@@ -550,6 +550,13 @@ test('cold-load bilingual abnormal badge, 390px card overflow, and 720px unconfi
       coreTotal: 200, memoryTotal: 163840, coreAllocationPercent: 0, memoryAllocationPercent: 0,
       inventoryCoverage: coverageFixture('device', 2),
     })
+    const ascendNode = makeNode({
+      uid: 'node-ascend-legacy', name: 'ascend-910-legacy-000', ip: '192.0.2.51',
+      providers: ['Ascend'], type: ['Ascend910'], cardCnt: 1,
+      coreTotal: 100, memoryTotal: 32768, coreAllocationPercent: 0, memoryAllocationPercent: 0,
+      inventoryCoverage: coverageFixture('device', 1),
+    })
+    const nodesByUid = { 'node-h100': h100Node, 'node-ascend-legacy': ascendNode }
     const h100Devices = [
       {
         uuid: 'GPU-bad-h100', nodeUid: 'node-h100', nodeName: 'nvidia-h100-001', nodeAllocationComplete: true,
@@ -581,12 +588,30 @@ test('cold-load bilingual abnormal badge, 390px card overflow, and 720px unconfi
       const uid = new URL(route.request().url()).pathname.split('/').at(-2)
       return route.fulfill({ json: { code: 0, allocationNodeUid: uid, items: [], total: 0 } })
     })
-    await page.route('**/api/v1/nodes/node-h100', (route) => route.fulfill({ json: h100Node }))
-    await page.route('**/api/v1/devices?*', (route) => route.fulfill({ json: { code: 0, list: h100Devices, total: h100Devices.length } }))
+    await page.route('**/api/v1/nodes/*', (route) => {
+      const uid = new URL(route.request().url()).pathname.split('/').at(-1)
+      return route.fulfill({ json: nodesByUid[uid] || {} })
+    })
+    await page.route('**/api/v1/devices?*', (route) => {
+      const nodeUid = new URL(route.request().url()).searchParams.get('node_uid')
+      const list = nodeUid === 'node-h100' ? h100Devices : (nodeUid === 'node-ascend-legacy' ? listDevices : [])
+      return route.fulfill({ json: { code: 0, list, total: list.length } })
+    })
     await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { code: 0, list: listDevices, total: listDevices.length } }))
     await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({
       json: makePhysicalInventory(inventoryNodes, inventoryDevices),
     }))
+
+    // F04: EN cold-load pure-Ascend node detail uses NPU memory and trend titles (not generic Accelerator).
+    await page.goto(`${target}${basePath}nodes/node-ascend-legacy`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.detail-page-state[data-detail-state="ready"]').waitFor()
+    assert.deepEqual({
+      memoryTitle: (await page.locator('.node-system-resource-cards .resource-card-sub-title').nth(1).textContent()).trim(),
+      trendTitles: (await page.locator('.line-box .home-block-header').allTextContents()).map((text) => text.trim()),
+    }, {
+      memoryTitle: 'Schedulable NPU Memory',
+      trendTitles: ['NPU Compute Trend', 'NPU Memory Trend'],
+    })
 
     // Cold-load EN and ZH abnormal badge + omitted physical health stays unknown + 390px no-overflow.
     for (const [locale, expectedBadge, sectionName, idleText] of [

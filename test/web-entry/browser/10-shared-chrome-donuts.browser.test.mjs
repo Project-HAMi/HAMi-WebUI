@@ -438,7 +438,7 @@ test('previewBar unifies Nodes and Accelerators donuts with pixel hover/filter s
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 900 } }, async(page) => {
     let nodesPayload = [
-      makeNode({ name: 'nv-01', uid: 'nv-01', providers: ['NVIDIA'], coreAllocationPercent: 75 }),
+      makeNode({ name: 'nv-01', uid: 'nv-01', providers: ['NVIDIA', 'Hygon'], coreAllocationPercent: 75 }),
       makeNode({ name: 'nv-02', uid: 'nv-02', providers: ['NVIDIA'], coreAllocationPercent: 50 }),
       makeNode({ name: 'asc-01', uid: 'asc-01', providers: ['Ascend'], coreAllocationPercent: 40 }),
       makeNode({ name: 'mx-01', uid: 'mx-01', providers: ['Metax'], coreAllocationPercent: 25 }),
@@ -454,12 +454,13 @@ test('previewBar unifies Nodes and Accelerators donuts with pixel hover/filter s
     await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({ json: physicalFixture(currentDevices) }))
     await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { list: currentDevices } }))
 
-    // 1. /nodes vendor donut: non-clickable rows, aligned card height, and empty state without floating 0.
+    // 1. /nodes vendor donut: hybrid dual-vendor node keeps unique node center total (4, not slice sum 5), non-clickable rows, aligned card height, and empty state without floating 0.
     await page.goto(`${target}${basePath}nodes`, { waitUntil: 'domcontentloaded' })
     await page.locator('.nodeCard .pie__center-main').waitFor()
     await page.locator('.preview .tab-top-item').first().waitFor()
     assert.equal((await page.locator('.nodeCard .pie__center-main').textContent()).trim(), '4')
-    assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '3 vendors')
+    assert.equal((await page.locator('.nodeCard .pie__center-sub').textContent()).trim(), '4 vendors')
+    assert.equal(await page.locator('.nodeCard-legend li').count(), 4)
     assert.equal(await page.locator('.nodeCard-legend li').first().getAttribute('role'), null)
     const nodeHeights = await page.locator('.preview > li').evaluateAll((items) => items.map((el) => Math.round(el.getBoundingClientRect().height)))
     assert.ok(Math.abs(nodeHeights[0] - nodeHeights[1]) <= 2)
