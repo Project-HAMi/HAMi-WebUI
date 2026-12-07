@@ -9,17 +9,6 @@ import {
   workloadGroupFixture,
 } from './helpers.mjs'
 
-async function readJSONBody(req) {
-  const chunks = []
-  for await (const chunk of req) chunks.push(chunk)
-  if (chunks.length === 0) return undefined
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
-    return undefined
-  }
-}
-
 export function createMockBackend({ host = '127.0.0.1' } = {}) {
   const requestCounts = new Map()
   const responseGates = new Map()
@@ -86,13 +75,7 @@ export function createMockBackend({ host = '127.0.0.1' } = {}) {
   }
 
   async function handleRequest(req, res) {
-    let body
-    try {
-      body = await readJSONBody(req)
-    } catch (error) {
-      if (req.aborted) return
-      throw error
-    }
+    req.resume()
     const requestURL = new URL(req.url, 'http://backend.local')
     const { pathname } = requestURL
     const now = Math.floor(Date.now() / 1000)
@@ -100,8 +83,8 @@ export function createMockBackend({ host = '127.0.0.1' } = {}) {
 
     if (maybeWriteErrorOverride(res, [pathname])) return
 
-    if (pathname === '/v1/gpu' || pathname === '/api/v1/device') {
-      const uid = (pathname === '/api/v1/device' ? requestURL.searchParams.get('id') : requestURL.searchParams.get('uid')) ?? ''
+    if (pathname === '/api/v1/device') {
+      const uid = requestURL.searchParams.get('id') ?? ''
       const requestKey = `gpu:${uid}`
       countRequest(requestKey)
       await waitForResponseGate(requestKey)
@@ -136,35 +119,6 @@ export function createMockBackend({ host = '127.0.0.1' } = {}) {
         memoryPhysicalBytes: String(16384 * 1024 * 1024),
         temperatureCelsius: 48,
         powerWatts: 120,
-      }
-    } else if (pathname === '/v1/node') {
-      const uid = requestURL.searchParams.get('uid') ?? ''
-      const requestKey = `node:${uid}`
-      const attempt = countRequest(requestKey)
-      if (maybeWriteErrorOverride(res, [requestKey])) return
-      if (uid === 'node-retry' && attempt === 1) {
-        res.writeHead(503, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({
-          code: 503,
-          reason: 'TEMPORARILY_UNAVAILABLE',
-          message: 'temporary node lookup failure',
-        }))
-        return
-      }
-      payload = {
-        uid,
-        name: uid,
-        ip: '192.0.2.10',
-        isSchedulable: uid !== 'node-cordoned',
-        isReady: uid !== 'node-readability',
-        type: ['NVIDIA'],
-        vgpuUsed: 0,
-        vgpuTotal: 1,
-        coreUsed: 0,
-        coreTotal: 100,
-        memoryUsed: 0,
-        memoryTotal: 16_384,
-        cardCnt: 1,
       }
     } else if (/^\/api\/v1\/containers\/[^/]+\/[^/]+$/.test(pathname)) {
       const [, rawPodUid = '', rawName = ''] = pathname.match(/^\/api\/v1\/containers\/([^/]+)\/([^/]+)$/) || []
@@ -203,87 +157,6 @@ export function createMockBackend({ host = '127.0.0.1' } = {}) {
           : [name === 'long-image-worker'
               ? longImageReference
               : 'example.invalid/worker:latest'],
-      }
-    } else if (pathname === '/v1/container') {
-      const name = requestURL.searchParams.get('name') ?? ''
-      const podUid = requestURL.searchParams.get('podUid') ?? ''
-      const requestKey = `container:${podUid}:${name}`
-      countRequest(requestKey)
-      if (maybeWriteErrorOverride(res, [requestKey])) return
-      payload = name === 'missing-worker'
-        ? {
-            name: '',
-            status: '',
-            appName: '',
-            nodeName: '',
-            allocatedDevices: 0,
-            allocatedCores: 0,
-            allocatedMem: 0,
-            type: '',
-            createTime: '',
-            startTime: '',
-            endTime: '',
-            podUid: '',
-            nodeUid: '',
-            resourcePool: '',
-            flavor: '',
-            priority: '',
-            namespace: '',
-            deviceIds: [],
-            images: [],
-          }
-        : {
-            name,
-            status: 'success',
-            appName: name === 'long-image-worker' ? detailPodName : 'job-1',
-            nodeName: 'node-1',
-            allocatedDevices: 1,
-            allocatedCores: 100,
-            allocatedMem: 1024,
-            type: 'NVIDIA',
-            podUid,
-            nodeUid: 'node-1',
-            namespace: 'default',
-            deviceIds: ['gpu-1'],
-            images: name === 'multi-image-worker'
-              ? [
-                  'example.invalid/worker:latest',
-                  'example.invalid/sidecar:latest',
-                ]
-              : [name === 'long-image-worker'
-                  ? longImageReference
-                  : 'example.invalid/worker:latest'],
-          }
-    } else if (pathname === '/v1/nodes') {
-      payload = {
-        code: 0,
-        list: [
-          {
-            name: 'node-1',
-            uid: 'node-1',
-            ip: '192.0.2.10',
-            isExternal: false,
-            isReady: true,
-            isSchedulable: true,
-          },
-          {
-            name: 'node-readability',
-            uid: 'node-readability',
-            ip: '192.0.2.11',
-            isExternal: false,
-            isReady: false,
-            isSchedulable: true,
-          },
-          {
-            name: 'node-cordoned',
-            uid: 'node-cordoned',
-            ip: '192.0.2.12',
-            isExternal: false,
-            isReady: true,
-            isSchedulable: false,
-          },
-        ],
-        total: 3,
       }
     } else if (pathname === '/api/v1/nodes') {
       const nodes = [
@@ -394,13 +267,13 @@ export function createMockBackend({ host = '127.0.0.1' } = {}) {
           memoryPhysicalBytes: 81920 * 1024 * 1024,
         },
       }
-    } else if (pathname === '/v1/gpus' || pathname === '/api/v1/devices') {
+    } else if (pathname === '/api/v1/devices') {
       payload = {
         code: 0,
         list: [{ uuid: 'gpu-1', type: 'NVIDIA', vendor: 'NVIDIA', nodeName: 'node-1', nodeUid: 'node-1', health: true }],
         total: 1,
       }
-    } else if (pathname === '/v1/containers' || pathname === '/v1/workloads' || pathname === '/api/v1/containers') {
+    } else if (pathname === '/api/v1/containers') {
       payload = {
         code: 0,
         items: [{ name: 'worker', podName: 'job-1', appName: 'job-1', podUid: 'pod-1', namespace: 'default', nodeName: 'node-1', status: 'success' }],
@@ -505,10 +378,6 @@ export function createMockBackend({ host = '127.0.0.1' } = {}) {
       }
     }
 
-    if (pathname === '/v1/nodes' && body?.useResourceInventory) Object.assign(payload, listFixture('nodes', payload.list))
-    if (pathname === '/v1/node' && requestURL.searchParams.get('useResourceInventory') === 'true') {
-      payload.inventoryCoverage = coverageFixture('device', payload.cardCnt)
-    }
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify(payload))
   }

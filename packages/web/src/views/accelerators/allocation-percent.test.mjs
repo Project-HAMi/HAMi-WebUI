@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { getAllocationPercent } from './allocation-percent.mjs';
+import {
+  computeAllocationPercent,
+  getAllocationPercent,
+  getRemainingTotalText,
+  memoryAllocationPercent,
+} from './allocation-percent.mjs';
 
 test('allocation text preserves overcommit while progress remains bounded', () => {
   assert.deepEqual(getAllocationPercent(150, 100), {
@@ -13,4 +18,41 @@ test('allocation text preserves overcommit while progress remains bounded', () =
 test('allocation percentage rejects an unavailable capacity', () => {
   assert.equal(getAllocationPercent(10, 0), undefined);
   assert.equal(getAllocationPercent(10, undefined), undefined);
+});
+
+test('unconfigured, external, and unknown-core accelerators omit allocation rates while configured idle stays 0%', () => {
+  const unconfiguredIdle = { unconfigured: true, coreUsed: 0, coreTotal: 100, memoryUsed: 0, memoryTotal: 32768 };
+  const unconfiguredUsed = { unconfigured: true, coreUsed: 50, coreTotal: 100, memoryUsed: 16384, memoryTotal: 32768 };
+  assert.equal(computeAllocationPercent(unconfiguredIdle), undefined);
+  assert.equal(memoryAllocationPercent(unconfiguredIdle), undefined);
+  assert.equal(computeAllocationPercent(unconfiguredUsed), undefined);
+  assert.equal(memoryAllocationPercent(unconfiguredUsed), undefined);
+
+  const externalCard = { isExternal: true, coreUsed: 20, coreTotal: 100, memoryUsed: 8192, memoryTotal: 32768 };
+  assert.equal(computeAllocationPercent(externalCard), undefined);
+  assert.equal(memoryAllocationPercent(externalCard), undefined);
+
+  const unknownCores = { coreUsedKnown: false, coreUsed: 0, coreTotal: 100, memoryUsed: 16384, memoryTotal: 32768 };
+  assert.equal(computeAllocationPercent(unknownCores), undefined);
+  assert.deepEqual(memoryAllocationPercent(unknownCores), { raw: 50, progress: 50 });
+
+  const configuredIdle = { coreUsed: 0, coreTotal: 100, memoryUsed: 0, memoryTotal: 32768 };
+  assert.deepEqual(computeAllocationPercent(configuredIdle), { raw: 0, progress: 0 });
+  assert.deepEqual(memoryAllocationPercent(configuredIdle), { raw: 0, progress: 0 });
+});
+
+test('getRemainingTotalText preserves fractional compute precision and clamps overcommit', () => {
+  assert.deepEqual(
+    getRemainingTotalText({ total: 100, used: 25, divisor: 100, digits: 2 }),
+    { remaining: 0.75, total: 1, unitText: '' },
+  );
+  assert.deepEqual(
+    getRemainingTotalText({ total: 80, used: 12.25, unit: 'GiB', digits: 1 }),
+    { remaining: 67.8, total: 80, unitText: ' GiB' },
+  );
+  assert.deepEqual(
+    getRemainingTotalText({ total: 100, used: 140, divisor: 100, digits: 2 }),
+    { remaining: 0, total: 1, unitText: '' },
+  );
+  assert.equal(getRemainingTotalText({ total: 0, used: 0 }), null);
 });

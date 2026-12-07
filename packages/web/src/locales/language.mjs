@@ -14,3 +14,7 @@ export function resolveLanguage(preferredLanguage, browserLanguage) {
 export function toDocumentLanguage(language) {
   return language === 'zh' ? 'zh-CN' : 'en';
 }
+
+export function detailTitleSeparator(locale) {
+  return String(locale || '').toLowerCase().startsWith('zh') ? '：' : ': ';
+}

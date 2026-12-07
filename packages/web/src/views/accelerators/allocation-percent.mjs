@@ -1,3 +1,5 @@
+import { roundToDecimal } from '../../utils/index.js';
+
 export const getAllocationPercent = (used, total) => {
   const usedValue = Number(used ?? 0);
   const totalValue = Number(total);
@@ -24,3 +26,17 @@ export const computeAllocationPercent = card =>
 export const memoryAllocationPercent = card =>
   card.isExternal || card.unconfigured
     ? undefined : getAllocationPercent(card.memoryUsed, card.memoryTotal);
+
+export const getRemainingTotalText = ({ total, used, unit = '', divisor = 1, digits = 1 }) => {
+  const totalNum = Number(total || 0);
+  if (!totalNum) return null;
+  const usedNum = Number(used || 0);
+  const normalizedDivisor = Number(divisor) > 0 ? Number(divisor) : 1;
+  const remaining = Math.max(0, totalNum - usedNum);
+  const unitText = unit ? ` ${unit}` : '';
+  return {
+    remaining: roundToDecimal(remaining / normalizedDivisor, digits),
+    total: roundToDecimal(totalNum / normalizedDivisor, digits),
+    unitText,
+  };
+};

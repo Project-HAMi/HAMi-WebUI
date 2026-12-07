@@ -58,8 +58,8 @@ export function resolveNodeDeviceHealth(devices = [], inventory) {
 }
 
 // The registration detail returns a boolean even when its health field was absent.
-export async function getDetailHealth(card, signal) {
-  const inventory = readOverviewInventory(await apiClient.getOverviewInventory({ signal }));
+export async function getDetailHealth(card, signal, client = apiClient) {
+  const inventory = readOverviewInventory(await client.getOverviewInventory({ signal }));
   const resolved = resolveNodeDeviceHealth([card], inventory);
   return resolved.has(card?.uuid) ? { health: resolved.get(card.uuid) } : {};
 }

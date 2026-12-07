@@ -7,6 +7,7 @@ import { donutSliceColors } from '../metrics/vendor-colors.mjs';
 import {
   buildDonutDistributionOption,
   formatDonutTooltip,
+  formatKnownModelLabel,
   syncDonutHighlight,
 } from './donut-distribution.mjs';
 
@@ -108,4 +109,11 @@ test('syncDonutHighlight always downplays before optional name or dataIndex high
     { type: 'highlight', seriesIndex: 0, dataIndex: 2 },
     { type: 'downplay', seriesIndex: 0 },
   ]);
+});
+
+test('formatKnownModelLabel distinguishes 0 known models from singular and plural counts', () => {
+  const formatCount = (count) => (count === 1 ? '1 model' : `${count} models`);
+  assert.equal(formatKnownModelLabel(0, { formatCount, unknown: 'Unknown model' }), 'Unknown model');
+  assert.equal(formatKnownModelLabel(1, { formatCount, unknown: 'Unknown model' }), '1 model');
+  assert.equal(formatKnownModelLabel(7, { formatCount, unknown: 'Unknown model' }), '7 models');
 });

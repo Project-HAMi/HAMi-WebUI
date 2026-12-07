@@ -253,14 +253,15 @@ import LoadingValue from '@/components/LoadingValue.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
 import {
   classifyDetailPayload,
+  isMissingDetailError,
 } from '@/hooks/detail-resource-state.mjs';
 import useDetailResource from '@/hooks/useDetailResource';
-import apiClient, { ApiClientError } from '@/api/client.mjs';
+import apiClient from '@/api/client.mjs';
 import { useTelemetryTrends } from '@/hooks/useTelemetryTrends.mjs';
 import ResourceTrend from '@/components/ResourceTrend.vue';
 import { confirmedNodeVendor, deviceWording } from '@/components/device-copy.mjs';
 import { useI18n } from 'vue-i18n';
-import { getResourceColor, roundToDecimal } from '@/utils';
+import { formatFixedPercent, getResourceColor, roundToDecimal } from '@/utils';
 import { getNodeSchedulingEligibilityStatus } from '@/views/nodes/node-status.mjs';
 import NodeDeviceAllocation from './NodeDeviceAllocation.vue';
 
@@ -295,7 +296,7 @@ const {
       }
       return reply;
     } catch (error) {
-      if (error instanceof ApiClientError && error.status === 404 && error.reason === 'RESOURCE_NODE_NOT_FOUND') {
+      if (isMissingDetailError(error, 'RESOURCE_NODE_NOT_FOUND')) {
         return {};
       }
       throw error;
@@ -352,7 +353,7 @@ const memoryUsagePercentRaw = computed(() => detail.value.memoryUsagePercent);
 const buildPercentViews = (raw) => {
   const progress = computed(() => Number.isFinite(raw.value) ? Math.max(0, Math.min(100, raw.value)) : undefined);
   const progressRounded = computed(() => progress.value === undefined ? undefined : roundToDecimal(progress.value, 2));
-  const text = computed(() => Number.isFinite(raw.value) ? `${roundToDecimal(raw.value, 2).toFixed(2)}%` : '--');
+  const text = computed(() => formatFixedPercent(raw.value, 2));
   return { progress, progressRounded, text };
 };
 

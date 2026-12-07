@@ -39,6 +39,7 @@
 <script setup>
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { formatKnownModelLabel } from '@/components/donut-distribution.mjs';
 import { stateTextKey } from '@/metrics/metric-state.mjs';
 import Block from './Block.vue';
 import ModelDistribution from './ModelDistribution.vue';
@@ -54,9 +55,10 @@ const modelRows = computed(() => props.inventory.data?.models.rows ?? []);
 const knownModelCount = computed(() => modelRows.value.filter((row) => row.type !== null).length);
 
 const modelDistributionLabels = computed(() => ({
-  modelCount: knownModelCount.value > 0
-    ? t('dashboard.modelCount', { count: knownModelCount.value }, knownModelCount.value)
-    : t('dashboard.unknownModel'),
+  modelCount: formatKnownModelLabel(knownModelCount.value, {
+    formatCount: (count) => t('dashboard.modelCount', { count }, count),
+    unknown: t('dashboard.unknownModel'),
+  }),
   unknown: t('dashboard.unknownModel'),
   unit: t('common.unitSheet'),
   listLabel: t('dashboard.cardTypeDist'),

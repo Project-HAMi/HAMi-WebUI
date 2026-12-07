@@ -34,11 +34,10 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { ArrowLeftIcon } from 'tdesign-icons-vue-next';
 import { useRouter } from 'vue-router';
+import { detailTitleSeparator } from '@/locales/language.mjs';
 
 const { locale } = useI18n();
-const titleSeparator = computed(() => (
-  String(locale.value || '').toLowerCase().startsWith('zh') ? '：' : ': '
-));
+const titleSeparator = computed(() => detailTitleSeparator(locale.value));
 
 const router = useRouter();
 

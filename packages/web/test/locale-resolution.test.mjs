@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  detailTitleSeparator,
   resolveLanguage,
   toDocumentLanguage,
 } from '../src/locales/language.mjs';
@@ -50,6 +51,14 @@ test('application locales map to document language tags', () => {
   assert.equal(toDocumentLanguage('en'), 'en');
   assert.equal(toDocumentLanguage('zh'), 'zh-CN');
   assert.equal(toDocumentLanguage('fr'), 'en');
+});
+
+test('detailTitleSeparator uses full-width colon for Chinese and colon-space otherwise', () => {
+  assert.equal(detailTitleSeparator('en'), ': ');
+  assert.equal(detailTitleSeparator('en-US'), ': ');
+  assert.equal(detailTitleSeparator('zh'), '：');
+  assert.equal(detailTitleSeparator('zh-CN'), '：');
+  assert.equal(detailTitleSeparator(''), ': ');
 });
 
 test('English and Chinese expose the same translation keys', () => {

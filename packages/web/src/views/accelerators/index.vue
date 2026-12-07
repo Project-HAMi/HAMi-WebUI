@@ -85,7 +85,14 @@
 import { getPhysicalCardList } from '@/api/physical-inventory.mjs';
 import apiClient from '@/api/client.mjs';
 import { useRouter, useRoute } from 'vue-router';
-import { cardHealth, cardHealthDisplay, healthLabels } from './card-health.mjs';
+import {
+  cardHealth,
+  cardHealthDisplay,
+  countCardNodeOptions,
+  countCardsBy,
+  createCardTypeOptionCounter,
+  healthLabels,
+} from './card-health.mjs';
 import VendorMark from '@/components/VendorMark.vue';
 import PreviewBar from '@/components/previewBar.vue';
 import SegmentedControl from '@/components/SegmentedControl/index.vue';
@@ -105,7 +112,11 @@ import { readQuery, sameQuery, writeQuery } from '@/hooks/route-filters.mjs';
 import { matchesKeywords, parseKeywords } from '@/utils/keyword-search.mjs';
 import useLocalPagination from '@/hooks/useLocalPagination';
 import { physicalCardRankings } from './physical-card-rankings.mjs';
-import { computeAllocationPercent, memoryAllocationPercent } from './allocation-percent.mjs';
+import {
+  computeAllocationPercent,
+  getRemainingTotalText,
+  memoryAllocationPercent,
+} from './allocation-percent.mjs';
 import UnconfiguredTag from './components/UnconfiguredTag.vue';
 import DeviceConfigAlert from '@/components/DeviceConfigAlert.vue';
 import { deviceWording } from '@/components/device-copy.mjs';
@@ -238,20 +249,6 @@ const onTypeChange = () => {
 
 const handleClick = (params) => {
   if (params.data.detailTo) router.push(params.data.detailTo);
-};
-
-const getRemainingTotalText = ({ total, used, unit = '', divisor = 1, digits = 1 }) => {
-  const totalNum = Number(total || 0);
-  if (!totalNum) return null;
-  const usedNum = Number(used || 0);
-  const normalizedDivisor = Number(divisor) > 0 ? Number(divisor) : 1;
-  const remaining = Math.max(0, totalNum - usedNum);
-  const unitText = unit ? ` ${unit}` : '';
-  return {
-    remaining: roundToDecimal(remaining / normalizedDivisor, digits),
-    total: roundToDecimal(totalNum / normalizedDivisor, digits),
-    unitText,
-  };
 };
 
 const baseColumns = computed(() => [
@@ -455,15 +452,10 @@ const keywordCards = computed(() => tableData.value.filter((card) =>
 const scopedCards = computed(() => keywordCards.value.filter((card) =>
   (!scopedNodeName.value || card.nodeName === scopedNodeName.value)
   && (!filters.type || card.type === filters.type)));
-const countBy = (cards, keyOf) => {
-  const counts = new Map();
-  for (const card of cards) counts.set(keyOf(card), (counts.get(keyOf(card)) ?? 0) + 1);
-  return counts;
-};
 const matchesHealth = card => !filters.health || cardHealth(card) === filters.health;
 const visibleCards = computed(() => scopedCards.value.filter(matchesHealth));
 const healthOptions = computed(() => {
-  const counts = countBy(scopedCards.value, cardHealth);
+  const counts = countCardsBy(scopedCards.value, cardHealth);
   const ready = tableStatus.value === REQUEST_STATUS.READY;
   return [
     { value: '', label: t('task.statusAll'), count: ready ? scopedCards.value.length : undefined },
@@ -474,15 +466,12 @@ const healthOptions = computed(() => {
 });
 const healthFilteredCards = computed(() => keywordCards.value.filter(matchesHealth));
 // Options show how many cards picking them would list under the other filters.
-const nodeCardCounts = computed(() => countBy(healthFilteredCards.value.filter((card) => !filters.type || card.type === filters.type), (card) => card.nodeName));
-const typeCardCount = computed(() => {
-  const all = countBy(healthFilteredCards.value, (card) => card.type);
-  const onNode = scopedNodeName.value ? countBy(healthFilteredCards.value.filter((card) => card.nodeName === scopedNodeName.value), (card) => card.type) : all;
-  const node = rawNodes.value.find((item) => item.name === filters.nodeName);
-  // Picking a type drops a node that does not carry it, as pruneNodeScopeByType does.
-  const keepsNode = (type) => !filters.nodeName || !optionsReady.value || Boolean(node?.types.includes(type));
-  return (type) => ((keepsNode(type) ? onNode : all).get(type) ?? 0);
-});
+const nodeCardCounts = computed(() => countCardNodeOptions(healthFilteredCards.value, filters.type));
+const typeCardCount = computed(() => createCardTypeOptionCounter(healthFilteredCards.value, {
+  nodeName: scopedNodeName.value,
+  rawNodes: rawNodes.value,
+  optionsReady: optionsReady.value,
+}));
 // Counts stay hidden until the list loads; a loaded empty list still shows 0.
 const cardCount = (count = 0) => (tableStatus.value === REQUEST_STATUS.READY ? { count, countLabel: t('card.deviceCount', { count }, count) } : {});
 const filtered = computed(() => Boolean(

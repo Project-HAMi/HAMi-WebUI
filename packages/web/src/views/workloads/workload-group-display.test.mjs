@@ -18,6 +18,7 @@ import {
   getResolutionNoteKey,
   memberIssueHint,
   partitionPodContainers,
+  projectNamespaceAllocation,
   readClusterCapacity,
   renderResourceSummaryPill,
   resolveGroupDeviceNodeUid,
@@ -317,4 +318,70 @@ test('resolveGroupDeviceNodeUid resolves nodeUid only when deviceId is active an
     resolveGroupDeviceNodeUid({ nodes: [] }, { deviceId: 'GPU-shared', rawCards: cards, rawNodes: nodes }),
     '',
   );
+});
+
+test('projectNamespaceAllocation handles unconfirmed memory, unknown compute, missing capacity, and partial overcommit', () => {
+  const shareFormat = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 1 });
+  const formatShare = (share) => shareFormat.format(share);
+
+  // Unconfirmed memory with cluster capacity keeps unknown remainder instead of free bar.
+  const partialMem = projectNamespaceAllocation({
+    entries: [
+      { namespace: 'research', workloads: 2, memoryMib: '32768', memoryKnown: false },
+      { namespace: 'zero-unknown', workloads: 1, memoryMib: '0', memoryKnown: false },
+    ],
+    metric: 'memory',
+    capacity: 128,
+    unit: 'GiB',
+    formatShare,
+  });
+  assert.equal(partialMem.hasPartial, true);
+  assert.equal(partialMem.unallocatedValue, 0);
+  assert.equal(partialMem.unknownRemainderValue, 96);
+  assert.equal(partialMem.footerKind, 'unknown');
+  assert.equal(partialMem.centerPrimary, '≥25%');
+  assert.equal(partialMem.centerSecondary, '≥32 / 128 GiB');
+  assert.equal(partialMem.rows[0].valueDisplay, '≥32 GiB');
+  assert.equal(partialMem.rows[0].shareDisplay, '≥25%');
+  assert.equal(partialMem.rows[1].valueDisplay, '--');
+  assert.equal(partialMem.rows[1].shareDisplay, '--');
+
+  // Unknown compute hides unallocated free bar and exposes unknown remainder.
+  const partialCompute = projectNamespaceAllocation({
+    entries: [{ namespace: 'train', workloads: 1, computeCores: 100, coresKnown: false }],
+    metric: 'compute',
+    capacity: 4,
+    unit: 'cards',
+    formatShare,
+  });
+  assert.equal(partialCompute.footerKind, 'unknown');
+  assert.equal(partialCompute.unallocatedValue, 0);
+  assert.equal(partialCompute.unknownRemainderValue, 3);
+  assert.equal(partialCompute.rows[0].valueDisplay, '≥1 cards');
+
+  // Missing cluster capacity with partial entries withholds shares and falls back to total-only display.
+  const noCapacity = projectNamespaceAllocation({
+    entries: [{ namespace: 'research', workloads: 1, memoryMib: '32768', memoryKnown: false }],
+    metric: 'memory',
+    capacity: null,
+    unit: 'GiB',
+    formatShare,
+  });
+  assert.equal(noCapacity.footerKind, 'fallback');
+  assert.equal(noCapacity.rows[0].shareDisplay, '--');
+  assert.equal(noCapacity.centerPrimary, '≥32');
+  assert.equal(noCapacity.centerSecondary, 'GiB');
+
+  // Partial overcommit reports >= excess without clamping shares.
+  const overcommitted = projectNamespaceAllocation({
+    entries: [{ namespace: 'burst', workloads: 2, memoryMib: '163840', memoryKnown: false }],
+    metric: 'memory',
+    capacity: 128,
+    unit: 'GiB',
+    formatShare,
+  });
+  assert.equal(overcommitted.isOvercommitted, true);
+  assert.equal(overcommitted.footerKind, 'over');
+  assert.equal(overcommitted.overcommitAmountDisplay, '≥32 GiB');
+  assert.equal(overcommitted.centerPrimary, '≥125%');
 });

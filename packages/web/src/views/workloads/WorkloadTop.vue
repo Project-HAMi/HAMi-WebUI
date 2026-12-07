@@ -161,7 +161,12 @@ import TabTop from '@/components/TabTop.vue';
 import { buildDonutDistributionOption, syncDonutHighlight } from '@/components/donut-distribution.mjs';
 import { formatRankingValue } from '@/components/tab-top-state.mjs';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
-import { buildWorkloadGroupLocation, readClusterCapacity } from './workload-group-display.mjs';
+import {
+  buildWorkloadGroupLocation,
+  formatPartialMetricAmount,
+  projectNamespaceAllocation,
+  readClusterCapacity,
+} from './workload-group-display.mjs';
 
 const props = defineProps({
   selectedNamespace: { type: String, default: '' },
@@ -272,67 +277,23 @@ const shareFormat = computed(() => new Intl.NumberFormat(locale.value, {
 
 const activeUnit = computed(() => (nsMetric.value === 'memory' ? 'GiB' : t('dashboard.acceleratorEquivalentUnit')));
 const activeCapacity = computed(() => (nsMetric.value === 'memory' ? clusterCapacity.value.memoryGiB : clusterCapacity.value.compute));
-const hasClusterCapacity = computed(() => Number.isFinite(activeCapacity.value) && activeCapacity.value > 0);
 
-const rawRows = computed(() => {
-  const isMemory = nsMetric.value === 'memory';
-  return namespaceAllocations.value
-    .map((entry) => ({
-      namespace: entry.namespace,
-      workloads: Number(entry.workloads || 0),
-      value: isMemory ? Number(entry.memoryMib || 0) / 1024 : Number(entry.computeCores || 0) / 100,
-      coresKnown: entry.coresKnown !== false,
-      memoryKnown: entry.memoryKnown !== false,
-    }))
-    .filter((entry) => entry.namespace && (
-      isMemory ? (entry.value > 0 || !entry.memoryKnown) : (entry.value > 0 || !entry.coresKnown)
-    ))
-    .sort((a, b) => b.value - a.value || a.namespace.localeCompare(b.namespace));
-});
+const allocationProjection = computed(() => projectNamespaceAllocation({
+  entries: namespaceAllocations.value,
+  metric: nsMetric.value,
+  capacity: activeCapacity.value,
+  unit: activeUnit.value,
+  formatShare: (share) => shareFormat.value.format(share),
+  palette: NS_PALETTE,
+}));
 
-const allocatedSum = computed(() => rawRows.value.reduce((acc, item) => acc + item.value, 0));
-const hasPartial = computed(() => (
-  nsMetric.value === 'memory'
-    ? rawRows.value.some((row) => !row.memoryKnown)
-    : rawRows.value.some((row) => !row.coresKnown)
-));
+const hasClusterCapacity = computed(() => allocationProjection.value.hasClusterCapacity);
+const allocatedSum = computed(() => allocationProjection.value.allocatedSum);
+const hasPartial = computed(() => allocationProjection.value.hasPartial);
 const partialNote = computed(() => t(nsMetric.value === 'memory' ? 'task.group.namespacePartialMemory' : 'task.group.namespacePartialCompute'));
-// Percentages are against cluster allocatable capacity when confirmed, never clamped on overcommit.
-const denominator = computed(() => (hasClusterCapacity.value ? activeCapacity.value : allocatedSum.value));
-const isOvercommitted = computed(() => hasClusterCapacity.value && allocatedSum.value > activeCapacity.value + 1e-6);
-const formatMetricAmount = (value, unit, partial) => (
-  partial && value === 0
-    ? '--'
-    : `${partial ? '≥' : ''}${formatRankingValue(value, unit)}`
-);
-
-const nsRows = computed(() => {
-  const isMemory = nsMetric.value === 'memory';
-  const unit = activeUnit.value;
-  const denom = denominator.value;
-  return rawRows.value.map((item, index) => {
-    const share = denom > 0 ? item.value / denom : 0;
-    const partial = isMemory ? !item.memoryKnown : !item.coresKnown;
-    const nothingCounted = partial && item.value === 0;
-    const showShare = denom > 0 && !nothingCounted && (hasClusterCapacity.value || !hasPartial.value);
-    return {
-      ...item,
-      color: NS_PALETTE[index % NS_PALETTE.length],
-      partial,
-      share,
-      valueDisplay: formatMetricAmount(item.value, unit, partial),
-      shareDisplay: showShare ? `${partial ? '≥' : ''}${shareFormat.value.format(share)}` : '--',
-    };
-  });
-});
-
-const remainingCapacity = computed(() => (
-  hasClusterCapacity.value && !isOvercommitted.value
-    ? Math.max(0, activeCapacity.value - allocatedSum.value)
-    : 0
-));
-const unallocatedValue = computed(() => (!hasPartial.value ? remainingCapacity.value : 0));
-const unknownRemainderValue = computed(() => (hasPartial.value ? remainingCapacity.value : 0));
+const nsRows = computed(() => allocationProjection.value.rows);
+const unallocatedValue = computed(() => allocationProjection.value.unallocatedValue);
+const unknownRemainderValue = computed(() => allocationProjection.value.unknownRemainderValue);
 const unallocatedText = computed(() => (
   unallocatedValue.value > 0.01
     ? t('task.group.unallocatedCapacity', { value: formatRankingValue(unallocatedValue.value, activeUnit.value) })
@@ -349,14 +310,14 @@ const unallocatedTooltip = computed(() => (
     : unallocatedText.value
 ));
 const overcommittedText = computed(() => (
-  isOvercommitted.value
-    ? t('task.group.overcommittedCapacity', { value: formatMetricAmount(allocatedSum.value - activeCapacity.value, activeUnit.value, hasPartial.value) })
+  allocationProjection.value.overcommitAmountDisplay
+    ? t('task.group.overcommittedCapacity', { value: allocationProjection.value.overcommitAmountDisplay })
     : ''
 ));
 
 const summaryHeadline = computed(() => {
   const unit = activeUnit.value;
-  const usedNum = formatMetricAmount(allocatedSum.value, hasClusterCapacity.value ? '' : unit, hasPartial.value);
+  const usedNum = formatPartialMetricAmount(allocatedSum.value, hasClusterCapacity.value ? '' : unit, hasPartial.value);
   if (hasClusterCapacity.value) {
     return t('task.group.allocatedOfCapacity', {
       used: usedNum,
@@ -365,30 +326,11 @@ const summaryHeadline = computed(() => {
   }
   return t('task.group.allocatedTotalOnly', { value: usedNum });
 });
-const summaryPercent = computed(() => {
-  if (!hasClusterCapacity.value || !activeCapacity.value) return '';
-  if (hasPartial.value && allocatedSum.value === 0) return '';
-  return `${hasPartial.value ? '≥' : ''}${shareFormat.value.format(allocatedSum.value / activeCapacity.value)}`;
-});
-
-const centerPrimary = computed(() => (
-  summaryPercent.value || formatMetricAmount(allocatedSum.value, '', hasPartial.value)
+const centerPrimary = computed(() => allocationProjection.value.centerPrimary);
+const centerSecondary = computed(() => allocationProjection.value.centerSecondary);
+const footerState = computed(() => (
+  allocationProjection.value.footerKind ? { kind: allocationProjection.value.footerKind } : null
 ));
-const centerSecondary = computed(() => {
-  if (hasClusterCapacity.value) {
-    const used = formatMetricAmount(allocatedSum.value, '', hasPartial.value);
-    return `${used} / ${formatRankingValue(activeCapacity.value, activeUnit.value)}`;
-  }
-  return activeUnit.value;
-});
-
-const footerState = computed(() => {
-  if (unallocatedValue.value > 0.01) return { kind: 'free' };
-  if (unknownRemainderValue.value > 0.01) return { kind: 'unknown' };
-  if (overcommittedText.value) return { kind: 'over' };
-  if (!hasClusterCapacity.value) return { kind: 'fallback' };
-  return null;
-});
 
 const highlightedNs = computed(() => hoveredNs.value || props.selectedNamespace);
 const activeHighlight = computed(() => hoveredSlice.value || props.selectedNamespace || '');

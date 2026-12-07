@@ -6,10 +6,12 @@ import {
   classifyDetailPayload,
   hasDetailIdentity,
   isEmptyDetailPayload,
+  isMissingDetailError,
   rejectDetailResourceRequest,
   resolveDetailResourceRequest,
   startDetailResourceRequest,
 } from './detail-resource-state.mjs';
+import { ApiClientError } from '../api/client.mjs';
 
 test('detail identity requires every supported field to be non-empty', () => {
   assert.equal(hasDetailIdentity({ uuid: 'gpu-1' }, ['uuid']), true);
@@ -134,4 +136,29 @@ test('an old detail response cannot replace the latest resource', () => {
     false,
   );
   assert.equal(state.data.uuid, 'gpu-new');
+});
+
+test('isMissingDetailError treats only 404 RESOURCE_NODE_NOT_FOUND as missing', () => {
+  assert.equal(
+    isMissingDetailError(
+      new ApiClientError({ status: 404, reason: 'RESOURCE_NODE_NOT_FOUND' }),
+      'RESOURCE_NODE_NOT_FOUND',
+    ),
+    true,
+  );
+  assert.equal(
+    isMissingDetailError(
+      new ApiClientError({ status: 404, reason: 'ROUTE_NOT_FOUND' }),
+      'RESOURCE_NODE_NOT_FOUND',
+    ),
+    false,
+  );
+  assert.equal(
+    isMissingDetailError(
+      new ApiClientError({ status: 503, reason: 'NODE_INVENTORY_UNAVAILABLE' }),
+      'RESOURCE_NODE_NOT_FOUND',
+    ),
+    false,
+  );
+  assert.equal(isMissingDetailError(new Error('network'), 'RESOURCE_NODE_NOT_FOUND'), false);
 });
