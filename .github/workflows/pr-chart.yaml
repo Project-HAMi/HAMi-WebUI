@@ -18,25 +18,32 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      chart: ${{ github.event_name != 'pull_request' || steps.filter.outputs.chart == 'true' }}
+      chart_verify: ${{ github.event_name != 'pull_request' || steps.filter.outputs.chart_docs == 'true' || steps.filter.outputs.chart_runtime == 'true' }}
+      chart_upgrade: ${{ github.event_name != 'pull_request' || steps.filter.outputs.chart_runtime == 'true' }}
     steps:
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         if: github.event_name == 'pull_request'
         with:
+          predicate-quantifier: 'some-with-excludes'
           filters: |
-            chart:
+            chart_docs:
+              - 'charts/hami-webui/README.md'
+              - 'docs/installation/helm/index.md'
+              - 'scripts/verify-install-docs.sh'
+              - '.github/workflows/pr-chart.yaml'
+            chart_runtime:
               - 'charts/**'
+              - '!charts/hami-webui/README.md'
               - 'scripts/chart/**'
               - 'scripts/verify-chart*.sh'
-              - 'scripts/verify-install-docs.sh'
               - '.github/workflows/pr-chart.yaml'
 
   verify:
     name: Helm ${{ matrix.helm-version }}
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.chart == 'true'
+    if: needs.changes.outputs.chart_verify == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -58,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     needs: changes
-    if: needs.changes.outputs.chart == 'true'
+    if: needs.changes.outputs.chart_upgrade == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,8 +83,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: hami-webui:chart-upgrade-smoke
-          cache-from: type=gha,scope=chart-upgrade
-          cache-to: type=gha,mode=max,scope=chart-upgrade
+          cache-from: type=gha,scope=unified-development
       - name: Install pinned Kind
         shell: bash
         run: |
@@ -109,15 +115,11 @@ jobs:
             echo "Chart change detection did not complete successfully: ${{ needs.changes.result }}"
             exit 1
           fi
-          if [[ "${{ needs.changes.outputs.chart }}" != "true" ]]; then
-            echo "No chart-relevant changes; skipping."
-            exit 0
-          fi
-          if [[ "${{ needs.verify.result }}" != "success" ]]; then
+          if [[ "${{ needs.changes.outputs.chart_verify }}" == "true" && "${{ needs.verify.result }}" != "success" ]]; then
             echo "Chart checks did not complete successfully: ${{ needs.verify.result }}"
             exit 1
           fi
-          if [[ "${{ needs.upgrade.result }}" != "success" ]]; then
+          if [[ "${{ needs.changes.outputs.chart_upgrade }}" == "true" && "${{ needs.upgrade.result }}" != "success" ]]; then
             echo "Chart upgrade checks did not complete successfully: ${{ needs.upgrade.result }}"
             exit 1
           fi
