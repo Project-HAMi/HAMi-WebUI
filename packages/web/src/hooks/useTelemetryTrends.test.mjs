@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { effectScope, ref } from 'vue';
+import { effectScope, nextTick, ref } from 'vue';
 import { REQUEST_STATUS } from './request-state.mjs';
 import { projectTrendSeries, useTelemetryTrends } from './useTelemetryTrends.mjs';
 
@@ -156,4 +156,40 @@ test('useTelemetryTrends preserves failed chart section on partial refresh witho
   }
 
   scope.stop();
+});
+
+test('useTelemetryTrends shows fresh points after a range change with a partial response', async (t) => {
+  const times = ref([new Date('2026-10-06T11:00:00Z'), new Date('2026-10-06T12:00:00Z')]);
+  const client = {
+    async getTelemetryTrends({ start }) {
+      if (start === '2026-10-06T11:00:00Z') return clusterGolden;
+      return {
+        series: [
+          { metric: 'compute_allocation_percent', state: { state: 'known' }, points: [{ at: start, value: 70 }] },
+          { metric: 'compute_utilization_percent', state: { state: 'unknown', reason: 'query_failed' }, points: [] },
+        ],
+      };
+    },
+  };
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const state = scope.run(() => useTelemetryTrends({
+    scope: 'cluster',
+    metrics: OVERVIEW_METRICS.slice(0, 2),
+    times,
+    client,
+  }));
+  await nextTick();
+  assert.ok(state.data.value.every((item) => item.status === REQUEST_STATUS.READY));
+
+  const newStart = new Date('2026-10-06T08:00:00Z');
+  times.value = [newStart, new Date('2026-10-06T09:00:00Z')];
+  await nextTick();
+
+  const [allocation, usage] = state.data.value;
+  assert.equal(allocation.status, REQUEST_STATUS.READY);
+  assert.deepEqual(allocation.data, [{ timestamp: newStart.getTime(), value: 70 }]);
+  assert.equal(usage.status, REQUEST_STATUS.ERROR);
+  assert.deepEqual(usage.data, []);
+  assert.ok(state.data.value.every((item) => !item.refreshing && item.refreshError === null));
 });
