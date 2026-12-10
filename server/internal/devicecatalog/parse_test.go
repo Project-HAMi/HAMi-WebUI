@@ -470,3 +470,112 @@ iluvatars:
 		t.Fatalf("direct snapshot LookupResource = %+v, %v", got, ok)
 	}
 }
+
+func TestParseHygonResourcePrefixDerivationAndValidation(t *testing.T) {
+	t.Run("derives dcu names when omitted or carrying historical hcu defaults", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			yaml string
+		}{
+			{
+				name: "prefix only",
+				yaml: "hygon:\n  resourcePrefix: dcu\n  memoryFactor: 2\n",
+			},
+			{
+				name: "prefix overrides legacy hcu defaults",
+				yaml: "hygon:\n  resourcePrefix: dcu\n  resourceCountName: hygon.com/hcunum\n  resourceMemoryName: hygon.com/hcumem\n  resourceCoreName: hygon.com/hcucores\n  memoryFactor: 2\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, err := Parse([]byte(tc.yaml))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(parsed.Issues) != 0 {
+					t.Fatalf("issues = %v, want none", parsed.Issues)
+				}
+				snap := &Snapshot{}
+				snap.LoadParsed(parsed)
+				if got := snap.HygonResourcePrefix(); got != "dcu" {
+					t.Fatalf("HygonResourcePrefix() = %q, want dcu", got)
+				}
+				want := DeviceResourceNames{
+					Count:        "hygon.com/dcunum",
+					Memory:       "hygon.com/dcumem",
+					Compute:      "hygon.com/dcucores",
+					MemoryFactor: 2,
+				}
+				if got := snap.ResourceNames["DCU"]; got != want {
+					t.Fatalf("ResourceNames[DCU] = %+v, want %+v", got, want)
+				}
+				if got, ok := snap.LookupResource("hygon.com/dcumem"); !ok || got != (ResourceMeta{Kind: "memory", Unit: "MiB", Vendor: "DCU", MemoryFactor: 2}) {
+					t.Fatalf("LookupResource(dcumem) = %+v, %v", got, ok)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit custom names override derived prefix names and valid third prefix works", func(t *testing.T) {
+		parsed, err := Parse([]byte(`
+hygon:
+  resourcePrefix: cutest
+  resourceCountName: example.com/custom-count
+  memoryFactor: 1024
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(parsed.Issues) != 0 {
+			t.Fatalf("issues = %v, want none", parsed.Issues)
+		}
+		snap := &Snapshot{}
+		snap.LoadParsed(parsed)
+		if got := snap.HygonResourcePrefix(); got != "cutest" {
+			t.Fatalf("HygonResourcePrefix() = %q, want cutest", got)
+		}
+		want := DeviceResourceNames{
+			Count:        "example.com/custom-count",
+			Memory:       "hygon.com/cutestmem",
+			Compute:      "hygon.com/cutestcores",
+			MemoryFactor: 1024,
+		}
+		if got := snap.ResourceNames["DCU"]; got != want {
+			t.Fatalf("ResourceNames[DCU] = %+v, want %+v", got, want)
+		}
+		if got, ok := snap.LookupResource("hygon.com/cutestmem"); !ok || got != (ResourceMeta{Kind: "memory", Unit: "MiB", Vendor: "DCU", MemoryFactor: 1024}) {
+			t.Fatalf("LookupResource(cutestmem) = %+v, %v", got, ok)
+		}
+	})
+
+	t.Run("invalid prefix reports issue without dropping other vendors", func(t *testing.T) {
+		for _, bad := range []string{"gpu", "*cu", "dcu,hcu", "HCU"} {
+			parsed, err := Parse([]byte("nvidia:\n  resourceCountName: nvidia.com/gpu\nhygon:\n  resourcePrefix: \"" + bad + "\"\n"))
+			if err != nil {
+				t.Fatalf("prefix %q unexpected parse error: %v", bad, err)
+			}
+			snap := &Snapshot{}
+			snap.LoadParsed(parsed)
+			if got := snap.HygonResourcePrefix(); got != "" {
+				t.Fatalf("prefix %q accepted as %q", bad, got)
+			}
+			if len(parsed.Issues) != 1 || !strings.Contains(parsed.Issues[0], "resourcePrefix") {
+				t.Fatalf("prefix %q issues = %v, want resourcePrefix issue", bad, parsed.Issues)
+			}
+			if !snap.HasResource("nvidia.com/gpu") {
+				t.Fatalf("prefix %q dropped nvidia config", bad)
+			}
+		}
+	})
+
+	t.Run("omitted prefix preserves legacy resource names without inventing prefix", func(t *testing.T) {
+		parsed := parseFixture(t, "hami-v2.10.0.yaml")
+		snap := &Snapshot{}
+		snap.LoadParsed(parsed)
+		if got := snap.HygonResourcePrefix(); got != "" {
+			t.Fatalf("v2.10 HygonResourcePrefix() = %q, want empty", got)
+		}
+		if got := snap.ResourceNames["DCU"].Count; got != "hygon.com/dcunum" {
+			t.Fatalf("v2.10 DCU count = %q, want hygon.com/dcunum", got)
+		}
+	})
+}

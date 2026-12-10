@@ -18,8 +18,9 @@ import (
 // NodeInventory carries registered accelerator devices and source states
 // extracted by one InventoryDialect from a single Kubernetes Node.
 type NodeInventory struct {
-	Devices []resourceview.Device
-	Sources []*viewv1.SourceState
+	RegistrationKeys []string
+	Devices          []resourceview.Device
+	Sources          []*viewv1.SourceState
 }
 
 // InventoryDialect encapsulates vendor-specific node registration parsing,
@@ -227,7 +228,8 @@ func DecodeAnnotationInventory(
 		devices = append(devices, build(reg))
 	}
 	return NodeInventory{
-		Devices: devices,
-		Sources: []*viewv1.SourceState{source},
+		Devices:          devices,
+		Sources:          []*viewv1.SourceState{source},
+		RegistrationKeys: []string{annoKey},
 	}
 }

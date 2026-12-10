@@ -18,6 +18,7 @@ import (
 	"vgpu/internal/podfacts"
 	"vgpu/internal/provider"
 	"vgpu/internal/provider/ascend"
+	"vgpu/internal/provider/hygon"
 	"vgpu/internal/provider/nvidia"
 	"vgpu/internal/provider/registry"
 	"vgpu/internal/provider/util"
@@ -48,7 +49,14 @@ type podRepo struct {
 	resolvedScheduling      atomic.Pointer[resolvedSchedulingResources]
 	schedulingEvents        *schedulingEventReader
 	ascend                  ascend.Decoder
+	hygonSelectors          hygon.Selectors
 	allocationDialects      []provider.AllocationDialect
+	nodeEventGen            map[string]uint64
+}
+
+var hygonDeviceTypes = map[string]bool{
+	util.HygonGPUDevice: true,
+	util.HygonHCUDevice: true,
 }
 
 func (r *podRepo) factAllocationDialects() []provider.AllocationDialect {
@@ -57,6 +65,7 @@ func (r *podRepo) factAllocationDialects() []provider.AllocationDialect {
 	}
 	return registry.DefaultAllocationDialects(registry.AllocationConfig{
 		AscendAnnotationlessPolicy: r.ascend.Policy,
+		HygonSelectors:             r.hygonSelectors,
 	})
 }
 
@@ -78,6 +87,10 @@ func NewPodRepo(data *Data, logger log.Logger, config *conf.Bootstrap, catalog d
 		baseSchedulingIndexKeys: buildSchedulingIndexKeys(resources),
 		schedulingEvents:        newSchedulingEventReader(eventsClient),
 		ascend:                  ascend.Decoder{Catalog: catalog, Policy: config.GetAscend().GetAnnotationlessPodMode()},
+		hygonSelectors: hygon.ParseSelectors(
+			config.GetNodeSelectors()[biz.HygonHCUDevice],
+			config.GetNodeSelectors()[biz.HygonGPUDevice],
+		),
 	}
 	repo.refreshSchedulingResources()
 	if err := repo.init(catalog); err != nil {
@@ -156,6 +169,32 @@ func (r *podRepo) onAddPod(obj interface{}) {
 	r.addPod(r.data.context(), obj)
 }
 
+const maxPodSyncAttempts = 8
+
+func (r *podRepo) nodeGeneration(nodeName string) uint64 {
+	if nodeName == "" {
+		return 0
+	}
+	r.mutex.RLock()
+	gen := r.nodeEventGen[nodeName]
+	r.mutex.RUnlock()
+	return gen
+}
+
+func (r *podRepo) recordNodeEvent(nodeName string) uint64 {
+	if nodeName == "" {
+		return 0
+	}
+	r.mutex.Lock()
+	if r.nodeEventGen == nil {
+		r.nodeEventGen = map[string]uint64{}
+	}
+	r.nodeEventGen[nodeName]++
+	gen := r.nodeEventGen[nodeName]
+	r.mutex.Unlock()
+	return gen
+}
+
 func (r *podRepo) addPod(ctx context.Context, obj interface{}) {
 	defer r.recoverEvent("add", obj)
 	if ctx != nil && ctx.Err() != nil {
@@ -166,24 +205,92 @@ func (r *podRepo) addPod(ctx context.Context, obj interface{}) {
 		r.log.Error("unknown add object type")
 		return
 	}
+	if pod.Annotations[util.AssignedNodeAnnotations] == "" || biz.IsPodInTerminatedState(pod) {
+		r.deletePod(pod, true)
+		return
+	}
+	startNodeGen := r.nodeGeneration(assignedNodeName(pod))
+	node, fromCache := r.assignedNode(ctx, pod)
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	r.syncPodInfo(ctx, pod, node, fromCache, startNodeGen)
+}
+
+func (r *podRepo) syncPodInfo(ctx context.Context, pod *corev1.Pod, node *corev1.Node, fromCache bool, startNodeGen uint64) {
+	if pod == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
 	nodeID := pod.Annotations[util.AssignedNodeAnnotations]
 	if nodeID == "" || biz.IsPodInTerminatedState(pod) {
 		r.deletePod(pod, true)
 		return
 	}
-	node := r.assignedNode(ctx, pod)
-	if ctx != nil && ctx.Err() != nil {
-		return
-	}
-	info := r.decodePodInfo(pod, node, r.ascend.Snapshot())
-	r.mutex.Lock()
-	if r.podLister != nil && !r.isCachedVersion(pod) {
+	nodeName := assignedNodeName(pod)
+	for attempt := 0; attempt < maxPodSyncAttempts; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		snapshot := r.ascend.Snapshot()
+		info := r.decodePodInfo(pod, node, snapshot)
+		r.mutex.Lock()
+		if r.podLister != nil && !r.isCachedVersion(pod) {
+			r.mutex.Unlock()
+			return
+		}
+		if r.isCurrentPodDecodeInput(pod, node, fromCache, startNodeGen, snapshot) {
+			r.pods[pod.UID] = info
+			r.mutex.Unlock()
+			r.log.Infof("Pod added: Name: %s, UID: %s, Namespace: %s, NodeID: %s", pod.Name, pod.UID, pod.Namespace, nodeID)
+			return
+		}
+		curSnap := r.ascend.Snapshot()
+		curNode := r.cachedAssignedNode(pod)
+		curNodeGen := r.nodeEventGen[nodeName]
+		// Preserve a still-valid detached cold-start Node when only the catalog
+		// changed and no informer event has arrived for this target node yet.
+		if !fromCache && curNode == nil && curNodeGen == startNodeGen {
+			r.mutex.Unlock()
+			continue
+		}
+		if cur := r.pods[pod.UID]; cur != nil && cur.ResourceVersion == pod.ResourceVersion &&
+			cur.AllocationRevision == factInputRevision(curSnap, curNode) {
+			r.mutex.Unlock()
+			return
+		}
 		r.mutex.Unlock()
-		return
+		// Re-decode against the latest cached node/catalog snapshot rather than
+		// dropping the Pod when a concurrent unrelated node RV or catalog update
+		// did not trigger a replay for this Pod.
+		node = curNode
+		fromCache = true
+		startNodeGen = curNodeGen
 	}
-	r.pods[pod.UID] = info
-	r.mutex.Unlock()
-	r.log.Infof("Pod added: Name: %s, UID: %s, Namespace: %s, NodeID: %s", pod.Name, pod.UID, pod.Namespace, nodeID)
+}
+
+func (r *podRepo) isCurrentPodDecodeInput(pod *corev1.Pod, node *corev1.Node, fromCache bool, startNodeGen uint64, snapshot *devicecatalog.Snapshot) bool {
+	if r.ascend.Catalog != nil && r.ascend.Snapshot() != snapshot {
+		return false
+	}
+	nodeName := assignedNodeName(pod)
+	if !fromCache && r.nodeEventGen[nodeName] != startNodeGen {
+		return false
+	}
+	if nodeName != "" && r.nodeLister != nil {
+		cur, err := r.nodeLister.Get(nodeName)
+		if node == nil {
+			return err != nil
+		}
+		if err != nil {
+			// Reject when a cached node was deleted mid-decode; preserve cold-start
+			// detached API fallback while the node informer has not yet synced.
+			return !fromCache
+		}
+		if cur.UID != node.UID || cur.ResourceVersion != node.ResourceVersion {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *podRepo) decodePodInfo(pod *corev1.Pod, node *corev1.Node, snapshot *devicecatalog.Snapshot) *biz.PodInfo {
@@ -192,7 +299,12 @@ func (r *podRepo) decodePodInfo(pod *corev1.Pod, node *corev1.Node, snapshot *de
 	if node != nil && node.Name == pod.Spec.NodeName {
 		nodeUID = string(node.UID)
 	}
-	podDev, failures := util.DecodePodDevices(pod, r.log)
+	podDev, failures := util.DecodePodDevicesExcluding(pod, r.log, hygonDeviceTypes)
+	if hygonKind, hygonSlots, hygonErr := hygon.DecodePodAllocation(pod, node, snapshot, r.hygonSelectors); hygonErr != nil {
+		failures = append(failures, &util.DecodeError{DeviceType: hygonKind, Err: hygonErr})
+	} else if hygonSlots != nil {
+		podDev[hygonKind] = hygonSlots
+	}
 	for _, failure := range failures {
 		allocationDecodeErrors.WithLabelValues(failure.DeviceType).Inc()
 		r.log.Warnf("cannot decode %s allocation of pod %s/%s: %v", failure.DeviceType, pod.Namespace, pod.Name, failure.Err)
@@ -353,7 +465,10 @@ func (r *podRepo) onCatalogChange(previous, current *devicecatalog.Snapshot) {
 			added = append(added, word)
 		}
 	}
-	if len(added) == 0 {
+	prevHygonPrefix := previous.HygonResourcePrefix()
+	currHygonPrefix := current.HygonResourcePrefix()
+	hygonPrefixChanged := prevHygonPrefix != currHygonPrefix
+	if len(added) == 0 && !hygonPrefixChanged {
 		return
 	}
 	pods, err := r.podLister.List(labels.Everything())
@@ -365,11 +480,18 @@ func (r *podRepo) onCatalogChange(previous, current *devicecatalog.Snapshot) {
 		if ctx.Err() != nil {
 			return
 		}
+		matched := false
 		for _, word := range added {
 			if _, ok := pod.Annotations["hami.io/"+word+"-devices-allocated"]; ok {
-				r.addPod(ctx, pod)
+				matched = true
 				break
 			}
+		}
+		if !matched && hygonPrefixChanged && hygon.HasAnyAllocationAnnotation(pod, prevHygonPrefix, currHygonPrefix) {
+			matched = true
+		}
+		if matched {
+			r.addPod(ctx, pod)
 		}
 	}
 }
@@ -513,33 +635,61 @@ func containerResourceLimits(limits corev1.ResourceList) (*float64, *int64) {
 
 const nodeReadTimeout = 10 * time.Second
 
-// assignedNode reads the Pod's node from the shared cache, so Pod events cost no API requests.
-func (r *podRepo) assignedNode(ctx context.Context, pod *corev1.Pod) *corev1.Node {
-	if pod.Spec.NodeName == "" {
+func assignedNodeName(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
+	}
+	if pod.Spec.NodeName != "" {
+		return pod.Spec.NodeName
+	}
+	return pod.Annotations[util.AssignedNodeAnnotations]
+}
+
+func (r *podRepo) cachedAssignedNode(pod *corev1.Pod) *corev1.Node {
+	nodeName := assignedNodeName(pod)
+	if nodeName == "" || r.nodeLister == nil {
 		return nil
 	}
-	node, err := r.nodeLister.Get(pod.Spec.NodeName)
-	if apierrors.IsNotFound(err) {
+	node, err := r.nodeLister.Get(nodeName)
+	if err != nil {
+		return nil
+	}
+	return node
+}
+
+// assignedNode reads the Pod's node from the shared cache, so Pod events cost no API requests.
+func (r *podRepo) assignedNode(ctx context.Context, pod *corev1.Pod) (*corev1.Node, bool) {
+	nodeName := assignedNodeName(pod)
+	if nodeName == "" || r.nodeLister == nil {
+		return nil, true
+	}
+	node, err := r.nodeLister.Get(nodeName)
+	if err == nil {
+		return node, true
+	}
+	if apierrors.IsNotFound(err) && pod.Spec.NodeName != "" && r.data != nil && r.data.k8sCl != nil {
 		if ctx == nil {
 			ctx = r.data.context()
 		}
 		if ctx.Err() != nil {
-			return nil
+			return nil, true
 		}
 		// The node watch can lag the Pod watch on the initial decode.
 		// Read directly as a detached object; never write fallback Nodes back into the informer cache.
 		readCtx, cancel := context.WithTimeout(ctx, nodeReadTimeout)
-		node, err = r.data.k8sCl.CoreV1().Nodes().Get(readCtx, pod.Spec.NodeName, metav1.GetOptions{})
+		node, err = r.data.k8sCl.CoreV1().Nodes().Get(readCtx, nodeName, metav1.GetOptions{})
 		cancel()
 		if ctx.Err() != nil {
-			return nil
+			return nil, true
+		}
+		if err == nil {
+			return node, false
 		}
 	}
-	if err != nil {
-		r.log.Warnf("cannot read node %s for pod %s/%s: %v", pod.Spec.NodeName, pod.Namespace, pod.Name, err)
-		return nil
+	if pod.Spec.NodeName != "" {
+		r.log.Warnf("cannot read node %s for pod %s/%s: %v", nodeName, pod.Namespace, pod.Name, err)
 	}
-	return node
+	return nil, true
 }
 
 func (r *podRepo) GetCreateTime(pod *corev1.Pod) time.Time {
@@ -615,12 +765,15 @@ func (r *podRepo) NodeHolders(_ context.Context, name, uid string) (biz.NodeHold
 		if pod == nil || pod.ResourceVersion != current.ResourceVersion {
 			return biz.NodeHolders{}, fmt.Errorf("waiting for allocation cache for %s/%s", current.Namespace, current.Name)
 		}
-		// The Node may have changed without a new Pod event. Refresh the decoded
-		// card modes from the same Node snapshot used to validate the facts.
+		// The Node or catalog may have changed without a new Pod event. Refresh the
+		// decoded card modes from the same snapshot used to validate facts, and only
+		// write back when those inputs are still current in the local informer caches.
 		if pod.AllocationRevision != revision {
 			decoded := r.decodePodInfo(current, node, snapshot)
 			r.mutex.Lock()
-			if r.pods[current.UID] == pod {
+			if r.pods[current.UID] == pod &&
+				(r.podLister == nil || r.isCachedVersion(current)) &&
+				r.isCurrentPodDecodeInput(current, node, true, 0, snapshot) {
 				r.pods[current.UID] = decoded
 			}
 			r.mutex.Unlock()

@@ -969,7 +969,7 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			var provider string = ""
 			coreAllocationKnown := true
 			for _, cd := range c.ContainerDevices {
-				if cd.UUID != device.AliasId {
+				if cd.UUID != device.AliasId && (device.Provider != biz.HygonHCUDevice || device.RegistrationID == "" || cd.UUID != device.RegistrationID) {
 					continue
 				}
 				vGPU = vGPU + 1

@@ -49,12 +49,13 @@ type nodeProvider struct {
 // Each provider owns the default used when its configuration is omitted.
 func NewNodeProviders(data *Data, nodeSelectors map[string]string, logger log.Logger, catalog devicecatalog.Source) []nodeProvider {
 	providerLog := log.NewHelper(logger)
+	hygonSelectors := hygon.ParseSelectors(nodeSelectors[biz.HygonHCUDevice], nodeSelectors[biz.HygonGPUDevice])
 	registered := []provider.Provider{
 		nvidia.NewNvidia(data.promCl, providerLog, nodeSelectors[biz.NvidiaGPUDevice]),
 		mlu.NewCambricon(data.promCl, providerLog, nodeSelectors[biz.CambriconGPUDevice]),
 		ascend.NewAscend(data.promCl, providerLog, nodeSelectors[biz.AscendGPUDevice], catalog),
-		hygon.NewHygon(data.promCl, providerLog, nodeSelectors[biz.HygonGPUDevice]),
-		hygon.NewHCU(providerLog, nodeSelectors[biz.HygonHCUDevice]),
+		hygon.NewHygonWithConfig(data.promCl, providerLog, nodeSelectors[biz.HygonGPUDevice], hygonSelectors.HCU, catalog),
+		hygon.NewHCUWithConfig(providerLog, nodeSelectors[biz.HygonHCUDevice], hygonSelectors.DCU, catalog),
 		metax.NewMetax(data.promCl, providerLog, nodeSelectors[biz.MetaxGPUDevice]),
 	}
 	enabled := make([]nodeProvider, 0, len(registered))

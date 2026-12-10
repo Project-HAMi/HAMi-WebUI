@@ -179,8 +179,9 @@ func (syntheticCardDialect) ExtractNode(node *corev1.Node, catalog *devicecatalo
 		dev1.Configured = &configured
 	}
 	return provider.NodeInventory{
-		Devices: []resourceview.Device{dev0, dev1},
-		Sources: []*viewv1.SourceState{{Source: "hami_registration:Acme", State: resourceview.Known}},
+		Devices:          []resourceview.Device{dev0, dev1},
+		Sources:          []*viewv1.SourceState{{Source: "hami_registration:Acme", State: resourceview.Known}},
+		RegistrationKeys: []string{"acme.example/register"},
 	}
 }
 

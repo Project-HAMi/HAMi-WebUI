@@ -475,7 +475,7 @@ func (r *podRepo) schedulingPodViewWith(pod *corev1.Pod, detail bool, snapshot *
 		}
 	}
 	if detail {
-		result.Constraints = schedulingConstraints(pod)
+		result.Constraints = schedulingConstraints(pod, snapshot)
 	}
 	if result.NodeName != "" {
 		r.mutex.RLock()
@@ -637,8 +637,6 @@ var knownDeviceConstraintAnnotations = []deviceConstraintSpec{
 	{"nvidia.com/vgpu-mode", "vgpuMode"},
 	{"nvidia.com/numa-bind", "numaBind"},
 	{"huawei.com/vnpu-mode", "vnpuMode"},
-	{"hygon.com/use-dcutype", "useGpuType"},
-	{"hygon.com/nouse-dcutype", "noUseGpuType"},
 	{"hygon.com/use-gpuuuid", "useGpuUuid"},
 	{"hygon.com/nouse-gpuuuid", "noUseGpuUuid"},
 	{"cambricon.com/use-mlutype", "useGpuType"},
@@ -688,17 +686,35 @@ func dynamicHAMiUUIDConstraintKind(key string) string {
 	return ""
 }
 
-func schedulingConstraints(pod *corev1.Pod) []biz.SchedulingConstraint {
+func schedulingConstraints(pod *corev1.Pod, snapshot *devicecatalog.Snapshot) []biz.SchedulingConstraint {
 	result := make([]biz.SchedulingConstraint, 0)
 	for key, value := range pod.Spec.NodeSelector {
 		result = append(result, biz.SchedulingConstraint{Name: "nodeSelector." + key, Value: value})
 	}
-	seenAnno := make(map[string]struct{}, len(knownDeviceConstraintAnnotations))
-	for _, spec := range knownDeviceConstraintAnnotations {
-		seenAnno[spec.name] = struct{}{}
-		if value := pod.Annotations[spec.name]; value != "" {
-			result = append(result, biz.SchedulingConstraint{Name: spec.name, Value: value, Kind: spec.kind})
+	seenAnno := make(map[string]struct{}, len(knownDeviceConstraintAnnotations)+2)
+	addConstraintAnno := func(name, kind string) {
+		if _, dup := seenAnno[name]; dup {
+			return
 		}
+		seenAnno[name] = struct{}{}
+		if value := pod.Annotations[name]; value != "" {
+			result = append(result, biz.SchedulingConstraint{Name: name, Value: value, Kind: kind})
+		}
+	}
+	for _, spec := range knownDeviceConstraintAnnotations {
+		addConstraintAnno(spec.name, spec.kind)
+	}
+	if prefix := snapshot.HygonResourcePrefix(); prefix != "" {
+		addConstraintAnno("hygon.com/use-"+prefix+"type", "useGpuType")
+		addConstraintAnno("hygon.com/nouse-"+prefix+"type", "noUseGpuType")
+	} else {
+		// Without an explicit resourcePrefix in device-config, surface candidate
+		// Hygon model annotations as raw constraints instead of active model
+		// links derived from an unverified prefix guess.
+		addConstraintAnno("hygon.com/use-hcutype", "")
+		addConstraintAnno("hygon.com/nouse-hcutype", "")
+		addConstraintAnno("hygon.com/use-dcutype", "")
+		addConstraintAnno("hygon.com/nouse-dcutype", "")
 	}
 	for key, value := range pod.Annotations {
 		if value == "" {

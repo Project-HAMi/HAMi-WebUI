@@ -3,6 +3,7 @@ package devicecatalog
 
 import (
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -102,6 +103,7 @@ type Snapshot struct {
 	ResourceVersion string
 	ObservedAt      time.Time
 	HamiVnpuCore    bool
+	HygonPrefix     string
 	Cambricon       *CambriconConfig
 	Ascend          map[string]AscendModel
 	Issues          []string
@@ -117,11 +119,34 @@ type Snapshot struct {
 
 // LoadParsed installs a configuration returned by Parse before publishing the snapshot.
 func (s *Snapshot) LoadParsed(p Parsed) {
-	s.State, s.HamiVnpuCore, s.Ascend, s.Issues = StateLoaded, p.HamiVnpuCore, p.Ascend, p.Issues
+	s.State, s.HamiVnpuCore, s.HygonPrefix, s.Ascend, s.Issues = StateLoaded, p.HamiVnpuCore, p.HygonPrefix, p.Ascend, p.Issues
 	s.ResourceNames, s.ResourceMeta, s.ResourceVendors = p.ResourceNames, p.ResourceMeta, p.ResourceVendors
 	s.Cambricon, s.NodeResourceNames = p.Cambricon, p.NodeResourceNames
 	s.completeResourceIndex = true
 	s.PrimeCache()
+}
+
+// validHygonResourcePrefix mirrors HAMi's hygon resourcePrefix validation:
+// one lowercase alphanumeric token that must contain "cu".
+func validHygonResourcePrefix(prefix string) bool {
+	if prefix == "" || !strings.Contains(prefix, "cu") {
+		return false
+	}
+	for _, r := range prefix {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// HygonResourcePrefix returns the explicitly configured and validated Hygon
+// resourcePrefix from a loaded device-config snapshot, or "" when absent.
+func (s *Snapshot) HygonResourcePrefix() string {
+	if !s.Loaded() || !validHygonResourcePrefix(s.HygonPrefix) {
+		return ""
+	}
+	return s.HygonPrefix
 }
 
 type Source interface {

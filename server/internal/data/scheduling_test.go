@@ -24,8 +24,8 @@ import (
 	"vgpu/internal/provider/ascend"
 	"vgpu/internal/provider/util"
 
-	"github.com/go-kratos/kratos/v2/log"
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
+	"github.com/go-kratos/kratos/v2/log"
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1360,17 +1360,17 @@ func TestSchedulingConstraintsCaptureAllVendorAnnotations(t *testing.T) {
 	r := schedulingTestRepo(t, fake.NewSimpleClientset())
 	pod := schedulingTestPod("constraints", "uid-constraints")
 	pod.Annotations = map[string]string{
-		"nvidia.com/vgpu-mode":          "mig",
-		"huawei.com/vnpu-mode":          "hami-core",
-		"hygon.com/use-dcutype":         "K100",
-		"cambricon.com/use-mlutype":     "MLU370",
-		"amd.com/use-gpu-uuid":          "AMD-0",
-		"metax-tech.com/sgpu-qos-policy": "best-effort",
-		"metax-tech.com/sgpu-app-class": "online",
-		"hami.io/use-Ascend910B3-uuid":  "npu-0",
+		"nvidia.com/vgpu-mode":            "mig",
+		"huawei.com/vnpu-mode":            "hami-core",
+		"hygon.com/use-dcutype":           "K100",
+		"cambricon.com/use-mlutype":       "MLU370",
+		"amd.com/use-gpu-uuid":            "AMD-0",
+		"metax-tech.com/sgpu-qos-policy":  "best-effort",
+		"metax-tech.com/sgpu-app-class":   "online",
+		"hami.io/use-Ascend910B3-uuid":    "npu-0",
 		"hami.io/no-use-Ascend910B3-uuid": "npu-1",
-		"hami.io/numa-alignment":        "true",
-		"unrelated.io/ignored":          "nope",
+		"hami.io/numa-alignment":          "true",
+		"unrelated.io/ignored":            "nope",
 	}
 	got := r.schedulingPod(pod)
 	found := map[string]string{}
@@ -1414,22 +1414,22 @@ func TestSchedulingBindPhaseBindingFailedAndLastFeedbackAt(t *testing.T) {
 			InvolvedObject: corev1.ObjectReference{UID: "uid-bind-stuck"},
 			Source:         corev1.EventSource{Component: "hami-scheduler"},
 			Reason:         "FilteringFailed", Type: corev1.EventTypeWarning,
-			Message:        "2 nodes CardInsufficientMemory(gpu-01,gpu-02)",
-			LastTimestamp:  metav1.NewTime(tFilter),
+			Message:       "2 nodes CardInsufficientMemory(gpu-01,gpu-02)",
+			LastTimestamp: metav1.NewTime(tFilter),
 		}, &corev1.Event{
 			ObjectMeta:     metav1.ObjectMeta{Name: "e-rogue", Namespace: "dev", UID: "ev-rogue"},
 			InvolvedObject: corev1.ObjectReference{UID: "uid-bind-stuck"},
 			Source:         corev1.EventSource{Component: "unrelated-controller"},
 			Reason:         "FailedScheduling", Type: corev1.EventTypeWarning,
-			Message:        "rogue event",
-			LastTimestamp:  metav1.NewTime(tFilter.Add(time.Minute)),
+			Message:       "rogue event",
+			LastTimestamp: metav1.NewTime(tFilter.Add(time.Minute)),
 		}, &corev1.Event{
 			ObjectMeta:     metav1.ObjectMeta{Name: "e2", Namespace: "dev", UID: "ev-2"},
 			InvolvedObject: corev1.ObjectReference{UID: "uid-bind-stuck"},
 			Source:         corev1.EventSource{Component: "hami-scheduler"},
 			Reason:         "BindingFailed", Type: corev1.EventTypeWarning,
-			Message:        "node gpu-02 lock conflict",
-			LastTimestamp:  metav1.NewTime(tBindFail),
+			Message:       "node gpu-02 lock conflict",
+			LastTimestamp: metav1.NewTime(tBindFail),
 		})
 		r := schedulingTestRepo(t, client, p)
 		detail, err := r.GetSchedulingPod(context.Background(), "dev", "bind-stuck", "uid-bind-stuck")
@@ -1455,8 +1455,8 @@ func TestSchedulingBindPhaseBindingFailedAndLastFeedbackAt(t *testing.T) {
 			InvolvedObject: corev1.ObjectReference{UID: "uid-no-fb"},
 			Source:         corev1.EventSource{Component: "unrelated-controller"},
 			Reason:         "BindingFailed", Type: corev1.EventTypeWarning,
-			Message:        "unrelated controller event",
-			LastTimestamp:  metav1.NewTime(tBindFail),
+			Message:       "unrelated controller event",
+			LastTimestamp: metav1.NewTime(tBindFail),
 		})
 		r2 := schedulingTestRepo(t, c2, noFb)
 		d2, err := r2.GetSchedulingPod(context.Background(), "dev", "no-fb", "uid-no-fb")
@@ -1478,15 +1478,15 @@ func TestSchedulingBindPhaseBindingFailedAndLastFeedbackAt(t *testing.T) {
 			InvolvedObject: corev1.ObjectReference{UID: "uid-ext-bind"},
 			Source:         corev1.EventSource{Component: "gpu-extender"},
 			Reason:         "BindingFailed", Type: corev1.EventTypeWarning,
-			Message:        "node gpu-02 lock conflict",
-			LastTimestamp:  metav1.NewTime(tExtBind),
+			Message:       "node gpu-02 lock conflict",
+			LastTimestamp: metav1.NewTime(tExtBind),
 		}, &corev1.Event{
 			ObjectMeta:     metav1.ObjectMeta{Name: "e-ext-fs", Namespace: "dev", UID: "ev-efs"},
 			InvolvedObject: corev1.ObjectReference{UID: "uid-ext-bind"},
 			Source:         corev1.EventSource{Component: corev1.DefaultSchedulerName},
 			Reason:         "FailedScheduling", Type: corev1.EventTypeWarning,
-			Message:        "0/2 nodes are available: binding rejected.",
-			LastTimestamp:  metav1.NewTime(tExtFail),
+			Message:       "0/2 nodes are available: binding rejected.",
+			LastTimestamp: metav1.NewTime(tExtFail),
 		})
 		r3 := schedulingTestRepo(t, c3, extPod)
 		d3, err := r3.GetSchedulingPod(context.Background(), "dev", "ext-bind", "uid-ext-bind")
@@ -1513,8 +1513,8 @@ func TestSchedulingBindPhaseBindingFailedAndLastFeedbackAt(t *testing.T) {
 			InvolvedObject: corev1.ObjectReference{UID: "uid-allocating"},
 			Source:         corev1.EventSource{Component: "hami-scheduler"},
 			Reason:         "BindingFailed", Type: corev1.EventTypeWarning,
-			Message:        "old lock conflict",
-			LastTimestamp:  metav1.NewTime(tBindFail),
+			Message:       "old lock conflict",
+			LastTimestamp: metav1.NewTime(tBindFail),
 		})
 		r := schedulingTestRepo(t, client, p)
 		detail, err := r.GetSchedulingPod(context.Background(), "dev", "allocating", "uid-allocating")
@@ -2389,8 +2389,8 @@ func TestSchedulingClusterNoiseDemotionAndListBindFailure(t *testing.T) {
 			InvolvedObject: corev1.ObjectReference{UID: "uid-re-reserved"},
 			Source:         corev1.EventSource{Component: "hami-scheduler"},
 			Reason:         "BindingFailed", Type: corev1.EventTypeWarning,
-			Message:        "node gpu-a has been locked within 5m0s: node lock contention",
-			LastTimestamp:  metav1.NewTime(tOldFail),
+			Message:       "node gpu-a has been locked within 5m0s: node lock contention",
+			LastTimestamp: metav1.NewTime(tOldFail),
 		}
 		detail, err := schedulingTestRepo(t, fake.NewSimpleClientset(oldEvent), p).GetSchedulingPod(context.Background(), "dev", "re-reserved", "uid-re-reserved")
 		if err != nil {
@@ -2418,8 +2418,8 @@ func TestSchedulingClusterNoiseDemotionAndListBindFailure(t *testing.T) {
 			InvolvedObject: corev1.ObjectReference{UID: "uid-re-reserved"},
 			Source:         corev1.EventSource{Component: "hami-scheduler"},
 			Reason:         "FilteringSucceed", Type: corev1.EventTypeNormal,
-			Message:        "node gpu-b selected",
-			LastTimestamp:  metav1.NewTime(tNewReserve),
+			Message:       "node gpu-b selected",
+			LastTimestamp: metav1.NewTime(tNewReserve),
 		}
 		staleCondRepo := schedulingTestRepo(t, fake.NewSimpleClientset(oldEvent, staleFilterOk), pStaleCond)
 		staleCondList, err := staleCondRepo.ListSchedulingPods(context.Background())
@@ -2500,8 +2500,8 @@ func TestSchedulingClusterNoiseDemotionAndListBindFailure(t *testing.T) {
 			InvolvedObject: corev1.ObjectReference{UID: "uid-re-reserved"},
 			Source:         corev1.EventSource{Component: "hami-scheduler"},
 			Reason:         "FilteringSucceed", Type: corev1.EventTypeNormal,
-			Message:        "node gpu-b selected",
-			LastTimestamp:  metav1.NewTime(tNewFail.Add(2 * time.Second)),
+			Message:       "node gpu-b selected",
+			LastTimestamp: metav1.NewTime(tNewFail.Add(2 * time.Second)),
 		}
 		suppressed, err := schedulingTestRepo(t, fake.NewSimpleClientset(newEvent, filterSucceed), p).GetSchedulingPod(context.Background(), "dev", "re-reserved", "uid-re-reserved")
 		if err != nil {
@@ -2560,6 +2560,138 @@ cambricon:
 				got := view.Requests[0].Resources[0]
 				if got.Kind != tc.wantKind || got.Value != tc.wantValue || got.Unit != tc.wantUnit {
 					t.Fatalf("got (%s, %q, %q), want (%s, %q, %q)", got.Kind, got.Value, got.Unit, tc.wantKind, tc.wantValue, tc.wantUnit)
+				}
+			})
+		}
+	})
+}
+
+func TestSchedulingHygonResourcePrefixDiscoveryAndConstraints(t *testing.T) {
+	t.Run("prefix-only device-config discovers dcu pending pods and constraints", func(t *testing.T) {
+		parsed, err := devicecatalog.Parse([]byte(`
+hygon:
+  resourcePrefix: dcu
+  resourceCountName: hygon.com/hcunum
+  resourceMemoryName: hygon.com/hcumem
+  resourceCoreName: hygon.com/hcucores
+  memoryFactor: 1
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := &devicecatalog.Snapshot{}
+		snap.LoadParsed(parsed)
+
+		pod := schedulingTestPod("dcu-pending", "uid-dcu")
+		pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+			"hygon.com/dcunum": resource.MustParse("1"),
+			"hygon.com/dcumem": resource.MustParse("4096"),
+		}
+		pod.Annotations = map[string]string{
+			"hygon.com/use-hcutype":     "K100_AI",
+			"hygon.com/nouse-hcutype":   "Z100",
+			"hygon.com/use-dcutype":     "DCU-K100_AI",
+			"hygon.com/nouse-dcutype":   "DCU-Z100",
+			"hygon.com/use-othercutype": "should-ignore",
+		}
+		repo := schedulingCatalogTestRepo(t, fake.NewSimpleClientset(pod), nil, &mutableCatalog{current: snap}, pod)
+		list, err := repo.ListSchedulingPods(context.Background())
+		if err != nil || len(list) != 1 || list[0].Name != "dcu-pending" {
+			t.Fatalf("ListSchedulingPods() = (%+v, %v), want dcu-pending", list, err)
+		}
+		detail, err := repo.GetSchedulingPod(context.Background(), "dev", "dcu-pending", "uid-dcu")
+		if err != nil {
+			t.Fatalf("GetSchedulingPod() error = %v", err)
+		}
+		gotConstraints := map[string]string{}
+		for _, c := range detail.Pod.Constraints {
+			gotConstraints[c.Name] = c.Kind + "=" + c.Value
+		}
+		for name, want := range map[string]string{
+			"hygon.com/use-dcutype":   "useGpuType=DCU-K100_AI",
+			"hygon.com/nouse-dcutype": "noUseGpuType=DCU-Z100",
+		} {
+			if gotConstraints[name] != want {
+				t.Fatalf("constraint %s = %q, want %q (all=%v)", name, gotConstraints[name], want, gotConstraints)
+			}
+		}
+		for _, inactive := range []string{"hygon.com/use-hcutype", "hygon.com/nouse-hcutype", "hygon.com/use-othercutype"} {
+			if _, leaked := gotConstraints[inactive]; leaked {
+				t.Fatalf("inactive prefix constraint %s leaked: %v", inactive, gotConstraints)
+			}
+		}
+	})
+
+	t.Run("configured custom hygon prefix surfaces only its active model constraints", func(t *testing.T) {
+		parsed, err := devicecatalog.Parse([]byte("hygon:\n  resourcePrefix: cutest\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := &devicecatalog.Snapshot{}
+		snap.LoadParsed(parsed)
+
+		pod := schedulingTestPod("cutest-pending", "uid-cutest")
+		pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+			"hygon.com/cutestnum": resource.MustParse("1"),
+		}
+		pod.Annotations = map[string]string{
+			"hygon.com/use-cutesttype":   "CUTEST-K100_AI",
+			"hygon.com/nouse-cutesttype": "CUTEST-Z100",
+			"hygon.com/use-dcutype":      "Z100L",
+			"hygon.com/use-hcutype":      "HCU-OLD",
+		}
+		repo := schedulingCatalogTestRepo(t, fake.NewSimpleClientset(pod), nil, &mutableCatalog{current: snap}, pod)
+		detail, err := repo.GetSchedulingPod(context.Background(), "dev", "cutest-pending", "uid-cutest")
+		if err != nil {
+			t.Fatalf("GetSchedulingPod() error = %v", err)
+		}
+		got := map[string]string{}
+		for _, c := range detail.Pod.Constraints {
+			got[c.Name] = c.Kind + "=" + c.Value
+		}
+		if got["hygon.com/use-cutesttype"] != "useGpuType=CUTEST-K100_AI" || got["hygon.com/nouse-cutesttype"] != "noUseGpuType=CUTEST-Z100" {
+			t.Fatalf("custom prefix constraints = %v", got)
+		}
+		for _, stale := range []string{"hygon.com/use-dcutype", "hygon.com/use-hcutype"} {
+			if _, leaked := got[stale]; leaked {
+				t.Fatalf("stale prefix constraint %s leaked under custom prefix: %v", stale, got)
+			}
+		}
+	})
+
+	t.Run("omitted or missing resourcePrefix exposes hcu and dcu model annotations as raw constraints only", func(t *testing.T) {
+		pod := schedulingTestPod("fallback-pending", "uid-fallback")
+		pod.Annotations = map[string]string{
+			"hygon.com/use-hcutype": "HCU-K100_AI",
+			"hygon.com/use-dcutype": "DCU-K100_AI",
+		}
+		omittedPrefixParsed, err := devicecatalog.Parse([]byte("hygon:\n  resourceCountName: hygon.com/dcunum\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		omittedPrefixSnap := &devicecatalog.Snapshot{}
+		omittedPrefixSnap.LoadParsed(omittedPrefixParsed)
+
+		for _, tc := range []struct {
+			name string
+			snap *devicecatalog.Snapshot
+		}{
+			{"missing catalog", &devicecatalog.Snapshot{State: devicecatalog.StateMissing}},
+			{"omitted resourcePrefix with custom count", omittedPrefixSnap},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := map[string]biz.SchedulingConstraint{}
+				for _, c := range schedulingConstraints(pod, tc.snap) {
+					got[c.Name] = c
+				}
+				for key, wantVal := range map[string]string{
+					"hygon.com/use-hcutype": "HCU-K100_AI",
+					"hygon.com/use-dcutype": "DCU-K100_AI",
+				} {
+					c, ok := got[key]
+					if !ok || c.Value != wantVal || c.Kind != "" {
+						t.Fatalf("%s constraint %s = %+v, want raw (empty kind) value %q", tc.name, key, c, wantVal)
+					}
 				}
 			})
 		}

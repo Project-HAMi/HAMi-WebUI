@@ -1,6 +1,7 @@
 package providerfacts
 
 import (
+	"slices"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -97,7 +98,7 @@ func (s nodeAllocationSources) canRequest(source, resource string) bool {
 	}
 	return true // opaque or missing resource key
 }
-func applySnapshotCoverage(out *resourceview.Snapshot, nodes []*corev1.Node, catalog *devicecatalog.Snapshot, pods podfacts.Inventory, nodeEvidence *viewv1.Coverage, bindingIndex map[deviceKey]deviceBinding, dialects []provider.InventoryDialect) {
+func applySnapshotCoverage(out *resourceview.Snapshot, nodes []*corev1.Node, catalog *devicecatalog.Snapshot, pods podfacts.Inventory, nodeEvidence *viewv1.Coverage, bindingIndex map[deviceKey]deviceBinding, dialects []provider.InventoryDialect, registrationKeysByNode map[types.UID][]string) {
 	// Inventory and allocation checks only need the affected node and allocation source.
 	nodesByUID := make(map[types.UID]*corev1.Node, len(nodes))
 	for _, node := range nodes {
@@ -163,10 +164,8 @@ func applySnapshotCoverage(out *resourceview.Snapshot, nodes []*corev1.Node, cat
 		c := &viewv1.Coverage{Entity: "device"}
 		addCoverageSources(c, nodeEvidence)
 		scopeComplete := proven(nodeEvidence)
-		observedSources := map[string]bool{}
 		for _, source := range n.Sources {
 			if strings.HasPrefix(source.Source, "hami_registration:") {
-				observedSources[source.Source] = true
 				if source.State != resourceview.Known {
 					scopeComplete = false
 				}
@@ -192,7 +191,7 @@ func applySnapshotCoverage(out *resourceview.Snapshot, nodes []*corev1.Node, cat
 		}
 		if node := nodesByUID[n.UID]; node != nil {
 			for key, raw := range node.Annotations {
-				if raw == "" {
+				if raw == "" || slices.Contains(registrationKeysByNode[n.UID], key) {
 					continue
 				}
 				recognized := false
@@ -201,11 +200,9 @@ func applySnapshotCoverage(out *resourceview.Snapshot, nodes []*corev1.Node, cat
 						continue
 					}
 					recognized = true
-					if !observedSources["hami_registration:"+dialect.Name()] {
-						scopeComplete = false
-					}
+					break
 				}
-				if strings.HasPrefix(key, "hami.io/") && strings.Contains(key, "register") && !recognized {
+				if recognized || (strings.HasPrefix(key, "hami.io/") && strings.Contains(key, "register")) {
 					scopeComplete = false
 				}
 			}

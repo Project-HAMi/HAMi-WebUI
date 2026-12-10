@@ -5,9 +5,10 @@ import "vgpu/internal/provider/internal/hamiwire"
 // RegistrationDevice retains identity when an individual scalar is missing or
 // invalid. Known prevents legacy zero defaults from becoming new-view evidence.
 type RegistrationDevice struct {
-	RawMode string
-	Device  *DeviceInfo
-	Known   map[string]bool
+	RawMode  string
+	HasIndex bool
+	Device   *DeviceInfo
+	Known    map[string]bool
 }
 
 // DecodeRegistrationFacts reads the shared HAMi registration formats via
@@ -28,7 +29,7 @@ func DecodeRegistrationFacts(raw string) ([]RegistrationDevice, error) {
 			Index:   rec.Index,
 			Health:  rec.Health,
 		}
-		result = append(result, RegistrationDevice{Device: device, Known: rec.Known, RawMode: rec.RawMode})
+		result = append(result, RegistrationDevice{Device: device, Known: rec.Known, RawMode: rec.RawMode, HasIndex: rec.HasIndex})
 	}
 	return result, err
 }

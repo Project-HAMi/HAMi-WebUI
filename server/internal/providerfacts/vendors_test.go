@@ -14,6 +14,7 @@ import (
 	viewv1 "vgpu/api/observability/v1"
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/podfacts"
+	"vgpu/internal/provider"
 	"vgpu/internal/provider/ascend"
 	"vgpu/internal/provider/hygon"
 	"vgpu/internal/provider/metax"
@@ -225,4 +226,197 @@ func TestHygonHCUAndDCUOverlapGroupsViaPhysicalAssociation(t *testing.T) {
 	if model, _ := inv.Groups[0].Model(); model != "HCU-K100" {
 		t.Fatalf("model = %q, want HCU-K100", model)
 	}
+}
+
+func TestHygonConfiguredPrefixOwnershipAndBindings(t *testing.T) {
+	logger := log.NewHelper(log.NewStdLogger(io.Discard))
+	hcuSel, _ := labels.Parse("hcu=on")
+	dcuSel, _ := labels.Parse("dcu=on")
+	selectors := map[string]labels.Selector{"HCU": hcuSel, "DCU": dcuSel}
+	hygonSel := hygon.ParseSelectors("hcu=on", "dcu=on")
+	completeProof := func(entity, source string, count int32) *viewv1.Coverage {
+		total := count
+		return &viewv1.Coverage{
+			Entity:   entity,
+			Observed: count,
+			Total:    &total,
+			Complete: true,
+			Sources:  []*viewv1.SourceState{{Source: source, State: resourceview.Known}},
+		}
+	}
+
+	buildWithPod := func(t *testing.T, node *corev1.Node, catalog *devicecatalog.Snapshot, pod *corev1.Pod) (resourceview.Snapshot, podfacts.Inventory) {
+		t.Helper()
+		var inventory podfacts.Inventory
+		if pod != nil {
+			dialect := hygon.NewAllocationDialect(hygonSel)
+			out := dialect.ExtractPodAllocations(provider.PodAllocationContext{
+				Pod:            pod,
+				Node:           node,
+				Catalog:        catalog,
+				ContainerNames: []string{"worker"},
+				Logger:         logger,
+			})
+			facts, err := podfacts.Extract(pod, podfacts.Evidence{
+				Allocations:           out.Allocations,
+				UnreadableAllocations: out.UnreadableAllocations,
+			}, podfacts.Options{Catalog: catalog, ResourceNames: dialect.CatalogResourceNames(catalog)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			inventory.Entries = []podfacts.Entry{{Facts: facts, Occupancies: podfacts.EffectiveOccupancies(facts)}}
+		}
+		inventory.Coverage = completeProof("pod", "shared_pod_informer", int32(len(inventory.Entries)))
+		return Build([]*corev1.Node{node}, catalog, inventory, selectors, logger, time.Unix(100, 0), completeProof("node", "shared_node_informer", 1), registry.DefaultInventoryDialects()), inventory
+	}
+
+	makeCatalog := func(t *testing.T, prefix string) *devicecatalog.Snapshot {
+		t.Helper()
+		parsed, err := devicecatalog.Parse([]byte("hygon:\n  resourcePrefix: " + prefix + "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := &devicecatalog.Snapshot{}
+		snap.LoadParsed(parsed)
+		return snap
+	}
+
+	t.Run("hcu-only node with resourcePrefix dcu and cutest produces canonical HCU card and verified binding", func(t *testing.T) {
+		for _, tc := range []struct {
+			prefix, regKey, regRaw, allocKey, allocRaw, resourceKey, wantID, wantAlias string
+		}{
+			{
+				prefix:      "dcu",
+				regKey:      hygon.RegisterAnnos,
+				regRaw:      "DCU-TPXS300010100401,16,65536,100,DCU-K100_AI,0,true,0,hami-core:",
+				allocKey:    "hami.io/dcu-devices-allocated",
+				allocRaw:    "DCU-TPXS300010100401,HCU,2048,25:;",
+				resourceKey: "hygon.com/dcunum",
+				wantID:      "HCU-TPXS300010100401",
+				wantAlias:   "DCU-TPXS300010100401",
+			},
+			{
+				prefix:      "cutest",
+				regKey:      "hami.io/node-cutest-register",
+				regRaw:      "CUTEST-3,16,65536,100,CUTEST-K100_AI,0,true,2,hami-core:",
+				allocKey:    "hami.io/cutest-devices-allocated",
+				allocRaw:    "CUTEST-3,HCU,4096,50:;",
+				resourceKey: "hygon.com/cutestnum",
+				wantID:      "HCU-3",
+				wantAlias:   "CUTEST-3",
+			},
+		} {
+			t.Run(tc.prefix, func(t *testing.T) {
+				catalog := makeCatalog(t, tc.prefix)
+				node := testNode()
+				node.Labels = map[string]string{"hcu": "on"}
+				node.Annotations = map[string]string{tc.regKey: tc.regRaw}
+				node.Status.Capacity = corev1.ResourceList{corev1.ResourceName(tc.resourceKey): resource.MustParse("16")}
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "work",
+						Namespace:       "default",
+						UID:             "pod-1",
+						ResourceVersion: "1",
+						Annotations: map[string]string{
+							"hami.io/vgpu-node": node.Name,
+							tc.allocKey:         tc.allocRaw,
+						},
+					},
+					Spec: corev1.PodSpec{
+						NodeName: node.Name,
+						Containers: []corev1.Container{{
+							Name: "worker",
+							Resources: corev1.ResourceRequirements{
+								Limits: corev1.ResourceList{corev1.ResourceName(tc.resourceKey): resource.MustParse("1")},
+							},
+						}},
+					},
+				}
+				snap, inventory := buildWithPod(t, node, catalog, pod)
+				if len(snap.Devices) != 1 {
+					t.Fatalf("devices = %d, want 1", len(snap.Devices))
+				}
+				dev := snap.Devices[0]
+				if dev.Identity.Provider != "HCU" || dev.Identity.DeviceID != tc.wantID {
+					t.Fatalf("identity = %+v, want HCU/%s", dev.Identity, tc.wantID)
+				}
+				if len(dev.BindingAliases) != 1 || dev.BindingAliases[0] != tc.wantAlias {
+					t.Fatalf("BindingAliases = %v, want [%s]", dev.BindingAliases, tc.wantAlias)
+				}
+				if !snap.DeviceCoverage.Complete || !dev.AllocationCoverage.Complete {
+					t.Fatalf("coverage incomplete: device=%+v alloc=%+v", snap.DeviceCoverage, dev.AllocationCoverage)
+				}
+				if len(dev.EffectiveOccupancies) != 1 || len(snap.VerifiedBindings) != 1 {
+					t.Fatalf("occupancies=%d bindings=%d, want 1/1", len(dev.EffectiveOccupancies), len(snap.VerifiedBindings))
+				}
+
+				// Same-name node UID replacement must not inherit prior pod bindings.
+				node.UID = "replacement-uid"
+				replaced := Build([]*corev1.Node{node}, catalog, inventory, selectors, logger, time.Unix(100, 0), completeProof("node", "shared_node_informer", 1), registry.DefaultInventoryDialects())
+				if len(replaced.VerifiedBindings) != 0 || len(replaced.Devices[0].EffectiveOccupancies) != 0 {
+					t.Fatalf("UID replacement kept stale bindings/occupancies: %+v", replaced.VerifiedBindings)
+				}
+			})
+		}
+	})
+
+	t.Run("dual-labeled node contending for node-dcu-register stays single DCU card", func(t *testing.T) {
+		catalog := makeCatalog(t, "dcu")
+		node := testNode()
+		node.Labels = map[string]string{"hcu": "on", "dcu": "on"}
+		node.Annotations = map[string]string{
+			hygon.RegisterAnnos: "DCU-TPXS300010100401,16,65536,100,DCU-K100_AI,0,true,0,hami-core:",
+		}
+		node.Status.Capacity = corev1.ResourceList{"hygon.com/dcunum": resource.MustParse("16")}
+		snap, _ := buildWithPod(t, node, catalog, nil)
+		if len(snap.Devices) != 1 || snap.Devices[0].Identity.Provider != "DCU" {
+			t.Fatalf("devices = %+v, want single DCU device", snap.Devices)
+		}
+		if !snap.DeviceCoverage.Complete {
+			t.Fatalf("dual-labeled DCU device coverage incomplete: %+v", snap.DeviceCoverage)
+		}
+	})
+
+	t.Run("unread sibling Hygon registration annotation marks device coverage incomplete", func(t *testing.T) {
+		catalog := makeCatalog(t, "dcu")
+		for _, tc := range []struct {
+			name  string
+			annos map[string]string
+		}{
+			{
+				name: "HCU reads node-hcu-register while legacy 7-field node-dcu-register is unread",
+				annos: map[string]string{
+					hygon.HCURegisterAnnos: "HCU-TPXS01,16,65536,100,HCU-K100_AI,0,true,0,hami-core:",
+					hygon.RegisterAnnos:    "DCU-3,4,32768,100,Z100L,0,true:",
+				},
+			},
+			{
+				name: "HCU reads node-dcu-register while sibling node-hcu-register is unread",
+				annos: map[string]string{
+					hygon.RegisterAnnos:    "DCU-TPXS01,16,65536,100,DCU-K100_AI,0,true,0,hami-core:",
+					hygon.HCURegisterAnnos: "HCU-TPXS02,16,65536,100,HCU-K100_AI,0,true,1,hami-core:",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				node := &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "hygon-two-keys",
+						UID:         "uid-hygon-two-keys",
+						Labels:      map[string]string{"hcu": "on"},
+						Annotations: tc.annos,
+					},
+					Status: corev1.NodeStatus{Capacity: corev1.ResourceList{"hygon.com/dcunum": resource.MustParse("16")}},
+				}
+				snap, _ := buildWithPod(t, node, catalog, nil)
+				if len(snap.Devices) != 1 || snap.Devices[0].Identity.Provider != "HCU" {
+					t.Fatalf("devices = %+v, want 1 HCU device", snap.Devices)
+				}
+				if snap.DeviceCoverage.Complete || snap.Nodes[0].DeviceCoverage.Complete {
+					t.Fatalf("unread sibling registration key falsely reported complete coverage: global=%+v node=%+v", snap.DeviceCoverage, snap.Nodes[0].DeviceCoverage)
+				}
+			})
+		}
+	})
 }

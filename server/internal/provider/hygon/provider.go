@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"vgpu/internal/data/prom"
+	"vgpu/internal/devicecatalog"
 	"vgpu/internal/provider/util"
 )
 
@@ -19,13 +20,21 @@ type Hygon struct {
 	log  *log.Helper
 
 	nodeSelectors string
+	hcuSelector   labels.Selector
+	catalog       devicecatalog.Source
 }
 
 func NewHygon(prom *prom.Client, log *log.Helper, nodeSelectors string) *Hygon {
+	return NewHygonWithConfig(prom, log, nodeSelectors, nil, nil)
+}
+
+func NewHygonWithConfig(prom *prom.Client, log *log.Helper, nodeSelectors string, hcuSelector labels.Selector, catalog devicecatalog.Source) *Hygon {
 	return &Hygon{
 		prom:          prom,
 		log:           log,
 		nodeSelectors: nodeSelectors,
+		hcuSelector:   hcuSelector,
+		catalog:       catalog,
 	}
 }
 
@@ -76,6 +85,15 @@ func (h *Hygon) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 	if !ok {
 		return []*util.DeviceInfo{}, errors.New("annos not found " + RegisterAnnos)
 	}
+	var snapshot *devicecatalog.Snapshot
+	if h.catalog != nil {
+		snapshot = h.catalog.Snapshot()
+	}
+	dcuSel, _ := h.GetNodeDevicePluginLabels()
+	hcuSelected := h.hcuSelector != nil && h.hcuSelector.Matches(labels.Set(node.Labels))
+	if !resolveDCURegistration(node, snapshot, true, hcuSelected, dcuSelectorContends(dcuSel, node)) {
+		return []*util.DeviceInfo{}, nil
+	}
 	nodedevices, err := util.DecodeNodeDevices(devEncoded, h.log)
 	if err != nil {
 		h.log.Errorw("failed to decode node devices", err, "node", node.Name, "device annotation", devEncoded)
@@ -87,11 +105,15 @@ func (h *Hygon) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 	}
 	devDecoded := util.EncodeNodeDevices(nodedevices, h.log)
 	h.log.Infow("event", "nodes device information", "node", node.Name, "nodedevices", devDecoded)
+	nonSlotIDs := nonSlotDCUDeviceIDs(node, !hcuSelected)
 	devDetail := h.GetDevicesFromPrometheus(node)
 	for _, nodedevice := range nodedevices {
 		// The registration format carries hami-core, but vDCU is Hygon's own
 		// sharing and HAMi's scheduler never reads the mode.
 		nodedevice.Mode = ""
+		if nonSlotIDs[nodedevice.ID] {
+			continue
+		}
 		idParts := strings.Split(nodedevice.ID, "-")
 		if len(idParts) < 2 {
 			h.log.Warnf("Invalid nodedevice.ID format: %s", nodedevice.ID)

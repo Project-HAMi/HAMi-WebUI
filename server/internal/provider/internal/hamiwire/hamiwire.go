@@ -23,6 +23,7 @@ type RegistrationRecord struct {
 	Count, Devmem, Devcore  int32
 	Numa                    int
 	Index                   uint
+	HasIndex                bool
 	Health                  bool
 	Known                   map[string]bool
 }
@@ -53,11 +54,13 @@ func DecodeRegistrations(raw string) ([]RegistrationRecord, error) {
 			errs = append(errs, fmt.Errorf("missing or duplicate registration identity"))
 			continue
 		}
+		_, hasIndex := row["index"]
 		record := RegistrationRecord{
-			ID:      id,
-			Type:    row["type"],
-			Mode:    row["mode"],
-			RawMode: row["mode"],
+			ID:       id,
+			Type:     row["type"],
+			Mode:     row["mode"],
+			RawMode:  row["mode"],
+			HasIndex: hasIndex,
 			Known: map[string]bool{
 				"type": row["type"] != "",
 				"mode": row["mode"] != "",

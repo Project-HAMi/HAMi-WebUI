@@ -22,14 +22,55 @@ The browser receives the actual provider (`DCU` or `HCU`) and registered model,
 such as `HCU-K100_AI`. Both remain available in the existing inventory and model
 filters; the frontend has no vendor allowlist requiring separate HCU UI code.
 
-## Registration and allocation identities
+## Registration, `resourcePrefix`, and allocation identities
 
-| Contract | Legacy DCU | HCU |
+HAMi `v2.11.1` introduced `devices.hygon.resourcePrefix` (default `hcu`; any
+lowercase alphanumeric token containing `cu`, commonly `hcu` or `dcu`) so
+clusters upgrading from legacy DCU plugins can keep `hygon.com/dcunum` and
+`hami.io/*-dcu-*` keys while using the unified HAMi Hygon scheduler adapter.
+
+WebUI reads `hygon.resourcePrefix` directly from HAMi's `device-config.yaml`
+ConfigMap and applies the same resource-name derivation rules as the HAMi
+scheduler (`hygon.com/<prefix>num`, `hygon.com/<prefix>mem`, and
+`hygon.com/<prefix>cores`, with explicit custom resource names taking priority
+and historical `hygon.com/hcu*` defaults replaced when `resourcePrefix` is not
+`hcu`). When `device-config.yaml` omits `resourcePrefix`, WebUI preserves the
+existing explicit resource names and does not guess scheduler CLI flags such as
+`--hcu-prefix`.
+
+| Contract | Legacy DCU (`dcu=on`) | Modern HCU (`hcu=on`, default `hcu` or configured `<prefix>`) |
 | --- | --- | --- |
-| Node registration | `hami.io/node-dcu-register` | `hami.io/node-hcu-register` |
-| Pod allocation | `hami.io/dcu-devices-allocated` | `hami.io/hcu-devices-allocated` |
-| Allocation identity | Node-local `DCU-<index>` mapped to `<node>-dcu-<index>` | Stable `HCU-<serial>` |
-| Physical exporter identity | `dcu_temp{node,minor_number}` maps to `device_id` | Strip only the leading `HCU-` to obtain exporter `device_id`; preserve the full ID for allocation joins |
+| Node registration | `hami.io/node-dcu-register` | `hami.io/node-<prefix>-register` (default `hami.io/node-hcu-register`) |
+| Pod allocation | Cluster-wide `hami.io/<prefix>-devices-allocated` when `resourcePrefix` is explicit, with `hcu`/`dcu` alias fallback (single key when omitted; conflicting keys unverified) | Cluster-wide `hami.io/<prefix>-devices-allocated` when `resourcePrefix` is explicit, with `hcu`/`dcu` alias fallback (single key when omitted; conflicting keys unverified) |
+| Model scheduling constraints | Cluster-wide active `hygon.com/{use,nouse}-<prefix>type` when `resourcePrefix` is explicit (raw `hcutype`/`dcutype` annotations when omitted or unavailable) | Cluster-wide active `hygon.com/{use,nouse}-<prefix>type` when `resourcePrefix` is explicit (raw `hcutype`/`dcutype` annotations when omitted or unavailable) |
+| Allocation identity | Legacy numeric `DCU-<index>` mapped to `<node>-dcu-<index>`; serial registrations kept verbatim | Canonical `HCU-<serial>` with raw `<PREFIX>-<serial>` retained as a node-scoped binding alias |
+| Physical exporter identity | `dcu_temp{node,minor_number}` maps to `device_id` | Strip the configured `<PREFIX>-` to obtain bare exporter `device_id` |
+
+Key compatibility boundaries:
+
+- **Single-owner node registration**: Each registration annotation on a node is
+  assigned at most once. When a node matches only `hcu=on` and carries the
+  configured `hami.io/node-<prefix>-register` serial registration (including
+  `k8s-hcu-device-plugin` configured with `RESOURCE_PREFIX=dcu` or a custom
+  `*cu` prefix), WebUI classifies it as `HCU`, exposes the canonical
+  `HCU-<serial>` identity in inventory views (even when `kubectl describe node`
+  shows raw `DCU-<serial>` or `<PREFIX>-<serial>`), and keeps the bare serial
+  for detail links. When a node matches both `hcu=on` and `dcu=on` and contends
+  for `hami.io/node-dcu-register` without separate producer evidence, WebUI
+  keeps the legacy `DCU` inventory path.
+- **Primary-first Pod allocation selection**: When `resourcePrefix` is
+  configured, WebUI selects the active `hami.io/<prefix>-devices-allocated`
+  annotation whenever that key is present (including empty or malformed values)
+  and falls back to known `hcu`/`dcu` alias keys only when the primary key is
+  absent, matching HAMi's scheduler and preventing double counting during
+  upgrades. When `device-config` is unavailable or omits `resourcePrefix`, a
+  single present `hcu` or `dcu` key is decoded normally, while conflicting
+  `hcu` and `dcu` keys on the same Pod are marked unverified rather than summed.
+- **Renamed-prefix exporter telemetry**: `HYGON-AI/hcu-exporter` `v3.0.3` can
+  rename `hcu_*`/`vhcu_*` metrics to `dcu_*`/`vdcu_*`, overlapping legacy
+  `dcu-exporter` metric and label names. WebUI keeps default `hcu_*`/`vhcu_*`
+  and legacy `dcu_*`/`vdcu_*` telemetry queries separate and does not guess
+  renamed-prefix exporter schemas without hardware-verified exporter evidence.
 
 HCU registration includes device index, split count, schedulable memory in MiB,
 core percentage, model, NUMA and health. It remains visible when telemetry is
