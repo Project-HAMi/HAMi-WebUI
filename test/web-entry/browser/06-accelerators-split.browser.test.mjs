@@ -235,6 +235,10 @@ test('accelerators restore page and node filters from the URL when the data arri
       await waitUntil(async() => await rows.count() === 5, 'Page 3 of 25 rows must show the last 5 rows')
       assert.match(await rows.first().textContent(), /GPU-20/)
       assert.equal(new URL(page.url()).search, `?${query}`, 'The restored page and node must survive the late data')
+
+      await page.locator('.t-pagination__number').filter({ hasText: /^2$/ }).click()
+      await waitUntil(async() => await rows.count() === 10 && /GPU-10/.test(await rows.first().textContent()), 'Clicking page 2 must display rows 11-20')
+      assert.equal(new URL(page.url()).searchParams.get('page'), '2')
     } finally {
       gate.release()
     }
@@ -275,7 +279,8 @@ test('overview, default management, health tabs and model legend share one physi
     await rows.getByRole('link', { name: 'gpu-ok' }).waitFor()
     await tabs.getByRole('button', { name: 'Unknown 1', exact: true }).click()
     await rows.getByText('gpu-unknown', { exact: true }).waitFor()
-    assert.equal(await rows.getByRole('link').count(), 0)
+    assert.equal(await rows.getByRole('link', { name: 'gpu-unknown', exact: true }).count(), 0)
+    assert.equal(await rows.getByRole('link', { name: node.name, exact: true }).count(), 1)
     await tabs.getByRole('button', { name: 'All 3' }).click()
     await waitUntil(async() => await rows.count() === 3, 'All physical devices remain available')
     assert.equal(await rows.getByText('ascend-module').count(), 0)
@@ -285,7 +290,8 @@ test('overview, default management, health tabs and model legend share one physi
     await page.goto(target + basePath + 'accelerators?health=healthy', { waitUntil: 'domcontentloaded' })
     await tabs.getByRole('button', { name: 'Normal 1', pressed: true }).waitFor()
     await rows.getByText('gpu-ok', { exact: true }).waitFor()
-    assert.equal(await rows.getByRole('link').count(), 0)
+    assert.equal(await rows.getByRole('link', { name: 'gpu-ok', exact: true }).count(), 0)
+    assert.equal(await rows.getByRole('link', { name: node.name, exact: true }).count(), 1)
     complete = false
     currentDevices = []
     await page.reload({ waitUntil: 'domcontentloaded' })

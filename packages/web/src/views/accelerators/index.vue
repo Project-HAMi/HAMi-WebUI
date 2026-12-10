@@ -22,7 +22,7 @@
         v-model="eyeColumnKeys"
         :column-options="columnOptions"
         :refreshing="tableRefreshing"
-        @refresh="refreshTable"
+        @refresh="onRefreshAll"
       >
         <div class="inventory-list-filters">
           <SegmentedControl
@@ -72,8 +72,7 @@
             :page-size="pagination.pageSize"
             :page-sizes="pagination.pageSizeOptions"
             :show-jumper="pagination.showJumper"
-            @update:current="(val) => (pagination.current = val)"
-            @update:pageSize="(val) => (pagination.pageSize = val)"
+            @change="handlePageChange"
           />
         </template>
       </stateful-table>
@@ -103,6 +102,7 @@ import TablePagination from '@/components/TablePlus/Pagination.vue';
 import StatefulTable from '@/components/TablePlus/StatefulTable.vue';
 import EllipsisText from '@/components/EllipsisText.vue';
 import TextPlus from '@/components/TextPlus.vue';
+import { buildNodeDetailLocation } from '@/views/nodes/detail-location.mjs';
 import { SearchIcon } from 'tdesign-icons-vue-next';
 import { ref, watch, computed, reactive, onMounted, onUnmounted } from 'vue';
 import { roundToDecimal, getResourceColor } from '@/utils';
@@ -315,9 +315,11 @@ const baseColumns = computed(() => [
     dataIndex: 'nodeName',
     width: 200,
     hideTooltip: true,
-    render: ({ nodeName }) => (
-      <EllipsisText text={nodeName || '--'} mode="middle" tooltip="always" />
-    ),
+    render: ({ nodeName, nodeUid }) => {
+      if (!nodeName) return <span>--</span>;
+      const to = buildNodeDetailLocation({ uid: nodeUid, nodeName });
+      return <TextPlus text={nodeName} to={to} mode="end" tooltip="overflow" />;
+    },
   },
   {
     title: t('card.computeRemainingTotal'),
@@ -533,9 +535,18 @@ watch(
   },
 );
 
-onMounted(() => {
+const handlePageChange = ({ current, pageSize }) => {
+  pagination.current = pageSize === pagination.pageSize ? current : 1;
+  pagination.pageSize = pageSize;
+};
+
+const onRefreshAll = () => {
   fetchFilterOptions();
   refreshTable();
+};
+
+onMounted(() => {
+  onRefreshAll();
 });
 </script>
 

@@ -57,7 +57,7 @@
                       :aria-expanded="isSelected(group.model, metric, index)"
                       :aria-controls="isSelected(group.model, metric, index) ? detailsId : undefined"
                       @click="openList($event, group.model, metric, index)">
-                      <span class="bar-fill" :style="{ height: (bin.length / maxBinCount * 100) + '%' }"></span>
+                      <span class="bar-fill" :style="{ height: barHeight(group, metric, bin) }"></span>
                     </UsageMark>
                     <span v-else class="empty-bin"></span>
                   </template>
@@ -188,12 +188,10 @@ const groups = computed(() => {
     };
   }).sort((a, b) => b.count - a.count || a.model.localeCompare(b.model));
 });
-const maxBinCount = computed(() => groups.value.reduce((max, group) => {
-  for (const metric of metrics) {
-    for (const bin of group[metric].bins || []) max = Math.max(max, bin.length);
-  }
-  return max;
-}, 1));
+const barHeight = (group, metric, bin) => {
+  const reported = Math.max(1, group.count - group[metric].missing.length);
+  return `${(bin.length / reported) * 100}%`;
+};
 const { pagination: modelPage, pagedTableData: visibleGroups, syncTotalAndClamp } =
   useLocalPagination(groups, { pageSize: modelPageSize });
 watch(() => groups.value.length, syncTotalAndClamp, { immediate: true });
@@ -209,7 +207,7 @@ const bucketRange = (index) => {
   if (index === 0) return t('belowRange', { end });
   return t((index + 1) * binWidth === 100 ? 'closedRange' : 'openRange', { start, end });
 };
-const metricLabel = (group, metric) => (group.model || t('unknown')) + ' · ' + t(metric);
+const metricLabel = (group, metric) => (group.model || t('unknown')) + ', ' + t(metric);
 const groupCount = (list) => t('gpus', { n: list.length }, list.length);
 const describeFilter = (group, metric, value, list) => t('detailDescription', {
   model: group.model || t('unknown'), metric: t(metric), value, count: groupCount(list),
@@ -218,9 +216,9 @@ const bucketLabel = (group, metric, index) => describeFilter(group, metric, buck
 const dotLabel = (group, metric, dot) => [
   metricLabel(group, metric), formatRate(dot.value),
   ...(dot.cards.length === 1 ? [dot.cards[0].id, dot.cards[0].node] : [groupCount(dot.cards)]),
-].filter(Boolean).join(' · ');
+].filter(Boolean).join(', ');
 const missingCount = (n) => t('missing', { n }, n);
-const missingLabel = (group, metric) => [metricLabel(group, metric), missingCount(group[metric].missing.length)].join(' · ');
+const missingLabel = (group, metric) => [metricLabel(group, metric), missingCount(group[metric].missing.length)].join(', ');
 
 const activeTooltip = shallowRef(null);
 provide('deviceUsageTooltip', activeTooltip);

@@ -245,6 +245,7 @@ test('unknown routes render a local, responsive HAMi page', { timeout: 60_000 },
       await page.goto(`${target}${unknownRoute}`, { waitUntil: 'domcontentloaded' })
       await page.locator('[data-testid="not-found-page"]').waitFor()
       await page.getByRole('heading', { name: 'Page not found' }).waitFor()
+      await page.locator('.not-found-page .segmented-control').waitFor()
 
       const currentURL = new URL(page.url())
       assert.equal(`${currentURL.pathname}${currentURL.search}${currentURL.hash}`, unknownRoute)
@@ -289,7 +290,12 @@ test('About dialog layers Escape over tooltips and keeps overflowing vendor tabs
   await suite.withPage({ locale: 'en-US', viewport: { width: 1280, height: 900 } }, async(page) => {
     const fullVersion = 'v2.11.0+test.123'
     await page.route('**/api/v1/about', (route) => route.fulfill({
-      json: { checkedAt: '2026-11-17T12:00:00Z', kubernetesVersion: fullVersion },
+      json: {
+        checkedAt: '2026-11-17T12:00:00Z',
+        kubernetesVersion: fullVersion,
+        kubelets: [{ version: 'v1.30.4', nodes: 2 }],
+        prometheus: { reachable: true, version: '2.53.1', metricsRefreshedAt: '2026-11-17T11:59:45Z' },
+      },
     }))
     await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
     await page.locator('.side-about').click()
@@ -308,6 +314,35 @@ test('About dialog layers Escape over tooltips and keeps overflowing vendor tabs
     assert.equal(await lastTab.getAttribute('aria-selected'), 'true')
     await page.keyboard.press('Home')
     await waitUntil(async() => await prevBtn.isDisabled(), 'Home key should scroll back to the first vendor tab')
+
+    await page.locator('.about-report').click()
+    await page.locator('.report-draft textarea').waitFor()
+    await page.getByRole('link', { name: 'Continue to GitHub', exact: true }).waitFor()
+    await page.getByRole('button', { name: 'Copy summary', exact: true }).waitFor()
+    await page.locator('.report-back').click()
+
+    const k8sBtn = page.getByRole('button', { name: 'Kubernetes', exact: true })
+    await k8sBtn.focus()
+    const kubeletTip = page.getByRole('tooltip').filter({ hasText: 'v1.30.4' })
+    await kubeletTip.waitFor()
+    assert.ok(await k8sBtn.getAttribute('aria-describedby'))
+    await page.keyboard.press('Escape')
+    await kubeletTip.waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('.about-dialog').isVisible(), true)
+    await k8sBtn.hover()
+    await kubeletTip.waitFor()
+    await page.keyboard.press('Escape')
+    await kubeletTip.waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('.about-dialog').isVisible(), true)
+
+    const promBtn = page.getByRole('button', { name: 'Connected', exact: true })
+    await promBtn.focus()
+    const promTip = page.getByRole('tooltip').filter({ hasText: /Refreshed|Updated/i })
+    await promTip.waitFor()
+    assert.ok(await promBtn.getAttribute('aria-describedby'))
+    await page.keyboard.press('Escape')
+    await promTip.waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('.about-dialog').isVisible(), true)
 
     const version = page.getByRole('button', { name: fullVersion, exact: true })
     const hint = page.getByRole('tooltip').filter({ hasText: fullVersion })

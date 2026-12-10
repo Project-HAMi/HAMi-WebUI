@@ -6,7 +6,7 @@ export default function useLocalPagination(tableData, initial = {}) {
     pageSize: 10,
     total: 0,
     showJumper: false,
-    pageSizeOptions: [5, 10, 20, 50, 100],
+    pageSizeOptions: [10, 20, 50, 100],
     ...initial,
   });
 

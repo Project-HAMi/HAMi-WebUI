@@ -204,7 +204,7 @@ const renderAllocation = (percent) => {
 const baseColumns = computed(() => [
   {
     title: t('node.name'),
-    minWidth: 200,
+    minWidth: 260,
     dataIndex: 'name',
     render: ({ uid, name }) => {
       const to = buildNodeDetailLocation({ uid, nodeName: name });
@@ -214,7 +214,7 @@ const baseColumns = computed(() => [
             <svg-icon icon="node-name" style={{ fontSize: '20px' }} />
           </span>
           <span class="vgpu-table-name-text-wrap">
-            <TextPlus text={name} to={to} />
+            <TextPlus text={name} to={to} mode="end" tooltip="overflow" />
           </span>
         </span>
       );
@@ -222,26 +222,26 @@ const baseColumns = computed(() => [
   },
   {
     title: t('node.status'),
-    minWidth: 200,
+    minWidth: 230,
     dataIndex: 'schedulingEligibility',
     render: (row) => renderNodeStatus(row),
   },
   {
     title: t('node.ip'),
-    minWidth: 100,
+    minWidth: 120,
     dataIndex: 'ip',
   },
   {
     title: t('node.computeAllocTotal'),
     key: 'node-compute-allocation',
-    minWidth: 280,
+    minWidth: 160,
     dataIndex: 'used',
     render: ({ coreAllocationPercent }) => renderAllocation(coreAllocationPercent),
   },
   {
     title: t('node.memoryAllocTotal'),
     key: 'node-memory-allocation',
-    minWidth: 280,
+    minWidth: 160,
     dataIndex: 'used',
     render: ({ memoryAllocationPercent }) => renderAllocation(memoryAllocationPercent),
   },

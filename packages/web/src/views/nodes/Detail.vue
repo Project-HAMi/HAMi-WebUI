@@ -116,6 +116,10 @@
                   <div class="resource-card-footer-item">
                     <div class="resource-card-footer-title">
                       <span class="resource-card-footer-label">{{ $t('dashboard.allocRateLegend') }}</span>
+                      <metric-help
+                        :description="$t('dashboard.computeAllocRateDescription')"
+                        :help-label="$t('dashboard.metricHelpLabel', { metric: $t('dashboard.computeAllocRate') })"
+                      />
                     </div>
                     <div class="resource-card-footer-value">
                       <span class="resource-card-footer-percent">{{ computeAllocPercentText }}</span>
@@ -135,6 +139,10 @@
                   <div class="resource-card-footer-item">
                     <div class="resource-card-footer-title">
                       <span class="resource-card-footer-label">{{ $t('dashboard.utilizationRateLegend') }}</span>
+                      <metric-help
+                        :description="$t('dashboard.computeUsageRateDescription')"
+                        :help-label="$t('dashboard.metricHelpLabel', { metric: $t('dashboard.computeUsageRate') })"
+                      />
                     </div>
                     <div class="resource-card-footer-value">
                       <span class="resource-card-footer-percent">{{ computeUsagePercentText }}</span>
@@ -505,7 +513,7 @@ const detailColumnGroups = computed(() => {
     min-width: 0;
     padding: 8px 12px;
     border-radius: 8px;
-    background: rgb(0 0 0 / 2%);
+    background: #f5f7fa;
   }
 
   .summary-item {

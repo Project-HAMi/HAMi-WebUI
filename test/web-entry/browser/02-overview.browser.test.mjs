@@ -67,7 +67,9 @@ test('overview details fetch verified device links on demand and keep missing re
       node: node.name, provider: 'NVIDIA', deviceId: `gpu-${i}`, model: 'A100', healthy: i > 0,
       utilizationRatio: 0, memoryUsageRatio: i === 0 ? null : 0.5,
     }))
-    await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({ json: makePhysicalInventory([node], devices) }))
+    const inventoryRoute = '**/api/v1/overview/inventory'
+    await page.route(inventoryRoute, () => {})
+    await page.route(inventoryRoute, (route) => route.fulfill({ json: makePhysicalInventory([node], devices) }), { times: 1 })
     await page.route((url) => url.pathname.endsWith('/api/v1/devices'), (route) => {
       lists++
       return route.fulfill({ json: { list: devices.map((d) => ({
@@ -99,6 +101,7 @@ test('overview details fetch verified device links on demand and keep missing re
     await trigger.click()
     const issues = page.getByRole('dialog')
     await issues.getByRole('link', { name: node.name, exact: true }).waitFor()
+    assert.equal(lists, 1, 'Reopening details for the same inventory snapshot must reuse cached device links')
     assert.match(await issues.innerText(), /1.*GPU/i)
     await page.keyboard.press('Escape')
     await issues.waitFor({ state: 'hidden' })

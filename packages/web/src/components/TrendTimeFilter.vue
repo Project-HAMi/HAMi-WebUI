@@ -1,7 +1,7 @@
 <template>
   <div ref="filterElement" class="trend-time-filter" @focusin="rememberSelectorFocus" @focusout="onFilterFocusout">
     <div class="left">
-      <span v-if="!showCustomDateRangePicker" class="trend-time-filter-caption">{{ t('timeRange.recent') }}</span>
+      <span class="trend-time-filter-caption">{{ t('timeRange.label') }}</span>
       <segmented-control
         :model-value="currentDateRange"
         :options="dateRangeOptions"
@@ -400,7 +400,7 @@ const onCustomBlur = ({ e }) => {
   border: 0;
 }
 
-@container (max-width: 1023px) {
+@container (max-width: 939px) {
   .trend-time-filter-custom-group {
     grid-column: 1 / -1;
     grid-row: 2;
@@ -418,6 +418,10 @@ const onCustomBlur = ({ e }) => {
 }
 
 @container (max-width: 419px) {
+  .trend-time-filter-caption {
+    display: none;
+  }
+
   .trend-time-filter-custom {
     :deep(.t-range-input) {
       height: auto;

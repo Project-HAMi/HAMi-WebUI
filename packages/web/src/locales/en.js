@@ -282,6 +282,7 @@ export default {
     sources: { vendor: 'Filter by vendor', scrollPrev: 'Scroll vendor tabs left', scrollNext: 'Scroll vendor tabs right', all: 'All vendors', plugins: 'Device plugins', exporters: 'Metric exporters', ready: '{ready}/{pods} pods ready', up: '{ready}/{pods} targets up', unidentifiedTargets: 'Could not identify the exporters for these targets', noMatch: 'No matching components', unavailable: 'Component inventory unavailable', connection: 'Connection', collapse: 'Show less', more: 'Show {count} more', ascend: 'Ascend', metax: 'MetaX', hygon: 'Hygon', mlu: 'Cambricon' },
     topology: {
       viewReason: 'View details',
+      hideReason: 'Hide details',
       versionNotice: { unavailable: 'Could not read HAMi versions', missing: 'No HAMi version found', mixed: 'HAMi versions differ', unsupported: 'HAMi version outside support range', unattributed: 'Some HAMi version sources are unidentified' },
       release: 'Release', resourceRecords: 'Nodes / Pods', podReadiness: '{ready}/{pods} found Pods ready', noPodRecords: 'No Pod records', mixedVersions: 'Multiple versions',
       resources: 'Resources', metrics: 'Metrics', scheduling: 'Scheduling', registration: 'Registration', usage: 'Usage',
@@ -374,7 +375,7 @@ export default {
     },
     deviceUsageDistribution: 'GPU Usage Distribution',
     deviceUsageHelpLabel: 'How to read GPU usage distribution',
-    deviceUsageHelp: 'Position shows each GPU’s latest reported percentage. A dot groups GPUs with the same reading. For close readings or more than {limit} reporting GPUs with different readings, bars count GPUs in 10-point ranges.\nSelect a dot or bar to see individual readings.',
+    deviceUsageHelp: 'Position shows each GPU’s latest reported percentage. A dot groups GPUs with the same reading. For close readings or more than {limit} reporting GPUs with different readings, bar height shows each 10-point range’s share of that model’s reporting GPUs.\nSelect a dot or bar to see individual readings.',
     nodeDeviceIssues: 'Node and Device Issues',
     modelCount: '{count} model | {count} models',
     vendorCount: '{count} vendor | {count} vendors',
@@ -500,7 +501,7 @@ export default {
     allocation: 'Allocation',
   },
   node: {
-    title: 'Node Management',
+    title: 'Nodes',
     name: 'Node Name',
     ip: 'Node IP',
     searchKeyword: 'Search name, IP or model',

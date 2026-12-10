@@ -4,16 +4,11 @@
     <div class="not-found-page__glow not-found-page__glow--bottom" />
 
     <header class="not-found-header">
-      <RouterLink
-        :to="overviewRoute"
-        class="not-found-brand"
-        aria-label="HAMi WebUI"
-      >
-        <img src="@/assets/logo/hami-graph-color.svg" alt="" />
-        <span>HAMi WebUI</span>
-      </RouterLink>
+      <div class="not-found-brand">
+        <Logo />
+      </div>
       <div class="not-found-language">
-        <LangSelect />
+        <LangSelect segmented />
       </div>
     </header>
 
@@ -52,6 +47,7 @@
 import { RouterLink, useRoute } from 'vue-router';
 
 import LangSelect from '@/components/LangSelect/index.vue';
+import Logo from '@/layout/components/Sidebar/logo.vue';
 
 defineOptions({
   name: 'PageNotFound',
@@ -72,8 +68,8 @@ const overviewRoute = { name: 'overview' };
   padding: clamp(20px, 4vw, 48px);
   color: #203040;
   background:
-    radial-gradient(circle at 50% 45%, rgb(15 208 93 / 8%), transparent 34%),
-    linear-gradient(145deg, #f7faf9 0%, #ffffff 54%, #f2f8f5 100%);
+    radial-gradient(circle at 50% 45%, rgb(37 99 235 / 6%), transparent 36%),
+    linear-gradient(145deg, #f6f9fd 0%, #ffffff 54%, #f1f6fc 100%);
 }
 
 .not-found-page__glow {
@@ -88,7 +84,7 @@ const overviewRoute = { name: 'overview' };
   aspect-ratio: 1;
   top: -20%;
   right: -7%;
-  background: rgb(15 208 93 / 9%);
+  background: rgb(37 99 235 / 7%);
 }
 
 .not-found-page__glow--bottom {
@@ -96,7 +92,7 @@ const overviewRoute = { name: 'overview' };
   aspect-ratio: 1;
   bottom: -38%;
   left: -12%;
-  border: 1px solid rgb(15 208 93 / 14%);
+  border: 1px solid rgb(37 99 235 / 12%);
 }
 
 .not-found-header {
@@ -111,30 +107,11 @@ const overviewRoute = { name: 'overview' };
 .not-found-brand {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
   min-width: 0;
-  color: #203040;
-  font-size: 16px;
-  font-weight: 650;
-  line-height: 1;
-}
-
-.not-found-brand img {
-  width: 34px;
-  height: 34px;
-  flex: none;
-}
-
-.not-found-brand:hover {
-  color: #0b9f4d;
 }
 
 .not-found-language {
   flex: none;
-}
-
-.not-found-language :deep(.lang-select-container) {
-  margin-right: 0;
 }
 
 .not-found-content {
@@ -152,7 +129,7 @@ const overviewRoute = { name: 'overview' };
   justify-content: center;
   gap: clamp(8px, 2vw, 18px);
   min-height: clamp(92px, 19vw, 150px);
-  color: #d6e2dc;
+  color: #d7e2f0;
   font-size: clamp(88px, 16vw, 148px);
   font-weight: 720;
   line-height: 0.8;
@@ -166,10 +143,10 @@ const overviewRoute = { name: 'overview' };
   display: grid;
   place-items: center;
   flex: none;
-  border: 1px solid #dce9e2;
+  border: 1px solid #dbe6f5;
   border-radius: 50%;
-  background: rgb(255 255 255 / 88%);
-  box-shadow: 0 18px 52px rgb(24 84 52 / 10%);
+  background: rgb(255 255 255 / 92%);
+  box-shadow: 0 18px 52px rgb(37 99 235 / 10%);
 }
 
 .not-found-mark__logo img {
@@ -179,7 +156,7 @@ const overviewRoute = { name: 'overview' };
 
 .not-found-kicker {
   margin: clamp(24px, 5vh, 42px) 0 10px;
-  color: #0b9f4d;
+  color: var(--td-brand-color, #2563eb);
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.18em;
@@ -218,21 +195,21 @@ const overviewRoute = { name: 'overview' };
   width: min(100%, 520px);
   margin: 0 auto 28px;
   padding: 10px 14px;
-  border: 1px solid #e2ebe6;
+  border: 1px solid #e2e8f0;
   border-radius: 10px;
   display: flex;
   align-items: baseline;
   justify-content: center;
   gap: 8px;
-  color: #7b8992;
-  background: rgb(255 255 255 / 72%);
+  color: #758494;
+  background: rgb(255 255 255 / 78%);
   font-size: 12px;
   line-height: 1.5;
 }
 
 .not-found-path code {
   min-width: 0;
-  color: #415360;
+  color: #324558;
   overflow-wrap: anywhere;
 }
 
@@ -245,8 +222,8 @@ const overviewRoute = { name: 'overview' };
   justify-content: center;
   gap: 12px;
   color: #ffffff;
-  background: #0b9f4d;
-  box-shadow: 0 8px 20px rgb(11 159 77 / 18%);
+  background: var(--td-brand-color, #2563eb);
+  box-shadow: 0 8px 20px rgb(37 99 235 / 18%);
   font-size: 14px;
   font-weight: 600;
   transition:
@@ -258,14 +235,13 @@ const overviewRoute = { name: 'overview' };
 .not-found-action:hover,
 .not-found-action:focus-visible {
   color: #ffffff;
-  background: #087f3e;
-  box-shadow: 0 10px 24px rgb(11 159 77 / 24%);
+  background: var(--td-brand-color-hover, #1d4ed8);
+  box-shadow: 0 10px 24px rgb(37 99 235 / 24%);
   transform: translateY(-1px);
 }
 
-.not-found-action:focus-visible,
-.not-found-brand:focus-visible {
-  outline: 3px solid rgb(15 208 93 / 28%);
+.not-found-action:focus-visible {
+  outline: 3px solid rgb(37 99 235 / 28%);
   outline-offset: 3px;
 }
 
@@ -276,10 +252,6 @@ const overviewRoute = { name: 'overview' };
 
   .not-found-header {
     gap: 12px;
-  }
-
-  .not-found-brand span {
-    display: none;
   }
 
   .not-found-content {
