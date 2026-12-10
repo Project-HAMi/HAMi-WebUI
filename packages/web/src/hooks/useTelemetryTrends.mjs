@@ -110,7 +110,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
   let requestId = 0;
   let activeController = null;
   let resolvedScopeKey = null;
-  let drawableGroups = new Set();
+  const drawableRanges = new Map();
   const metricGroups = groupIndicesBySection(metrics);
 
   const resolvedParams = computed(() => {
@@ -143,15 +143,15 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
 
     if (!hasRequiredScopeParams(currentScope, currentParams)) {
       resolvedScopeKey = null;
-      drawableGroups = new Set();
+      drawableRanges.clear();
       data.value = initialSeries(metrics);
       return;
     }
 
     const sameScope = resolvedScopeKey === currentKey;
-    if (!sameScope) drawableGroups = new Set();
+    if (!sameScope) drawableRanges.clear();
     data.value = metrics.map((config, index) => (
-      sameScope && drawableGroups.has(groupKey(config))
+      drawableRanges.has(groupKey(config))
         ? { ...data.value[index], refreshing: true, refreshError: null }
         : { ...config, status: REQUEST_STATUS.LOADING, data: [], refreshing: false, refreshError: null }
     ));
@@ -160,12 +160,15 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
     activeController = controller;
 
     try {
+      const queryStart = formatQueryTimestamp(start);
+      const queryEnd = formatQueryTimestamp(end);
+      const rangeKey = `${queryStart}/${queryEnd}`;
       const reply = await client.getTelemetryTrends(
         {
           scope: currentScope,
           ...currentParams,
-          start: formatQueryTimestamp(start),
-          end: formatQueryTimestamp(end),
+          start: queryStart,
+          end: queryEnd,
         },
         { signal: controller.signal },
       );
@@ -174,9 +177,12 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
       const projected = projectTrendSeries(reply, metrics);
       const nextSeries = new Array(metrics.length);
       for (const [gKey, indices] of metricGroups.entries()) {
-        const wasDrawable = sameScope && drawableGroups.has(gKey);
+        const displayedRange = drawableRanges.get(gKey);
         const groupProjected = indices.map((index) => projected[index]);
-        if (wasDrawable && groupProjected.some((item) => isFailedStatus(item.status))) {
+        const isDrawable = hasDrawableOutcome(groupProjected);
+        // A usable response for a different range takes precedence over the old chart.
+        if (displayedRange && (displayedRange === rangeKey || !isDrawable)
+          && groupProjected.some((item) => isFailedStatus(item.status))) {
           for (const index of indices) {
             nextSeries[index] = {
               ...data.value[index],
@@ -193,8 +199,8 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
             refreshError: null,
           };
         }
-        if (hasDrawableOutcome(groupProjected)) drawableGroups.add(gKey);
-        else drawableGroups.delete(gKey);
+        if (isDrawable) drawableRanges.set(gKey, rangeKey);
+        else drawableRanges.delete(gKey);
       }
 
       data.value = nextSeries;
@@ -203,13 +209,12 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
       if (controller.signal.aborted || myRequestId !== requestId) return;
       const nextSeries = new Array(metrics.length);
       for (const [gKey, indices] of metricGroups.entries()) {
-        const wasDrawable = sameScope && drawableGroups.has(gKey);
+        const wasDrawable = drawableRanges.has(gKey);
         for (const index of indices) {
           nextSeries[index] = wasDrawable
             ? { ...data.value[index], refreshing: false, refreshError: error }
             : { ...metrics[index], status: REQUEST_STATUS.ERROR, data: [], refreshing: false, refreshError: null };
         }
-        if (!wasDrawable) drawableGroups.delete(gKey);
       }
       data.value = nextSeries;
       resolvedScopeKey = currentKey;
