@@ -300,6 +300,7 @@ export default {
     kubeletMixed: 'kubelet 有 {versions} 个版本，{count} 个加速器节点',
     noNodes: '未取得节点版本信息',
     versionUnknown: '版本未知',
+    metricsBackend: '指标后端',
     reachable: '已连接',
     unreachable: '无法连接',
     refreshed: 'WebUI 指标 {age}刷新',

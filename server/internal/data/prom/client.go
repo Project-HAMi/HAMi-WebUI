@@ -45,6 +45,7 @@ type Client struct {
 	client      api.Client
 	queryClient api.Client
 	httpClient  *http.Client
+	origin      *url.URL
 	timeout     time.Duration
 	log         *log.Helper
 
@@ -310,6 +311,7 @@ func NewClient(address string, timeout time.Duration, config HTTPConfig, logger 
 		client:           client,
 		queryClient:      queryClient,
 		httpClient:       httpClient,
+		origin:           parsedAddress,
 		timeout:          timeout,
 		log:              log.NewHelper(log.With(logger, "module", "prometheus-client")),
 		sem:              make(chan struct{}, defaultMaxConcurrentQueries),

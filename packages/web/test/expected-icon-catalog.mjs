@@ -24,6 +24,7 @@ export const expectedIconIds = Object.freeze(
     'logo-pytorch',
     'logo-ray',
     'logo-volcano',
+    'metrics-backend',
     'more',
     'node-cpu-total',
     'node-memory-total',
@@ -46,5 +47,6 @@ export const expectedIconIds = Object.freeze(
     'vgpu-node',
     'vgpu-resource',
     'vgpu-task',
+    'victoriametrics',
   ].map((name) => `icon-${name}`),
 );

@@ -369,7 +369,7 @@ func newGoldenHTTPHandler(empty bool) (nethttp.Handler, func()) {
 		case "/api/v1/targets":
 			_, _ = io.WriteString(w, `{"status":"success","data":{"activeTargets":[]}}`)
 		case "/api/v1/status/buildinfo":
-			_, _ = io.WriteString(w, `{"status":"success","data":{"version":"2.55.0"}}`)
+			_, _ = io.WriteString(w, `{"status":"success","data":{"version":"2.55.0","revision":"rev-prom","branch":"HEAD","goVersion":"go1.23.0"}}`)
 		case "/api/v1/query":
 			if err := r.ParseForm(); err != nil {
 				nethttp.Error(w, "bad query", nethttp.StatusBadRequest)

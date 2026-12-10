@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,7 +95,7 @@ func TestGetAboutGroupsVersionsAcrossComponents(t *testing.T) {
 	if len(reply.Kubelets) != 2 || reply.Kubelets[0].Version != "v1.30.10" || reply.Kubelets[0].Nodes != 2 {
 		t.Fatalf("kubelets = %+v", reply.Kubelets)
 	}
-	if !reply.Prometheus.Reachable || reply.Prometheus.MetricsRefreshedAt != "2026-10-25T15:48:30Z" || reply.Prometheus.Version != "3.14.0" {
+	if !reply.Prometheus.Reachable || reply.Prometheus.MetricsRefreshedAt != "2026-10-25T15:48:30Z" || reply.Prometheus.Version != "3.14.0" || reply.Prometheus.GetBackendKind() != prom.BackendKindPrometheus {
 		t.Fatalf("prometheus = %+v", reply.Prometheus)
 	}
 	if reply.CheckedAt != "2026-10-25T15:09:00Z" {
@@ -214,6 +217,211 @@ func TestGetAboutTellsAFailedQueryFromAMissingSeries(t *testing.T) {
 	}
 }
 
+func TestGetAboutIdentifiesMetricsBackends(t *testing.T) {
+	tests := []struct {
+		name         string
+		basePath     string
+		buildinfo    string
+		vmuiStatus   int
+		vmuiBody     string
+		wantKind     string
+		wantVersion  string
+		wantVMUIHits int32
+	}{
+		{
+			name:         "prometheus",
+			buildinfo:    `{"status":"success","data":{"version":"3.14.0","revision":"d7598b7","branch":"HEAD","goVersion":"go1.26.6"}}`,
+			wantKind:     prom.BackendKindPrometheus,
+			wantVersion:  "3.14.0",
+			wantVMUIHits: 0,
+		},
+		{
+			name:         "victoriametrics single-node",
+			buildinfo:    `{"status":"success","data":{"version":"2.24.0"}}`,
+			vmuiStatus:   http.StatusOK,
+			vmuiBody:     `{"version":"v1.155.0","license":{"type":"opensource"},"vmalert":{"enabled":false}}`,
+			wantKind:     prom.BackendKindVictoriaMetrics,
+			wantVersion:  "v1.155.0",
+			wantVMUIHits: 1,
+		},
+		{
+			name:         "victoriametrics cluster vmselect with prefix",
+			basePath:     "/proxy/select/42/prometheus",
+			buildinfo:    `{"status":"success","data":{"version":"2.24.0"}}`,
+			vmuiStatus:   http.StatusOK,
+			vmuiBody:     `{"version":"v1.155.0-cluster","license":{"type":"opensource"},"vmalert":{"enabled":true}}`,
+			wantKind:     prom.BackendKindVictoriaMetrics,
+			wantVersion:  "v1.155.0-cluster",
+			wantVMUIHits: 1,
+		},
+		{
+			name:         "unknown backend hides spoofed buildinfo stub",
+			buildinfo:    `{"status":"success","data":{"version":"2.24.0"}}`,
+			vmuiStatus:   http.StatusNotFound,
+			wantKind:     "",
+			wantVersion:  "",
+			wantVMUIHits: 1,
+		},
+		{
+			name:         "mimir conflicting application skips vmui probe",
+			buildinfo:    `{"status":"success","data":{"version":"2.14.0","revision":"abc","goVersion":"go1.22","application":"Grafana Mimir"}}`,
+			wantKind:     "",
+			wantVersion:  "",
+			wantVMUIHits: 0,
+		},
+		{
+			name:         "thanos 0.x stays neutral and skips vmui probe",
+			buildinfo:    `{"status":"success","data":{"version":"0.42.5","revision":"4f05efe","branch":"HEAD","goVersion":"go1.26.10"}}`,
+			wantKind:     "",
+			wantVersion:  "",
+			wantVMUIHits: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var vmuiHits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				path := strings.TrimPrefix(r.URL.Path, tt.basePath)
+				switch path {
+				case "/api/v1/targets":
+					_, _ = io.WriteString(w, `{"status":"success","data":{"activeTargets":[]}}`)
+				case "/api/v1/status/buildinfo":
+					_, _ = io.WriteString(w, tt.buildinfo)
+				case "/vmui/config.json":
+					vmuiHits.Add(1)
+					if tt.vmuiStatus != 0 && tt.vmuiStatus != http.StatusOK {
+						w.WriteHeader(tt.vmuiStatus)
+						return
+					}
+					_, _ = io.WriteString(w, tt.vmuiBody)
+				case "/api/v1/query":
+					_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+
+			reply, raw := getAboutWithJSON(t, newAboutService(t, upstream.URL+tt.basePath, nil))
+			if !reply.Prometheus.Reachable || reply.Prometheus.RefreshQueryFailed {
+				t.Fatalf("prometheus reachability disturbed: %+v", reply.Prometheus)
+			}
+			if reply.Prometheus.GetBackendKind() != tt.wantKind || reply.Prometheus.Version != tt.wantVersion {
+				t.Fatalf("prometheus = %+v, want kind=%q version=%q", reply.Prometheus, tt.wantKind, tt.wantVersion)
+			}
+			promJSON, _ := raw["prometheus"].(map[string]any)
+			_, hasBackendKind := promJSON["backendKind"]
+			if hasBackendKind != (tt.wantKind != "") {
+				t.Fatalf("backendKind JSON presence = %t, want %t (raw=%v)", hasBackendKind, tt.wantKind != "", promJSON)
+			}
+			if vmuiHits.Load() != tt.wantVMUIHits {
+				t.Fatalf("vmui hits = %d, want %d", vmuiHits.Load(), tt.wantVMUIHits)
+			}
+		})
+	}
+}
+
+func TestGetAboutPreservesReachabilityAcrossSameOriginBuildInfoRedirect(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/status/buildinfo":
+			http.Redirect(w, r, "/api/v1/status/buildinfo/", http.StatusMovedPermanently)
+		case "/api/v1/status/buildinfo/":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"status":"success","data":{"version":"3.14.0","revision":"d7598b7"}}`)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	reply := getAbout(t, newAboutService(t, upstream.URL, nil))
+	if !reply.Prometheus.Reachable || reply.Prometheus.GetBackendKind() != prom.BackendKindPrometheus || reply.Prometheus.Version != "3.14.0" {
+		t.Fatalf("same-origin buildinfo redirect regressed reachability or version: %+v", reply.Prometheus)
+	}
+}
+
+type aboutJoinContext struct {
+	context.Context
+	joined chan<- struct{}
+}
+
+// GetAbout reads Done only after DoChan registers this caller.
+func (c aboutJoinContext) Done() <-chan struct{} {
+	c.joined <- struct{}{}
+	return c.Context.Done()
+}
+
+func TestGetAboutCoalescesConcurrentBackendProbes(t *testing.T) {
+	var buildHits, vmuiHits atomic.Int32
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/targets":
+			_, _ = io.WriteString(w, `{"status":"success","data":{"activeTargets":[]}}`)
+		case "/api/v1/status/buildinfo":
+			buildHits.Add(1)
+			_, _ = io.WriteString(w, `{"status":"success","data":{"version":"2.24.0"}}`)
+		case "/vmui/config.json":
+			vmuiHits.Add(1)
+			<-release
+			_, _ = io.WriteString(w, `{"version":"v1.155.0","license":{"type":"opensource"},"vmalert":{"enabled":false}}`)
+		case "/api/v1/query":
+			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	svc := newAboutService(t, upstream.URL, nil)
+	const callers = 4
+	joined := make(chan struct{}, callers)
+	replies := make([]*pb.AboutReply, callers)
+	var wg sync.WaitGroup
+	var releaseOnce sync.Once
+	releaseProbe := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseProbe()
+
+	for i := range replies {
+		wg.Go(func() {
+			ctx := aboutJoinContext{Context: t.Context(), joined: joined}
+			reply, err := svc.GetAbout(ctx, &pb.GetAboutReq{})
+			if err != nil {
+				t.Errorf("GetAbout caller %d: %v", i, err)
+				return
+			}
+			replies[i] = reply
+		})
+	}
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	for range callers {
+		select {
+		case <-joined:
+		case <-timeout.C:
+			t.Fatal("callers did not join the in-flight snapshot")
+		}
+	}
+	releaseProbe()
+	wg.Wait()
+
+	if buildHits.Load() != 1 || vmuiHits.Load() != 1 {
+		t.Fatalf("expected singleflight coalescing (1 buildinfo, 1 vmui), got (%d, %d)", buildHits.Load(), vmuiHits.Load())
+	}
+	for i, reply := range replies {
+		if reply == nil {
+			t.Fatalf("caller %d returned no reply", i)
+		}
+		if reply.Prometheus.GetBackendKind() != prom.BackendKindVictoriaMetrics || reply.Prometheus.Version != "v1.155.0" {
+			t.Fatalf("caller %d got %+v", i, reply.Prometheus)
+		}
+	}
+}
+
 func newAboutTestService(t *testing.T, result func(query string) string, nodes []*biz.Node) *AboutService {
 	t.Helper()
 	prometheus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -223,7 +431,7 @@ func newAboutTestService(t *testing.T, result func(query string) string, nodes [
 			return
 		}
 		if r.URL.Path == "/api/v1/status/buildinfo" {
-			_, _ = io.WriteString(w, `{"status":"success","data":{"version":"3.14.0"}}`)
+			_, _ = io.WriteString(w, `{"status":"success","data":{"version":"3.14.0","revision":"d7598b7","branch":"HEAD","goVersion":"go1.26.6"}}`)
 			return
 		}
 		if err := r.ParseForm(); err != nil || r.URL.Path != "/api/v1/query" {
@@ -264,6 +472,12 @@ func newAboutService(t *testing.T, address string, nodes []*biz.Node) *AboutServ
 // getAbout goes through the HTTP route so the JSON contract the page reads is covered.
 func getAbout(t *testing.T, service *AboutService) *pb.AboutReply {
 	t.Helper()
+	reply, _ := getAboutWithJSON(t, service)
+	return reply
+}
+
+func getAboutWithJSON(t *testing.T, service *AboutService) (*pb.AboutReply, map[string]any) {
+	t.Helper()
 	server := kratoshttp.NewServer()
 	pb.RegisterResourcesHTTPServer(server, NewResourcesService(nil, nil, nil, nil, nil, nil, service))
 	response := httptest.NewRecorder()
@@ -284,7 +498,7 @@ func getAbout(t *testing.T, service *AboutService) *pb.AboutReply {
 	if err := protojson.Unmarshal(response.Body.Bytes(), reply); err != nil {
 		t.Fatal(err)
 	}
-	return reply
+	return reply, fields
 }
 
 type aboutTestCluster struct{ components []*biz.HAMiComponent }

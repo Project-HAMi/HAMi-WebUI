@@ -19,6 +19,7 @@ import (
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	"golang.org/x/sync/singleflight"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -81,7 +82,7 @@ func (s *AboutService) GetAbout(ctx context.Context, _ *pb.GetAboutReq) (*pb.Abo
 
 func (s *AboutService) readSnapshot(ctx context.Context) *pb.AboutReply {
 	var buildInfo, refresh model.Value
-	var promBuild v1.BuildinfoResult
+	var backendInfo prom.BackendInfo
 	var serverVersion string
 	var buildErr, refreshErr, promErr, serverErr error
 	var sources *pb.DeviceSources
@@ -107,8 +108,7 @@ func (s *AboutService) readSnapshot(ctx context.Context) *pb.AboutReply {
 	}()
 	go func() {
 		defer wg.Done()
-		conn, _ := s.promClient.Conn()
-		promBuild, promErr = v1.NewAPI(conn).Buildinfo(ctx)
+		backendInfo, promErr = s.promClient.BackendInfo(ctx)
 	}()
 	go func() {
 		defer wg.Done()
@@ -124,7 +124,7 @@ func (s *AboutService) readSnapshot(ctx context.Context) *pb.AboutReply {
 		s.log.WithContext(ctx).Warnf("read metrics refresh time: %v", refreshErr)
 	}
 	if promErr != nil {
-		s.log.WithContext(ctx).Warnf("read Prometheus version: %v", promErr)
+		s.log.WithContext(ctx).Warnf("read metrics backend info: %v", promErr)
 	}
 	if targetErr != nil {
 		s.log.WithContext(ctx).Warnf("read Prometheus targets: %v", targetErr)
@@ -139,6 +139,10 @@ func (s *AboutService) readSnapshot(ctx context.Context) *pb.AboutReply {
 		s.log.WithContext(ctx).Warnf("list HAMi components: %v", componentErr)
 	}
 	hami := hamiVersions(buildInfo, buildErr, components.HAMi)
+	var backendKind *string
+	if backendInfo.Kind != "" {
+		backendKind = proto.String(backendInfo.Kind)
+	}
 	return &pb.AboutReply{
 		Webui:             &pb.WebUIBuild{Version: buildinfo.Version, Commit: buildinfo.Commit},
 		Hami:              hami,
@@ -148,7 +152,8 @@ func (s *AboutService) readSnapshot(ctx context.Context) *pb.AboutReply {
 			Reachable:          buildErr == nil || refreshErr == nil || promErr == nil || targetErr == nil,
 			MetricsRefreshedAt: refreshedAt(refresh, refreshErr),
 			RefreshQueryFailed: refreshErr != nil,
-			Version:            promBuild.Version,
+			Version:            backendInfo.Version,
+			BackendKind:        backendKind,
 		},
 		DeviceSources: sources,
 		CheckedAt:     s.now().UTC().Format(time.RFC3339),

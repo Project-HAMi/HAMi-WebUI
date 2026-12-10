@@ -4,6 +4,7 @@ import test from 'node:test';
 import en from '../locales/en.js';
 import zh from '../locales/zh.js';
 import {
+  describeMetricsBackend,
   describeWebUIBuild,
   displayVersion,
   docsURL,
@@ -44,7 +45,7 @@ const about = {
     ],
   },
   kubelets: [{ version: 'v1.30.10', nodes: 2 }, { version: 'v1.29.4', nodes: 1 }],
-  prometheus: { reachable: true, metricsRefreshedAt: '2026-10-25T15:48:30Z', version: '3.14.0' },
+  prometheus: { reachable: true, metricsRefreshedAt: '2026-10-25T15:48:30Z', version: '3.14.0', backendKind: 'prometheus' },
   checkedAt: '2026-10-25T15:49:00Z',
 };
 
@@ -177,6 +178,76 @@ test('docs follow the page language', () => {
   assert.equal(docsURL('ja'), 'https://project-hami.io/docs/userguide/hami-webui-user-guide');
 });
 
+test('metrics backend display tracks identified kind and hides unconfirmed versions', () => {
+  assert.deepEqual(describeMetricsBackend(about.prometheus), {
+    kind: 'prometheus',
+    icon: 'prometheus',
+    label: 'Prometheus',
+    labelKey: '',
+    issueLabel: 'Prometheus',
+    version: 'v3.14.0',
+  });
+  assert.deepEqual(describeMetricsBackend({ reachable: true, backendKind: 'victoriametrics', version: 'v1.155.0' }), {
+    kind: 'victoriametrics',
+    icon: 'victoriametrics',
+    label: 'VictoriaMetrics',
+    labelKey: '',
+    issueLabel: 'VictoriaMetrics',
+    version: 'v1.155.0',
+  });
+  assert.deepEqual(describeMetricsBackend({ reachable: true, backendKind: 'victoriametrics', version: 'v1.155.0-cluster' }), {
+    kind: 'victoriametrics',
+    icon: 'victoriametrics',
+    label: 'VictoriaMetrics',
+    labelKey: '',
+    issueLabel: 'VictoriaMetrics',
+    version: 'v1.155.0-cluster',
+  });
+  // Older backends without backendKind or unknown compatible backends must not show spoofed stub versions.
+  assert.deepEqual(describeMetricsBackend({ reachable: true, version: '2.24.0' }), {
+    kind: 'unknown',
+    icon: 'metrics-backend',
+    label: '',
+    labelKey: 'about.metricsBackend',
+    issueLabel: 'Metrics backend',
+    version: '',
+  });
+  assert.deepEqual(describeMetricsBackend({ reachable: false, backendKind: 'victoriametrics', version: 'v1.155.0' }), {
+    kind: 'victoriametrics',
+    icon: 'victoriametrics',
+    label: 'VictoriaMetrics',
+    labelKey: '',
+    issueLabel: 'VictoriaMetrics',
+    version: '',
+  });
+  assert.match(
+    issueEnvironmentSummary({ prometheus: { reachable: true, backendKind: 'victoriametrics', version: 'v1.155.0-cluster' } }),
+    /- VictoriaMetrics: v1\.155\.0-cluster, reachable\n/,
+  );
+  assert.match(
+    issueEnvironmentSummary({ prometheus: { reachable: true, version: '2.24.0' } }),
+    /- Metrics backend: reachable\n/,
+  );
+  assert.match(
+    issueEnvironmentSummary({ prometheus: { reachable: false } }),
+    /- Metrics backend: unreachable\n/,
+  );
+  for (const kind of ['constructor', '__proto__', 'toString', 'thanos']) {
+    assert.deepEqual(describeMetricsBackend({ reachable: true, backendKind: kind, version: '2.24.0' }), {
+      kind: 'unknown',
+      icon: 'metrics-backend',
+      label: '',
+      labelKey: 'about.metricsBackend',
+      issueLabel: 'Metrics backend',
+      version: '',
+    });
+    assert.match(
+      issueEnvironmentSummary({ prometheus: { reachable: true, backendKind: kind, version: '2.24.0' } }),
+      /- Metrics backend: reachable\n/,
+    );
+  }
+});
+
 test('every state, notice and edge has copy in both languages', () => {
   const keys = [
     ...['development', 'local', 'unknown'].map((kind) => `about.build.${kind}`),
@@ -184,7 +255,7 @@ test('every state, notice and edge has copy in both languages', () => {
     ...['seconds', 'minutes', 'hours', 'days'].map((unit) => `about.age.${unit}`),
     ...['resources', 'metrics', 'scheduling', 'registration', 'usage'].map((edge) => `about.topology.${edge}`),
     ...['scheduler', 'devicePlugin'].map((name) => `about.component.${name}`),
-    ...['ready', 'podCountsHint', 'versionPods', 'versionTargets', 'unattributed', 'unattributedItem', 'refreshFailed', 'notRefreshed'].map((key) => `about.${key}`),
+    ...['metricsBackend', 'ready', 'podCountsHint', 'versionPods', 'versionTargets', 'unattributed', 'unattributedItem', 'refreshFailed', 'notRefreshed'].map((key) => `about.${key}`),
   ];
   for (const messages of [en, zh]) {
     for (const key of keys) assert.equal(typeof lookup(messages, key), 'string', key);
