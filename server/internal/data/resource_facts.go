@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-kratos/kratos/v2/log"
@@ -65,7 +66,17 @@ func (r *resourceSnapshotSource) Capture(ctx context.Context) (*ClusterCapture, 
 		return nil, err
 	}
 	catalog := r.catalog.Snapshot()
-	pods := r.pods.AllocationSnapshot()
+	// Verify informer continuity immediately after reading the immutable Node
+	// list and Pod ledger entries (before cloning, sorting, and aggregation) so
+	// ordinary watch traffic arriving during aggregation does not discard an
+	// already-consistent snapshot.
+	var nodeUnchanged, podUnchanged bool
+	var snapshotAt time.Time
+	pods := r.pods.AllocationSnapshotAfterRead(func() {
+		nodeUnchanged = nodeTracker.unchanged(nodeProof)
+		podUnchanged = podTracker.unchanged(podProof)
+		snapshotAt = time.Now()
+	})
 	nodeObjects := make([]metav1.Object, 0, len(nodes))
 	nodeRevisions := make(map[string]string, len(nodes))
 	missingNode := factInputRevision(catalog, nil)
@@ -101,9 +112,9 @@ func (r *resourceSnapshotSource) Capture(ctx context.Context) (*ClusterCapture, 
 			}
 		}
 	}
-	nodeCoverage := continuityCoverage("node", "shared_node_informer", nodeProof, nodeObjects, nodeTracker.unchanged(nodeProof))
-	pods.Coverage = continuityCoverage("pod", "shared_pod_informer", podProof, podObjects, podTracker.unchanged(podProof))
-	out := providerfacts.Build(nodes, catalog, pods, r.selectors, r.log, time.Now(), nodeCoverage, registry.DefaultInventoryDialects())
+	nodeCoverage := continuityCoverage("node", "shared_node_informer", nodeProof, nodeObjects, nodeUnchanged)
+	pods.Coverage = continuityCoverage("pod", "shared_pod_informer", podProof, podObjects, podUnchanged)
+	out := providerfacts.Build(nodes, catalog, pods, r.selectors, r.log, snapshotAt, nodeCoverage, registry.DefaultInventoryDialects())
 	if len(stalePods) > 0 {
 		out.VerifiedBindings = slices.DeleteFunc(out.VerifiedBindings, func(b resourceview.VerifiedDeviceBinding) bool {
 			return stalePods[b.PodUID]
@@ -118,21 +129,24 @@ func (r *resourceSnapshotSource) Capture(ctx context.Context) (*ClusterCapture, 
 		}
 	}
 	// Physical identity and measurements do not depend on Pod events. A Pod
-	// gap invalidates allocation totals only; the node catalog remains usable.
-	inventoryChanged := !nodeTracker.unchanged(nodeProof) || r.catalog.Snapshot() != catalog
-	if inventoryChanged {
-		incompleteCoverage(out.NodeCoverage, "source_changed_during_snapshot")
-		incompleteCoverage(out.DeviceCoverage, "source_changed_during_snapshot")
-		for i := range out.Nodes {
-			incompleteCoverage(out.Nodes[i].DeviceCoverage, "source_changed_during_snapshot")
-		}
-		for i := range out.Devices {
-			incompleteCoverage(out.Devices[i].Coverage, "source_changed_during_snapshot")
-		}
+	// watch break invalidates allocation totals only; the node catalog remains usable.
+	// Ordinary object updates during Build do not invalidate the already-verified
+	// snapshot above, but a watch disconnect/relist or catalog swap still degrades
+	// the exact affected source (replacing any earlier transient continuity reason
+	// without blaming unrelated healthy sources).
+	catalogChanged := r.catalog.Snapshot() != catalog
+	nodeHealthy, nodeReason := nodeTracker.watchHealthy(nodeProof)
+	podHealthy, podReason := podTracker.watchHealthy(podProof)
+	if !nodeHealthy {
+		degradeInventory(out, "shared_node_informer", nodeReason)
 	}
-	if inventoryChanged || !podTracker.unchanged(podProof) {
+	if catalogChanged {
+		degradeInventory(out, "device_catalog", "source_changed_during_snapshot")
+	}
+	if !podHealthy {
+		degradeCoverageSource(pods.Coverage, "shared_pod_informer", podReason)
 		for i := range out.Devices {
-			incompleteCoverage(out.Devices[i].AllocationCoverage, "source_changed_during_snapshot")
+			degradeCoverageSource(out.Devices[i].AllocationCoverage, "shared_pod_informer", podReason)
 		}
 	}
 	catalogRV := ""
@@ -141,19 +155,46 @@ func (r *resourceSnapshotSource) Capture(ctx context.Context) (*ClusterCapture, 
 	}
 	return r.captures.Publish(catalogRV, out, pods, out.At), nil
 }
-func incompleteCoverage(c *viewv1.Coverage, reason string) {
-	if c == nil {
+
+func degradeInventory(out resourceview.Snapshot, sourceName, reason string) {
+	degradeCoverageSource(out.NodeCoverage, sourceName, reason)
+	degradeCoverageSource(out.DeviceCoverage, sourceName, reason)
+	for i := range out.Nodes {
+		degradeCoverageSource(out.Nodes[i].DeviceCoverage, sourceName, reason)
+	}
+	for i := range out.Devices {
+		degradeCoverageSource(out.Devices[i].Coverage, sourceName, reason)
+		degradeCoverageSource(out.Devices[i].AllocationCoverage, sourceName, reason)
+	}
+}
+
+func degradeCoverageSource(c *viewv1.Coverage, sourceName, reason string) {
+	if c == nil || reason == "" {
 		return
 	}
 	c.Complete = false
 	c.Total = nil
+	stateReason := "unverified"
+	if strings.HasSuffix(reason, "_forbidden") || strings.HasSuffix(reason, "_unauthorized") {
+		stateReason = "no_permission"
+	}
 	for _, source := range c.Sources {
-		if source != nil && source.State == resourceview.Known {
-			source.State, source.Reason = resourceview.Unknown, "unverified"
+		if source == nil || source.Source != sourceName {
+			continue
+		}
+		if source.State == resourceview.Known || resourceview.IsTransientContinuityReason(source.GetParams()["continuity"]) {
+			source.State, source.Reason = resourceview.Unknown, stateReason
 			if source.Params == nil {
 				source.Params = map[string]string{}
 			}
 			source.Params["continuity"] = reason
 		}
+		return
 	}
+	c.Sources = append(c.Sources, &viewv1.SourceState{
+		Source: sourceName,
+		State:  resourceview.Unknown,
+		Reason: stateReason,
+		Params: map[string]string{"continuity": reason},
+	})
 }

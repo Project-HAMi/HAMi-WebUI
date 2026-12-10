@@ -29,11 +29,11 @@ type objectVersion struct {
 	RV  string
 }
 type continuitySnapshot struct {
-	sequence          uint64
-	objects           map[string]objectVersion
-	ready             bool
-	reason, rv        string
-	listedAt, watchAt time.Time
+	sequence, watchGeneration uint64
+	objects                   map[string]objectVersion
+	ready                     bool
+	reason, rv                string
+	listedAt, watchAt         time.Time
 }
 type informerContinuity struct {
 	resource                  string
@@ -211,7 +211,6 @@ func (s *informerContinuity) watchEvent(generation uint64, event watch.Event) bo
 	}
 	if event.Type == watch.Bookmark {
 		s.rv = obj.GetResourceVersion()
-		s.sequence++
 		return true
 	}
 	validType := true
@@ -265,7 +264,7 @@ func (s *informerContinuity) snapshot() continuitySnapshot {
 	for k, v := range s.objects {
 		objects[k] = v
 	}
-	return continuitySnapshot{sequence: s.sequence, objects: objects, ready: s.ready, reason: s.reason, rv: s.rv, listedAt: s.listedAt, watchAt: s.watchAt}
+	return continuitySnapshot{sequence: s.sequence, watchGeneration: s.watchGeneration, objects: objects, ready: s.ready, reason: s.reason, rv: s.rv, listedAt: s.listedAt, watchAt: s.watchAt}
 }
 func (s *informerContinuity) unchanged(v continuitySnapshot) bool {
 	if s == nil {
@@ -276,6 +275,20 @@ func (s *informerContinuity) unchanged(v continuitySnapshot) bool {
 	// Readiness is checked separately by continuityCoverage. A stable outage
 	// is not a concurrent change and must retain its original diagnostic.
 	return s.sequence == v.sequence
+}
+func (s *informerContinuity) watchHealthy(v continuitySnapshot) (bool, string) {
+	if s == nil || !v.ready {
+		return true, ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ready && s.watchGeneration == v.watchGeneration {
+		return true, ""
+	}
+	if !s.ready && s.reason != "" {
+		return false, s.reason
+	}
+	return false, "source_changed_during_snapshot"
 }
 func continuityCoverage(entity, source string, before continuitySnapshot, actual []metav1.Object, unchanged bool) *viewv1.Coverage {
 	result := &viewv1.Coverage{Entity: entity, Observed: int32(len(actual))}
