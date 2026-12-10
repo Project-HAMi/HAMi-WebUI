@@ -39,10 +39,15 @@ func coverage(entity, source string, observed int) *viewv1.Coverage {
 	return &viewv1.Coverage{Entity: entity, Observed: int32(observed), Sources: []*viewv1.SourceState{{Source: source, State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"continuity": "not_tracked"}}}}
 }
 
+type selectorAwareDialect interface {
+	ExtractNodeWithSelectors(node *corev1.Node, catalog *devicecatalog.Snapshot, selectors map[string]labels.Selector, logger *log.Helper, at time.Time) provider.NodeInventory
+}
+
 // Build assembles a detached Kubernetes inventory. Node continuity and allocator
 // completeness are checked independently. A nil proof leaves coverage unknown.
 func Build(nodes []*corev1.Node, catalog *devicecatalog.Snapshot, pods podfacts.Inventory, selectors map[string]labels.Selector, logger *log.Helper, at time.Time, nodeEvidence *viewv1.Coverage, dialects []provider.InventoryDialect) resourceview.Snapshot {
 	out := resourceview.Snapshot{At: at, Nodes: []resourceview.Node{}, Devices: []resourceview.Device{}}
+	registrationKeysByNode := make(map[types.UID][]string)
 	for _, node := range nodes {
 		if node == nil || node.Name == "" || node.UID == "" {
 			continue
@@ -53,13 +58,21 @@ func Build(nodes []*corev1.Node, catalog *devicecatalog.Snapshot, pods podfacts.
 			if dialect == nil {
 				continue
 			}
-			selected := true
-			if key := dialect.SelectorKey(); key != "" {
-				selector, ok := selectors[key]
-				selected = ok && selector != nil && selector.Matches(labels.Set(node.Labels))
+			var inv provider.NodeInventory
+			if aware, ok := dialect.(selectorAwareDialect); ok {
+				inv = aware.ExtractNodeWithSelectors(node, catalog, selectors, logger, at)
+			} else {
+				selected := true
+				if key := dialect.SelectorKey(); key != "" {
+					selector, ok := selectors[key]
+					selected = ok && selector != nil && selector.Matches(labels.Set(node.Labels))
+				}
+				inv = dialect.ExtractNode(node, catalog, selected, logger, at)
 			}
-			inv := dialect.ExtractNode(node, catalog, selected, logger, at)
 			appendDialectInventory(&out, &fact, inv)
+			if len(inv.RegistrationKeys) > 0 {
+				registrationKeysByNode[node.UID] = append(registrationKeysByNode[node.UID], inv.RegistrationKeys...)
+			}
 		}
 
 		out.Nodes = append(out.Nodes, fact)
@@ -80,7 +93,7 @@ func Build(nodes []*corev1.Node, catalog *devicecatalog.Snapshot, pods podfacts.
 	if nodeEvidence == nil {
 		nodeEvidence = coverage("node", "shared_node_informer", len(out.Nodes))
 	}
-	applySnapshotCoverage(&out, nodes, catalog, pods, nodeEvidence, bindingIndex, dialects)
+	applySnapshotCoverage(&out, nodes, catalog, pods, nodeEvidence, bindingIndex, dialects, registrationKeysByNode)
 	return out
 }
 func nodeFact(node *corev1.Node, catalog *devicecatalog.Snapshot, dialects []provider.InventoryDialect) resourceview.Node {

@@ -11,10 +11,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
+	"vgpu/internal/devicecatalog"
 	"vgpu/internal/provider/hygon"
 	"vgpu/internal/provider/util"
+	"vgpu/internal/resourceview"
 )
 
 func TestHCUPhysicalTelemetryUsesExporterNamesAndByteUnits(t *testing.T) {
@@ -23,9 +26,9 @@ func TestHCUPhysicalTelemetryUsesExporterNamesAndByteUnits(t *testing.T) {
 		Provider: biz.HygonHCUDevice, NodeName: "hcu-node", Devmem: 65536, Devcore: 100, Count: 4,
 	}
 	generator := newDeviceMetricsTestGenerator(device, map[string]*pb.InstantResponse{
-		`hcu_power_usage{device_id="serial-01"}`:   {Data: []*pb.Sample{{Metric: map[string]string{"minor_number": "3"}, Value: 150}}},
-		`avg(hcu_temp{device_id="serial-01"})`:     instantValue(48),
-		`avg(hcu_temp_mem{device_id="serial-01"})`: instantValue(51),
+		`hcu_power_usage{device_id="serial-01"}`:      {Data: []*pb.Sample{{Metric: map[string]string{"minor_number": "3"}, Value: 150}}},
+		`avg(hcu_temp{device_id="serial-01"})`:        instantValue(48),
+		`avg(hcu_temp_mem{device_id="serial-01"})`:    instantValue(51),
 		`avg(hcu_power_usage{device_id="serial-01"})`: instantValue(150),
 	})
 	usedMB, totalMB, utilPct := float64(8192), float64(65536), float64(35)
@@ -134,5 +137,92 @@ func TestHCUContainerTelemetryJoinsRegisteredSerialAndKeepsMissingUsageAbsent(t 
 				t.Fatalf("queries must use only exporter workload identities, without physical-card fallback queries: %v", querier.queries)
 			}
 		})
+	}
+}
+
+func TestHCUConfiguredDCUPrefixJoinsPhysicalObservationAndContainerAllocation(t *testing.T) {
+	logger := log.NewStdLogger(io.Discard)
+	parsed, err := devicecatalog.Parse([]byte("hygon:\n  resourcePrefix: dcu\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &devicecatalog.Snapshot{}
+	snap.LoadParsed(parsed)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:   "hcu-node",
+		UID:    "node-uid-1",
+		Labels: map[string]string{"hcu": "on"},
+		Annotations: map[string]string{
+			hygon.RegisterAnnos: "DCU-serial-01,4,65536,100,DCU-K100_AI,0,true,3,hami-core:",
+		},
+	}}
+	sel := hygon.ParseSelectors("hcu=on", "dcu=on")
+	registered, err := hygon.NewHCUWithConfig(log.NewHelper(logger), "hcu=on", sel.DCU, devicecatalog.Static{Current: snap}).FetchDevices(node)
+	if err != nil || len(registered) != 1 {
+		t.Fatalf("FetchDevices() = (%+v, %v)", registered, err)
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "train",
+			Namespace: "research",
+			UID:       "pod-uid-dcu",
+			Annotations: map[string]string{
+				util.AssignedNodeAnnotations:    node.Name,
+				"hami.io/dcu-devices-allocated": "DCU-serial-01,HCU,8192,25:;",
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: node.Name, Containers: []corev1.Container{{Name: "worker"}}},
+	}
+	kind, slots, err := hygon.DecodePodAllocation(pod, node, snap, sel)
+	if err != nil || kind != biz.HygonHCUDevice || len(slots) != 1 || len(slots[0]) != 1 {
+		t.Fatalf("DecodePodAllocation() = (%q, %+v, %v)", kind, slots, err)
+	}
+	dev := registered[0]
+	bizDev := &biz.DeviceInfo{
+		Id: dev.ID, AliasId: dev.AliasId, RegistrationID: dev.RegistrationID,
+		Type: dev.Type, Provider: biz.HygonHCUDevice, NodeName: node.Name, NodeUid: string(node.UID),
+		Devmem: dev.Devmem, Devcore: dev.Devcore, Count: dev.Count,
+	}
+
+	// Physical observation lookup joins via canonical AliasId (HCU-serial-01).
+	generator := newDeviceMetricsTestGenerator(bizDev, map[string]*pb.InstantResponse{
+		`hcu_power_usage{device_id="serial-01"}`:      {Data: []*pb.Sample{{Metric: map[string]string{"minor_number": "3"}, Value: 150}}},
+		`avg(hcu_temp{device_id="serial-01"})`:        instantValue(48),
+		`avg(hcu_temp_mem{device_id="serial-01"})`:    instantValue(51),
+		`avg(hcu_power_usage{device_id="serial-01"})`: instantValue(150),
+	})
+	usedMB, totalMB, utilPct := float64(8192), float64(65536), float64(35)
+	seedTestObservation(generator, time.Now(), biz.HygonHCUDevice, node.Name, "HCU-serial-01", &usedMB, &totalMB, &utilPct)
+	baseID := resourceview.DeviceIdentity{Provider: biz.HygonHCUDevice, Node: node.Name, DeviceID: "HCU-serial-01"}
+	uidID := resourceview.DeviceIdentity{Provider: biz.HygonHCUDevice, Node: node.Name, NodeUID: types.UID(node.UID), DeviceID: "HCU-serial-01"}
+	generator.observations[uidID] = generator.observations[baseID]
+	delete(generator.observations, baseID)
+	t.Cleanup(func() { deleteTrackedTestCells(generator) })
+	if err := generator.GenerateDeviceMetrics(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	devLabels := []string{node.Name, "HCU", dev.Type, "serial-01", "", "hcu-3"}
+	assertTrackedGaugeValue(t, generator, HamiMemoryUsed, devLabels, 8192)
+	assertTrackedGaugeValue(t, generator, HamiDeviceTemperature, devLabels, 48)
+
+	// Container allocation joins via both canonical HCU-serial-01 and raw DCU-serial-01.
+	for _, allocUUID := range []string{slots[0][0].UUID, "DCU-serial-01"} {
+		ctrGen := &MetricsGenerator{
+			nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{bizDev}}, logger),
+			podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
+				Name: "worker", PodName: pod.Name, PodUID: string(pod.UID), Namespace: pod.Namespace,
+				NodeName: node.Name, NodeUID: string(node.UID),
+				ContainerDevices: biz.ContainerDevices{{UUID: allocUUID, Type: "HCU", Vendor: biz.HygonHCUDevice, Usedmem: 8192, Usedcores: 25}},
+			}}}, logger),
+			monitorService: &fakeInstantQuerier{responsesByQuery: map[string]*pb.InstantResponse{}},
+			log:            log.NewHelper(logger),
+		}
+		t.Cleanup(func() { deleteTrackedTestCells(ctrGen) })
+		if err := ctrGen.GenerateContainerMetrics(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		allocLabels := []string{node.Name, "HCU", dev.Type, "serial-01", pod.Name, "worker", pod.Namespace, "worker:pod-uid-dcu"}
+		assertTrackedGaugeValue(t, ctrGen, HamiContainerVmemoryAllocated, allocLabels, 8192)
+		assertTrackedGaugeValue(t, ctrGen, HamiContainerVcoreAllocated, allocLabels, 25)
 	}
 }

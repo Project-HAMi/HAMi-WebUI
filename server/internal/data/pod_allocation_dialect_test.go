@@ -97,8 +97,9 @@ func (syntheticAcmeDialect) ExtractNode(node *corev1.Node, _ *devicecatalog.Snap
 		States:  map[string]*viewv1.FieldState{"kind": provider.KnownState("node_registration", "device")},
 	}
 	return provider.NodeInventory{
-		Devices: []resourceview.Device{dev},
-		Sources: []*viewv1.SourceState{{Source: "hami_registration:Acme", State: resourceview.Known}},
+		Devices:          []resourceview.Device{dev},
+		Sources:          []*viewv1.SourceState{{Source: "hami_registration:Acme", State: resourceview.Known}},
+		RegistrationKeys: []string{"acme.example/register"},
 	}
 }
 

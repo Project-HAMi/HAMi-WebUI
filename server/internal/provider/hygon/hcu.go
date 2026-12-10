@@ -6,6 +6,8 @@ import (
 	"github.com/go-kratos/kratos/v2/log"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+
+	"vgpu/internal/devicecatalog"
 	"vgpu/internal/provider/util"
 )
 
@@ -14,15 +16,23 @@ import (
 type HCU struct {
 	log           *log.Helper
 	labelSelector string
+	dcuSelector   labels.Selector
+	catalog       devicecatalog.Source
 }
 
 func NewHCU(logger *log.Helper, labelSelector string) *HCU {
-	if labelSelector == "" {
-		// Configs written before HCU support lack this key. An empty selector
-		// would list every node as an accelerator node, so use the vendor label.
-		labelSelector = "hcu=on"
+	return NewHCUWithConfig(logger, labelSelector, nil, nil)
+}
+
+func NewHCUWithConfig(logger *log.Helper, labelSelector string, dcuSelector labels.Selector, catalog devicecatalog.Source) *HCU {
+	// Configs written before HCU support lack this key. An empty selector
+	// would list every node as an accelerator node, so use the vendor label.
+	return &HCU{
+		log:           logger,
+		labelSelector: normalizeHCUSelector(labelSelector),
+		dcuSelector:   dcuSelector,
+		catalog:       catalog,
 	}
-	return &HCU{log: logger, labelSelector: labelSelector}
 }
 
 func (h *HCU) GetNodeDevicePluginLabels() (labels.Selector, error) {
@@ -34,10 +44,16 @@ func (h *HCU) GetProvider() string {
 }
 
 func (h *HCU) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
-	encoded, ok := node.Annotations[HCURegisterAnnos]
+	var snapshot *devicecatalog.Snapshot
+	if h.catalog != nil {
+		snapshot = h.catalog.Snapshot()
+	}
+	dcuContends := dcuSelectorContends(h.dcuSelector, node)
+	annoKey, idPrefix, ok := resolveHCURegistration(node, snapshot, true, dcuContends)
 	if !ok {
 		return []*util.DeviceInfo{}, nil
 	}
+	encoded := node.Annotations[annoKey]
 	devices, err := util.DecodeNodeDevices(encoded, h.log)
 	if err != nil {
 		return nil, err
@@ -46,19 +62,24 @@ func (h *HCU) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 	for _, device := range devices {
 		// As for DCU, the registered hami-core is a format default.
 		device.Mode = ""
-		// The plugin prefixes the physical serial with HCU- in both Node and
+		// The plugin prefixes the physical serial with <PREFIX>- in both Node and
 		// Pod annotations. hcu-exporter exposes that same serial as device_id;
-		// unlike legacy DCU, this is not a node-local minor number.
-		serial, ok := strings.CutPrefix(device.ID, "HCU-")
+		// canonical allocation joins use HCU-<serial> while preserving the raw
+		// registration ID when resourcePrefix differs from hcu.
+		rawID := device.ID
+		serial, ok := strings.CutPrefix(rawID, idPrefix)
 		if !ok || serial == "" {
-			// The plugin registers "HCU-" + serial even when the serial read
+			// The plugin registers "<PREFIX>-" + serial even when the serial read
 			// fails. Such a device cannot be joined to telemetry or told apart
 			// from another failed read, so drop only that device.
 			h.log.Warnf("skip HCU device with invalid registration ID %q on node %s", device.ID, node.Name)
 			continue
 		}
-		device.AliasId = device.ID
 		device.ID = serial
+		device.AliasId = "HCU-" + serial
+		if rawID != device.AliasId {
+			device.RegistrationID = rawID
+		}
 		valid = append(valid, device)
 	}
 	return valid, nil

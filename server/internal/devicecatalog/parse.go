@@ -3,6 +3,7 @@ package devicecatalog
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"gopkg.in/yaml.v2"
 )
@@ -58,6 +59,7 @@ type Parsed struct {
 	ResourceMeta    map[string]ResourceMeta
 	ResourceVendors map[string]string
 	HamiVnpuCore    bool
+	HygonPrefix     string
 	Cambricon       *CambriconConfig
 	Ascend          map[string]AscendModel
 	Issues          []string
@@ -70,9 +72,16 @@ func Parse(data []byte) (Parsed, error) {
 	var document struct {
 		Mthreads *DeviceResourceNames `yaml:"mthreads"`
 		Nvidia   *DeviceResourceNames `yaml:"nvidia"`
-		Hygon    *DeviceResourceNames `yaml:"hygon"`
-		HCU      *DeviceResourceNames `yaml:"hcu"`
-		Metax    *struct {
+		Hygon    *struct {
+			ResourcePrefix   string `yaml:"resourcePrefix"`
+			Count            string `yaml:"resourceCountName"`
+			Memory           string `yaml:"resourceMemoryName"`
+			Compute          string `yaml:"resourceCoreName"`
+			MemoryPercentage string `yaml:"resourceMemoryPercentageName"`
+			MemoryFactor     int32  `yaml:"memoryFactor"`
+		} `yaml:"hygon"`
+		HCU   *DeviceResourceNames `yaml:"hcu"`
+		Metax *struct {
 			Count    string `yaml:"resourceCountName"`
 			VCount   string `yaml:"resourceVCountName"`
 			VMemory  string `yaml:"resourceVMemoryName"`
@@ -155,13 +164,32 @@ func Parse(data []byte) (Parsed, error) {
 		names *DeviceResourceNames
 	}{
 		{"NVIDIA", document.Nvidia},
-		{"DCU", document.Hygon},
 		{"HCU", document.HCU},
 		{"Mthreads", document.Mthreads},
 	} {
 		if provider.names != nil {
 			addProvider(provider.kind, *provider.names)
 		}
+	}
+	if h := document.Hygon; h != nil {
+		names := DeviceResourceNames{
+			Count:            h.Count,
+			Memory:           h.Memory,
+			Compute:          h.Compute,
+			MemoryPercentage: h.MemoryPercentage,
+			MemoryFactor:     h.MemoryFactor,
+		}
+		if prefix := strings.TrimSpace(h.ResourcePrefix); prefix != "" {
+			if !validHygonResourcePrefix(prefix) {
+				parsed.Issues = append(parsed.Issues, fmt.Sprintf("hygon resourcePrefix %q must match ^[a-z0-9]+$ and contain \"cu\"", prefix))
+			} else {
+				parsed.HygonPrefix = prefix
+				names.Count = resolveHygonResourceName(names.Count, "hygon.com/"+prefix+"num", "hygon.com/hcunum")
+				names.Memory = resolveHygonResourceName(names.Memory, "hygon.com/"+prefix+"mem", "hygon.com/hcumem")
+				names.Compute = resolveHygonResourceName(names.Compute, "hygon.com/"+prefix+"cores", "hygon.com/hcucores")
+			}
+		}
+		addProvider("DCU", names)
 	}
 	if document.Metax != nil {
 		for _, provider := range []struct {
@@ -231,6 +259,14 @@ func Parse(data []byte) (Parsed, error) {
 		addResource(model.ResourceMemoryName, model.resourceMeta("memory"))
 	}
 	return parsed, nil
+}
+
+func resolveHygonResourceName(configured, derived, legacyDefault string) string {
+	name := strings.TrimSpace(configured)
+	if name == "" || (name == legacyDefault && derived != legacyDefault) {
+		return derived
+	}
+	return name
 }
 
 // These HAMi config fields name accelerator resources but do not identify

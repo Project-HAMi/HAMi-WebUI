@@ -72,14 +72,13 @@ func (d inventoryDialect) ExtractNode(node *corev1.Node, catalog *devicecatalog.
 	if !selected || node == nil {
 		return provider.NodeInventory{}
 	}
-	present := false
+	var registrationKeys []string
 	for key := range node.Annotations {
 		if d.OwnsRegistrationAnnotation(key, catalog) {
-			present = true
-			break
+			registrationKeys = append(registrationKeys, key)
 		}
 	}
-	if !present {
+	if len(registrationKeys) == 0 {
 		return provider.NodeInventory{}
 	}
 	source := &viewv1.SourceState{Source: "hami_registration:" + AscendDevice, State: resourceview.Known}
@@ -122,7 +121,8 @@ func (d inventoryDialect) ExtractNode(node *corev1.Node, catalog *devicecatalog.
 		devices = append(devices, dev)
 	}
 	return provider.NodeInventory{
-		Devices: devices,
-		Sources: []*viewv1.SourceState{source},
+		Devices:          devices,
+		Sources:          []*viewv1.SourceState{source},
+		RegistrationKeys: registrationKeys,
 	}
 }

@@ -207,6 +207,12 @@ func (e *DecodeError) Unwrap() error { return e.Err }
 // DecodePodDevices skips Ascend, which the ascend provider decodes against the device configuration.
 // A device type that fails to decode is left out and reported, so the pod's other allocations still count.
 func DecodePodDevices(pod *corev1.Pod, log *log.Helper) (PodDevices, []*DecodeError) {
+	return DecodePodDevicesExcluding(pod, log, nil)
+}
+
+// DecodePodDevicesExcluding decodes supported Pod allocation annotations while
+// skipping device types handled by catalog-aware provider decoders.
+func DecodePodDevicesExcluding(pod *corev1.Pod, log *log.Helper, exclude map[string]bool) (PodDevices, []*DecodeError) {
 	checklist := supportDevicesForPod(pod.Annotations)
 	annos := pod.Annotations
 	if len(annos) == 0 {
@@ -216,6 +222,9 @@ func DecodePodDevices(pod *corev1.Pod, log *log.Helper) (PodDevices, []*DecodeEr
 	var failures []*DecodeError
 	deviceTypes := make([]string, 0, len(checklist))
 	for devType := range checklist {
+		if exclude[devType] {
+			continue
+		}
 		deviceTypes = append(deviceTypes, devType)
 	}
 	sort.Strings(deviceTypes)

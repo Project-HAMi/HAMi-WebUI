@@ -1,6 +1,7 @@
 package data
 
 import (
+	"context"
 	"fmt"
 
 	"google.golang.org/protobuf/proto"
@@ -11,6 +12,7 @@ import (
 	viewv1 "vgpu/api/observability/v1"
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/podfacts"
+	"vgpu/internal/provider/hygon"
 	"vgpu/internal/resourceview"
 )
 
@@ -70,12 +72,34 @@ func (r *podRepo) onFactsNode(obj interface{}) {
 	if !ok || node == nil {
 		return
 	}
+	nodeGen := r.recordNodeEvent(node.Name)
 	pods, err := r.podIndexer.ByIndex(factsNodeIndex, node.Name)
 	if err != nil {
 		return
 	}
+	var currHygonPrefix string
+	if r.factsCatalog != nil {
+		currHygonPrefix = r.factsCatalog.Snapshot().HygonResourcePrefix()
+	}
+	var cachedNode *corev1.Node
+	if r.nodeLister != nil {
+		cachedNode, _ = r.nodeLister.Get(node.Name)
+	}
+	var ctx context.Context
+	if r.data != nil {
+		ctx = r.data.context()
+	}
 	for _, pod := range pods {
 		r.onFactsPod(pod)
+		if p, ok := pod.(*corev1.Pod); ok && hygon.HasAnyAllocationAnnotation(p, currHygonPrefix) {
+			podNode := cachedNode
+			podNodeGen := nodeGen
+			if target := assignedNodeName(p); target != node.Name {
+				podNode = r.cachedAssignedNode(p)
+				podNodeGen = r.nodeGeneration(target)
+			}
+			r.syncPodInfo(ctx, p, podNode, true, podNodeGen)
+		}
 	}
 }
 func (r *podRepo) onFactsDelete(obj interface{}) {
