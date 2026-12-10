@@ -14,17 +14,11 @@ import (
 
 func (r *podRepo) hamiFactEvidence(pod *corev1.Pod, node *corev1.Node, catalog *devicecatalog.Snapshot) (podfacts.Evidence, podfacts.Options) {
 	result := podfacts.Evidence{}
-	options := podfacts.Options{}
-	for name := range r.schedulingResourceNames {
-		options.ResourceNames = append(options.ResourceNames, name)
-	}
-	if catalog.Loaded() {
-		for _, names := range catalog.ResourceNames {
-			for _, name := range []string{names.Count, names.Memory, names.Compute} {
-				if name != "" {
-					options.ResourceNames = append(options.ResourceNames, corev1.ResourceName(name))
-				}
-			}
+	options := podfacts.Options{Catalog: catalog}
+	if len(r.schedulingResourceNames) > 0 {
+		options.ResourceNames = make([]corev1.ResourceName, 0, len(r.schedulingResourceNames))
+		for name := range r.schedulingResourceNames {
+			options.ResourceNames = append(options.ResourceNames, name)
 		}
 	}
 	containerNames := make([]string, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers))

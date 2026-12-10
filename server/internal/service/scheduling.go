@@ -23,6 +23,7 @@ func (s *SchedulingService) GetSchedulingPod(ctx context.Context, req *pb.GetSch
 	result := &pb.SchedulingPodReply{
 		Pod: schedulingPodReply(detail.Pod), Events: []*pb.SchedulingEvent{}, EventStatus: detail.Events.Status,
 		EventsIncomplete: detail.Events.Incomplete, EventsFetchedAt: schedulingTime(detail.Events.FetchedAt),
+		NodeLock: schedulingNodeLockReply(detail.NodeLock), TargetNodeUid: detail.TargetNodeUID,
 	}
 	for _, event := range detail.Events.Items {
 		result.Events = append(result.Events, &pb.SchedulingEvent{
@@ -41,13 +42,51 @@ func schedulingTime(value time.Time) string {
 	return value.Format(time.RFC3339)
 }
 
+func schedulingNodeLockReply(lock *biz.SchedulingNodeLock) *pb.SchedulingNodeLock {
+	if lock == nil {
+		return nil
+	}
+	return &pb.SchedulingNodeLock{
+		NodeName:        lock.NodeName,
+		NodeUid:         lock.NodeUID,
+		RawValue:        lock.RawValue,
+		LockedAt:        schedulingTime(lock.LockedAt),
+		HolderNamespace: lock.HolderNamespace,
+		HolderPodName:   lock.HolderPodName,
+		HolderStatus:    lock.HolderStatus,
+		IsSelfPod:       lock.IsSelfPod,
+	}
+}
+
 func schedulingPodReply(pod *biz.SchedulingPod) *pb.SchedulingPod {
+	diagStage := pod.DiagnosticStage
+	if diagStage == "" {
+		diagStage = biz.ResolveDiagnosticStage(pod)
+	}
+	failureCode := pod.FailureCode
+	if failureCode == "" {
+		failureCode = biz.ClassifySchedulingFailureCode(diagStage, pod.BindFailureMessage)
+	}
 	result := &pb.SchedulingPod{
 		Name: pod.Name, Namespace: pod.Namespace, Uid: pod.UID, CreatedAt: schedulingTime(pod.CreatedAt),
 		SchedulerName: pod.SchedulerName, NodeName: pod.NodeName, Stage: pod.Stage,
-		ReasonCodes: pod.ReasonCodes, ReasonSource: pod.ReasonSource, Gates: pod.Gates,
-		Preallocated: pod.Preallocated, AllocatedContainers: pod.AllocatedContainers,
+		DiagnosticStage: diagStage, FailureCode: failureCode,
+		ReasonCodes: pod.ReasonCodes, ReasonSource: pod.ReasonSource, TotalNodes: pod.TotalNodes,
+		HasUnrecognizedClauses: pod.HasUnrecognizedClauses, Gates: pod.Gates,
+		Preallocated: pod.Preallocated, PreallocatedNode: pod.PreallocatedNode, BindPhase: pod.BindPhase,
+		LastFeedbackAt: schedulingTime(pod.LastFeedbackAt), BindFailureAt: schedulingTime(pod.BindFailureAt),
+		BindFailureMessage: pod.BindFailureMessage,
+		AllocatedContainers: pod.AllocatedContainers,
 		Requests: []*pb.SchedulingContainerRequest{}, Constraints: []*pb.SchedulingConstraint{},
+		ReasonBreakdown: []*pb.SchedulingReasonBreakdown{},
+	}
+	for _, entry := range pod.ReasonBreakdown {
+		result.ReasonBreakdown = append(result.ReasonBreakdown, &pb.SchedulingReasonBreakdown{
+			Code: entry.Code, Source: entry.Source, NodeCount: entry.NodeCount,
+			CardNumerator: entry.CardNumerator, CardDenominator: entry.CardDenominator,
+			ResourceName: entry.ResourceName, Background: entry.Background, RawClause: entry.RawClause,
+			ClauseGroup: entry.ClauseGroup,
+		})
 	}
 	if condition := pod.Condition; condition != nil {
 		result.Condition = &pb.SchedulingCondition{Status: condition.Status, Reason: condition.Reason,
@@ -61,7 +100,7 @@ func schedulingPodReply(pod *biz.SchedulingPod) *pb.SchedulingPod {
 		result.Requests = append(result.Requests, item)
 	}
 	for _, constraint := range pod.Constraints {
-		result.Constraints = append(result.Constraints, &pb.SchedulingConstraint{Name: constraint.Name, Value: constraint.Value})
+		result.Constraints = append(result.Constraints, &pb.SchedulingConstraint{Name: constraint.Name, Value: constraint.Value, Kind: constraint.Kind})
 	}
 	return result
 }

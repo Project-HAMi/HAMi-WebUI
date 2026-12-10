@@ -73,7 +73,17 @@
         "gates": [],
         "constraints": [],
         "preallocated": false,
-        "allocatedContainers": []
+        "allocatedContainers": [],
+        "totalNodes": 0,
+        "reasonBreakdown": [],
+        "hasUnrecognizedClauses": false,
+        "preallocatedNode": "",
+        "bindPhase": "",
+        "lastFeedbackAt": "",
+        "bindFailureAt": "",
+        "bindFailureMessage": "",
+        "diagnosticStage": "waiting",
+        "failureCode": ""
       }
     },
     {
@@ -187,5 +197,6 @@
   "clusterCapacity": {
     "memoryMib": "81920",
     "computeCores": 100
-  }
+  },
+  "pendingMatchingGroups": 1
 }

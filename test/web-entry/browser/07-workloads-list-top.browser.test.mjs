@@ -6,6 +6,7 @@ import { createBrowserSuite } from './support/harness.mjs'
 import {
   makeContainer,
   makeContainerRecord,
+  makePhysicalInventory,
   makePod,
   makeWorkloadDetail,
   makeWorkloadListResponse,
@@ -421,7 +422,7 @@ test('one workload table combines pending requests and allocations with shared f
       await waitUntil(() => detailRequests === 1)
       firstDetail.release()
       await dialog.getByText('Event access is not permitted. The Pod scheduling condition is still available.', { exact: true }).waitFor()
-      const recordsSummary = dialog.locator('summary').filter({ hasText: 'Original scheduling records' })
+      const recordsSummary = dialog.locator('summary').filter({ hasText: 'Scheduling records' })
       await recordsSummary.click()
       await dialog.getByRole('button', { name: 'Condition transition time', exact: true }).focus()
       await page.locator('.t-tooltip .t-popup__content').filter({ hasText: 'changed status' }).last().waitFor({ state: 'visible' })
@@ -436,7 +437,7 @@ test('one workload table combines pending requests and allocations with shared f
       await dialog.getByRole('link', { name: 'View workload details for main', exact: true }).waitFor()
       await table.getByRole('link', { name: 'pending-00 / main', exact: true }).waitFor()
       assert.equal(await pendingEntry.count(), 0, 'Bound refresh must replace the pending diagnosis button in the table')
-      await dialog.locator('summary').filter({ hasText: 'Original scheduling records' }).click()
+      await dialog.locator('summary').filter({ hasText: 'Scheduling records' }).click()
       await dialog.getByText('Historical CardInsufficientMemory <b>literal evidence</b>', { exact: true }).waitFor()
       assert.equal(await dialog.locator('pre b').count(), 0, 'Original messages must remain plain text')
 
@@ -530,7 +531,7 @@ test('scheduling loading preserves its snapshot and refresh record position', { 
       const records = dialog.locator('.scheduling-records')
       await waitUntil(() => requested === 1)
       await dialog.locator('.sd-status-line').waitFor()
-      assert.ok((await dialog.locator('.scheduling-summary').innerText()).includes('hami-scheduler'))
+      assert.ok((await dialog.innerText()).includes('hami-scheduler'))
       gate.release()
       const refresh = dialog.locator('.sd-header button[aria-busy]')
       await waitUntil(async() => (await refresh.getAttribute('aria-busy')) === 'false')
@@ -641,7 +642,7 @@ test('pending scheduling drawer stays open on 200 and view toggle failure clears
         pod: {
           uid: 'pod-pend', name: 'pending-train-0', namespace: 'training', stage: 'waiting', schedulerName: 'hami-scheduler',
           reasonCodes: ['GPULinkNotFit'], reasonSource: 'hami',
-          constraints: [{ name: 'amd.com/link-bind', value: 'true' }],
+          constraints: [{ name: 'amd.com/link-bind', value: 'true', kind: 'linkBind' }],
           condition: { status: 'False', reason: 'Unschedulable', message: '0/1 nodes are available: 1 1/4 GPULinkNotFit.' },
         },
         eventStatus: 'empty', events: [], eventsIncomplete: false,
@@ -943,4 +944,421 @@ test('WorkloadTop donut keeps namespace labels legible, passes canvas outer-radi
     assert.equal(compMetrics.rows.find((row) => row.text === 'lab-team-a')?.nsClipped, false, JSON.stringify(compMetrics))
     assert.equal(compMetrics.rows.find((row) => row.text === 'lab-team-b')?.nsClipped, false, JSON.stringify(compMetrics))
   })
+})
+
+test('scheduling diagnostics exposes mixed-group pending trigger, fragmentation ratio, collapsed noise, and bind-failed auto-expanded records', { timeout: 60_000 }, async() => {
+  const target = await suite.getTarget()
+  const fragScheduling = {
+    name: 'mixed-train-pend-0',
+    namespace: 'ml',
+    uid: 'pod-mixed-pend',
+    createdAt: '2026-12-07T09:00:00Z',
+    schedulerName: 'hami-scheduler',
+    stage: 'waiting',
+    reasonCodes: ['CardInsufficientMemory', 'AllocatedCardsInsufficientRequest', 'NodeUnregistered'],
+    reasonSource: 'hami',
+    totalNodes: 50,
+    reasonBreakdown: [
+      { code: 'NodeUnregistered', source: 'hami', nodeCount: 48, background: true },
+      { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 2, cardNumerator: 1, cardDenominator: 8, clauseGroup: 1, background: false },
+      { code: 'CardInsufficientMemory', source: 'hami', nodeCount: 2, cardNumerator: 7, cardDenominator: 8, clauseGroup: 1, background: false },
+    ],
+    requests: [{
+      container: 'trainer',
+      containerKind: 'regular',
+      resources: [
+        { name: 'nvidia.com/gpu', value: '2', kind: 'count', vendor: 'NVIDIA' },
+        { name: 'nvidia.com/gpumem', value: '24576', unit: 'MiB', kind: 'memory', vendor: 'NVIDIA' },
+      ],
+    }],
+  }
+  const bindFailScheduling = {
+    name: 'bind-stuck-0',
+    namespace: 'ml',
+    uid: 'pod-bind-stuck',
+    createdAt: '2026-12-07T09:10:00Z',
+    schedulerName: 'hami-scheduler',
+    stage: 'waiting',
+    diagnosticStage: 'preallocated',
+    failureCode: '',
+    preallocated: true,
+    preallocatedNode: 'gpu-02',
+    bindPhase: 'allocating',
+    reasonCodes: ['UnknownSchedulingReason'],
+    reasonSource: 'unknown',
+    requests: [{
+      container: 'worker',
+      containerKind: 'regular',
+      resources: [{ name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' }],
+    }],
+  }
+
+  for (const { locale, pendingTab, pendingBadge, fragMatched, bgPattern, bindStage, nextStepText } of [
+    { locale: 'en-US', pendingTab: 'Pending 2', pendingBadge: '3 Pods pending', fragMatched: /matched only 1 of 8 cards.*other 7/i, bgPattern: /48 other non-candidate/i, bindStage: 'Binding failed', nextStepText: /View node capacity/ },
+    { locale: 'zh-CN', pendingTab: '待调度 2', pendingBadge: '3 个 Pod 待调度', fragMatched: /每台仅 1 张卡满足条件（其余 7 张/, bgPattern: /另有 48 台未纳入候选/, bindStage: '绑定失败', nextStepText: /查看节点容量/ },
+  ]) {
+    await suite.withPage({ locale, viewport: { width: 1440, height: 1000 } }, async(page) => {
+      const requestedUIDs = []
+      let bindFetchCount = 0
+      await page.route(workloadGroupListPattern, (route) => route.fulfill({
+        json: {
+          ...makeWorkloadListResponse([
+            {
+              ...workloadGroupFixture({ uid: 'dep-mixed', name: 'mixed-train', namespace: 'ml', status: 'degraded', memoryMib: '8192', computeCores: 20 }),
+              pods: 4, readyPods: 0, pendingPods: 3, abnormalPods: 1,
+              representativePodUid: 'pod-mixed-crash',
+              representativeContainer: 'trainer',
+              statusDetail: { containerState: 'Waiting', reason: 'CrashLoopBackOff', restartCount: 4 },
+              scheduling: fragScheduling,
+            },
+            {
+              ...workloadGroupFixture({ uid: 'pod-bind-stuck', name: 'bind-stuck-0', namespace: 'ml', kind: 'Pod', status: 'pending', memoryMib: '0', computeCores: 0 }),
+              pods: 1, readyPods: 0, pendingPods: 1, abnormalPods: 0,
+              allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+              scheduling: bindFailScheduling,
+            },
+          ], {
+            statusCounts: { all: 2, abnormal: 1, pending: 1, waiting: 0, success: 0, closed: 0 },
+          }),
+          pendingMatchingGroups: 2,
+        },
+      }))
+
+      await page.route('**/api/v1/scheduling/pods/*/*?*', (route) => {
+        const url = new URL(route.request().url())
+        const uid = url.searchParams.get('uid')
+        requestedUIDs.push(uid)
+        if (uid === 'pod-mixed-pend') {
+          return route.fulfill({
+            json: {
+              pod: {
+                ...fragScheduling,
+                lastFeedbackAt: '2026-12-07T09:20:00Z',
+                condition: { status: 'False', reason: 'Unschedulable', message: '0/50 nodes are available: 48 node unregistered, 2 1/8 AllocatedCardsInsufficientRequest, 7/8 CardInsufficientMemory.', transitionAt: '2026-12-07T09:01:00Z' },
+              },
+              events: [{ uid: 'ev-1', reason: 'FailedScheduling', type: 'Warning', source: 'hami-scheduler', message: '0/50 nodes are available: ...', lastObservedAt: '2026-12-07T09:20:00Z', count: 5 }],
+              eventStatus: 'available',
+              eventsFetchedAt: '2026-12-07T09:21:00Z',
+            },
+          })
+        }
+        bindFetchCount += 1
+        if (bindFetchCount === 1) {
+          return route.fulfill({
+            json: {
+              pod: {
+                ...bindFailScheduling,
+                diagnosticStage: 'preallocated',
+                failureCode: '',
+                lastFeedbackAt: '2026-12-07T09:11:00Z',
+              },
+              events: [],
+              eventStatus: 'empty',
+              eventsFetchedAt: '2026-12-07T09:11:05Z',
+              targetNodeUid: 'node-uid-gpu-02',
+            },
+          })
+        }
+        return route.fulfill({
+          json: {
+            pod: {
+              ...bindFailScheduling,
+              diagnosticStage: 'bind_failed',
+              failureCode: 'bind_failed',
+              lastFeedbackAt: '2026-12-07T09:22:00Z',
+              bindFailureAt: '2026-12-07T09:22:00Z',
+              bindFailureMessage: 'node gpu-02 lock conflict',
+              condition: { status: 'False', reason: 'Unschedulable', message: 'binding rejected: node gpu-02 lock conflict', transitionAt: '2026-12-07T09:11:00Z' },
+            },
+            events: [{ uid: 'ev-2', reason: 'BindingFailed', type: 'Warning', source: 'hami-scheduler', message: 'node gpu-02 lock conflict', lastObservedAt: '2026-12-07T09:22:00Z', count: 2 }],
+            eventStatus: 'available',
+            eventsFetchedAt: '2026-12-07T09:23:00Z',
+            targetNodeUid: 'node-uid-gpu-02',
+            nodeLock: {
+              nodeName: 'gpu-02',
+              nodeUid: 'node-uid-gpu-02',
+              rawValue: '2026-12-07T09:21:00Z,ml,holder-pod-1',
+              lockedAt: '2026-12-07T09:21:00Z',
+              holderNamespace: 'ml',
+              holderPodName: 'holder-pod-1',
+              holderStatus: 'present',
+              isSelfPod: false,
+            },
+          },
+        })
+      })
+
+      await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+      await page.locator('.workload-status-filter').getByRole('button', { name: pendingTab, exact: true }).waitFor()
+      // Single-Pod pending group shows the unified requested-resource pill, matching Container view.
+      const bindRow = page.locator('tbody tr').filter({ hasText: 'bind-stuck-0' })
+      await bindRow.locator('.task-gpu-cell--requested').waitFor()
+      const mixedRow = page.locator('tbody tr').filter({ hasText: 'mixed-train' })
+      assert.equal(await mixedRow.locator('.task-gpu-cell--requested').count(), 0)
+      assert.match(await mixedRow.locator('.task-gpu-cell').getAttribute('title'), /3 pending Pods not included|另有 3 个待调度 Pod 未计入/)
+      const mixedTrigger = page.locator('[data-testid="workload-group-pending-trigger"]', { hasText: pendingBadge })
+      await mixedTrigger.waitFor()
+      // Multi-pending group must NOT project one representative Pod's reason onto the whole group row.
+      assert.doesNotMatch((await mixedTrigger.innerText()).trim(), /1\/8|memory|显存/i)
+      assert.equal(requestedUIDs.length, 0, 'List view must not fetch scheduling detail/events before click')
+
+      await mixedTrigger.click()
+      const dialog = page.getByRole('dialog')
+      await dialog.locator('[data-testid="sd-reasons"]').waitFor()
+      assert.deepEqual(requestedUIDs, ['pod-mixed-pend'], 'Clicking mixed-group pending trigger must open exact pending Pod UID')
+      const scopeLine = dialog.locator('[data-testid="sd-group-scope"]')
+      await scopeLine.waitFor()
+      assert.match(await scopeLine.locator('a').getAttribute('href'), /\/workloads\/dep-mixed/)
+      assert.match(await dialog.locator('[data-testid="sd-reasons"]').innerText(), fragMatched)
+      assert.match(await dialog.locator('[data-testid="sd-evidence-line"]').innerText(), /24 GiB/)
+      assert.match(await dialog.locator('[data-testid="sd-next-step"]').innerText(), nextStepText)
+      assert.equal(await dialog.locator('[data-testid="sd-hint"]').count(), 0, 'Self-evident capacity fragmentation omits redundant hint prose')
+      await dialog.locator('[data-testid="sd-copy-summary"]').waitFor()
+      const bg = dialog.locator('[data-testid="sd-background-noise"]')
+      assert.match(await bg.locator('summary').innerText(), bgPattern)
+      assert.equal(await bg.evaluate((el) => el.open), false, 'Background noise must stay collapsed by default')
+      assert.equal(await dialog.locator('[data-testid="sd-constraints"]').evaluate((el) => el.open), false, 'Constraints stay collapsed by default on capacity failure')
+      assert.equal(await dialog.locator('[data-testid="sd-records"]').evaluate((el) => el.open), false, 'Known reason keeps raw records collapsed')
+      assert.ok((await dialog.locator('[data-testid="sd-last-feedback"] time').getAttribute('datetime')) === '2026-12-07T09:20:00Z')
+
+      await dialog.locator('.scheduling-close').click()
+      await page.locator('[data-testid="workload-group-pending-trigger"]', { hasText: /gpu-02/ }).click()
+      // Normal preallocated state without failure evidence must show waiting hint, never "bind failed".
+      await dialog.locator('[data-testid="sd-hint"]').waitFor()
+      const prebindHint = (await dialog.locator('[data-testid="sd-hint"]').innerText()).trim()
+      assert.doesNotMatch(prebindHint, /bind failed|绑定失败/i)
+      assert.match(prebindHint, /awaiting bind|等待绑定/i)
+      assert.equal(await dialog.locator('[data-testid="sd-records"]').evaluate((el) => el.open), false)
+
+      await dialog.getByRole('button', { name: locale === 'zh-CN' ? '刷新调度信息' : 'Refresh scheduling information' }).click()
+      await dialog.locator('[data-testid="sd-bind-failure"]').waitFor()
+      assert.equal((await dialog.locator('[data-testid="sd-stage"]').innerText()).trim(), bindStage)
+      assert.equal(await dialog.locator('[data-testid="sd-hint"]').count(), 1, 'Non-obvious bind failure retains a single concise hint')
+      assert.match(await dialog.locator('[data-testid="sd-hint"]').innerText(), /bind failed|绑定失败/i)
+      assert.match(await dialog.locator('[data-testid="sd-bind-failure"]').innerText(), /node gpu-02 lock conflict/)
+      const lockFold = dialog.locator('[data-testid="sd-node-lock"]')
+      await lockFold.waitFor()
+      assert.equal(await lockFold.evaluate((el) => el.open), false, 'Live node lock annotation starts collapsed separately from bind failure event')
+      await lockFold.locator('summary').click()
+      assert.match(await lockFold.innerText(), /ml\/holder-pod-1/)
+      assert.equal(await dialog.locator('[data-testid="sd-records"]').evaluate((el) => el.open), true, 'BindingFailed must auto-expand raw records')
+    })
+  }
+})
+
+test('scheduling drawer covers native NVIDIA, Pod transition to bound, allocation failure, forbidden events, and 390px bilingual layout', { timeout: 60_000 }, async() => {
+  const target = await suite.getTarget()
+  for (const { locale, nativeStage, boundText, allocStage, forbiddenMsg } of [
+    { locale: 'en-US', nativeStage: 'Kubernetes pre-filter', boundText: /Assigned to a node/, allocStage: 'Bound, device allocation failed', forbiddenMsg: /Event access is not permitted/ },
+    { locale: 'zh-CN', nativeStage: 'K8s 前置拦截', boundText: /已绑定节点/, allocStage: '已绑定，设备分配失败', forbiddenMsg: /没有读取事件的权限/ },
+  ]) {
+    await suite.withPage({ locale, viewport: { width: 390, height: 844 } }, async(page) => {
+      let nativeRefreshCount = 0
+      const nativeScheduling = {
+        name: 'native-gpu-0', namespace: 'ml', uid: 'pod-native-0',
+        createdAt: '2026-12-07T09:00:00Z', schedulerName: 'default-scheduler', stage: 'waiting',
+        reasonCodes: ['ExtendedResourceUnavailable'], reasonSource: 'kubernetes',
+        reasonBreakdown: [{ code: 'ExtendedResourceUnavailable', source: 'kubernetes', nodeCount: 2, resourceName: 'nvidia.com/gpu' }],
+        requests: [{
+          container: 'train',
+          containerKind: 'regular',
+          resources: [
+            { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+            { name: 'accelerators.example.com/shared-accelerator-80gb-low-latency-inference', value: '1', kind: 'raw' },
+          ],
+        }],
+      }
+      const allocFailScheduling = {
+        name: 'alloc-fail-0', namespace: 'ml', uid: 'pod-alloc-fail',
+        createdAt: '2026-12-07T09:05:00Z', schedulerName: 'hami-scheduler', stage: 'allocation_failed',
+        diagnosticStage: 'allocation_failed', failureCode: 'allocation_no_binding_pod',
+        nodeName: 'gpu-03', bindPhase: 'failed', reasonCodes: ['UnexpectedAdmissionError'], reasonSource: 'hami',
+        bindFailureAt: '2026-12-07T09:06:00Z', bindFailureMessage: 'no binding pod found on node gpu-03',
+        requests: [{ container: 'serve', containerKind: 'regular', resources: [
+          { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+          { name: 'nvidia.com/gpumem-percentage', value: '50', unit: '%', kind: 'memory_percentage', vendor: 'NVIDIA' },
+        ] }],
+      }
+
+      await page.route(workloadGroupListPattern, (route) => route.fulfill({
+        json: {
+          ...makeWorkloadListResponse([
+            {
+              ...workloadGroupFixture({ uid: 'pod-native-0', name: 'native-gpu-0', namespace: 'ml', kind: 'Pod', status: 'pending', memoryMib: '0', computeCores: 0 }),
+              pods: 1, readyPods: 0, pendingPods: 1, abnormalPods: 0,
+              allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+              scheduling: nativeScheduling,
+            },
+            {
+              ...workloadGroupFixture({ uid: 'pod-alloc-fail', name: 'alloc-fail-0', namespace: 'ml', kind: 'Pod', status: 'error', memoryMib: '0', computeCores: 0 }),
+              pods: 1, readyPods: 0, pendingPods: 0, abnormalPods: 1,
+              allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+              scheduling: allocFailScheduling,
+            },
+          ], { statusCounts: { all: 2, pending: 1, abnormal: 1, waiting: 0, success: 0, closed: 0 } }),
+          pendingMatchingGroups: 1,
+        },
+      }))
+
+      await page.route('**/api/v1/scheduling/pods/*/*?*', (route) => {
+        const uid = new URL(route.request().url()).searchParams.get('uid')
+        if (uid === 'pod-native-0') {
+          nativeRefreshCount += 1
+          if (nativeRefreshCount === 1) {
+            return route.fulfill({
+              json: {
+                pod: {
+                  ...nativeScheduling,
+                  condition: { status: 'False', reason: 'Unschedulable', message: '0/2 nodes are available: 2 Insufficient nvidia.com/gpu.', transitionAt: '2026-12-07T09:00:30Z' },
+                },
+                events: [],
+                eventStatus: 'forbidden',
+                eventsFetchedAt: '2026-12-07T09:10:00Z',
+              },
+            })
+          }
+          return route.fulfill({
+            json: {
+              pod: {
+                ...nativeScheduling,
+                stage: 'bound', diagnosticStage: 'bound', failureCode: '', nodeName: 'native-a100', bindPhase: 'success', allocatedContainers: ['train'],
+                condition: { status: 'True', reason: '', message: '', transitionAt: '2026-12-07T09:11:00Z' },
+              },
+              events: [{ uid: 'ev-bound', reason: 'Scheduled', type: 'Normal', source: 'default-scheduler', message: 'Successfully assigned ml/native-gpu-0 to native-a100', lastObservedAt: '2026-12-07T09:11:00Z', count: 1 }],
+              eventStatus: 'available',
+              eventsFetchedAt: '2026-12-07T09:11:05Z',
+              targetNodeUid: 'node-uid-native-a100',
+            },
+          })
+        }
+        return route.fulfill({
+          json: {
+            pod: {
+              ...allocFailScheduling,
+              lastFeedbackAt: '2026-12-07T09:06:00Z',
+              condition: { status: 'True', reason: '', message: '', transitionAt: '2026-12-07T09:05:30Z' },
+            },
+            events: [{ uid: 'ev-alloc-fail', reason: 'UnexpectedAdmissionError', type: 'Warning', source: 'kubelet', message: 'no binding pod found on node gpu-03', lastObservedAt: '2026-12-07T09:06:00Z', count: 1 }],
+            eventStatus: 'available',
+            eventsFetchedAt: '2026-12-07T09:07:00Z',
+            targetNodeUid: 'node-uid-gpu-03',
+          },
+        })
+      })
+
+      await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+      // Requested resource pills with long raw keys must stay single-line (never wrap segment 0).
+      const requestedPillHeight = await page.locator('.task-gpu-cell--requested').first().evaluate((el) => Math.round(el.getBoundingClientRect().height))
+      assert.ok(requestedPillHeight <= 36, `Expected single-line requested pill (<=36px), got ${requestedPillHeight}px`)
+      // 1. Native NVIDIA shortage with 403 events must NOT escalate to platform fault.
+      await page.locator('[data-testid="workload-group-pending-trigger"]').first().click()
+      const dialog = page.getByRole('dialog')
+      await dialog.locator('[data-testid="sd-stage"]').waitFor()
+      assert.equal((await dialog.locator('[data-testid="sd-stage"]').innerText()).trim(), nativeStage)
+      assert.doesNotMatch(await dialog.innerText(), /平台故障|Platform fault/i)
+      await dialog.getByText(forbiddenMsg).waitFor()
+      // Narrow 390px drawer (including expanded long custom resource keys) must not overflow horizontally.
+      await dialog.locator('[data-testid="sd-constraints"] summary').click()
+      const overflowPx = await dialog.locator('.scheduling-content').evaluate((el) => el.scrollWidth - el.clientWidth)
+      assert.ok(overflowPx <= 2, `Expected no horizontal overflow at 390px, got ${overflowPx}px`)
+
+      // 2. Same Pod transitions from pending -> bound on refresh, clearing old capacity warnings.
+      await dialog.getByRole('button', { name: locale === 'zh-CN' ? '刷新调度信息' : 'Refresh scheduling information' }).click()
+      await dialog.locator('[data-testid="sd-headline"]').filter({ hasText: boundText }).waitFor()
+      assert.equal(await dialog.locator('[data-testid="sd-reasons"]').count(), 0)
+
+      // 3. Device allocation failure on gpu-03 links to verified node and auto-expands records.
+      await dialog.locator('.scheduling-close').click()
+      await page.locator('[data-testid="workload-group-pending-trigger"]').nth(1).click()
+      await dialog.locator('[data-testid="sd-bind-failure"]').waitFor()
+      assert.equal((await dialog.locator('[data-testid="sd-stage"]').innerText()).trim(), allocStage)
+      assert.equal(await dialog.locator('[data-testid="sd-records"]').evaluate((el) => el.open), true)
+      assert.match(await dialog.locator('[data-testid="sd-next-link"]').getAttribute('href'), /\/nodes\/node-uid-gpu-03/)
+    })
+  }
+})
+
+test('partial GPU model constraint action navigates to accelerators keyword search and displays all matching A100 variants', { timeout: 60_000 }, async() => {
+  const target = await suite.getTarget()
+  for (const { locale, actionLabel, copyFailedText } of [
+    { locale: 'en-US', actionLabel: 'Search NVIDIA-A100', copyFailedText: 'Copy failed' },
+    { locale: 'zh-CN', actionLabel: '搜索 NVIDIA-A100', copyFailedText: '复制失败' },
+  ]) {
+    await suite.withPage({ locale, viewport: { width: 1280, height: 900 } }, async(page) => {
+      const pctScheduling = {
+        name: 'vllm-pct-0', namespace: 'inference', uid: 'pod-pct-model',
+        createdAt: '2026-12-07T09:05:00Z', schedulerName: 'hami-scheduler', stage: 'waiting',
+        reasonCodes: ['CardInsufficientMemory'], reasonSource: 'hami',
+        reasonBreakdown: [{ code: 'CardInsufficientMemory', source: 'hami', nodeCount: 2, cardNumerator: 8, cardDenominator: 8, clauseGroup: 1 }],
+        constraints: [{ name: 'nvidia.com/use-gputype', value: 'NVIDIA-A100', kind: 'useGpuType' }],
+        requests: [{
+          container: 'serve', containerKind: 'regular',
+          resources: [
+            { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+            { name: 'nvidia.com/gpumem-percentage', value: '50', unit: '%', kind: 'memory_percentage', vendor: 'NVIDIA' },
+          ],
+        }],
+      }
+      const node = { name: 'gpu-01', uid: 'node-uid-1', ready: true, schedulable: true, physicalDevices: 3 }
+      const devices = [
+        { node: 'gpu-01', provider: 'NVIDIA', deviceId: 'GPU-a100-80g', model: 'NVIDIA-A100-SXM4-80GB', healthy: true },
+        { node: 'gpu-01', provider: 'NVIDIA', deviceId: 'GPU-a100-40g', model: 'NVIDIA-A100-PCIE-40GB', healthy: true },
+        { node: 'gpu-01', provider: 'NVIDIA', deviceId: 'GPU-h100-80g', model: 'NVIDIA-H100-80GB', healthy: true },
+      ]
+
+      await page.route(workloadGroupListPattern, (route) => route.fulfill({
+        json: {
+          ...makeWorkloadListResponse([
+            {
+              ...workloadGroupFixture({ uid: 'pod-pct-model', name: 'vllm-pct-0', namespace: 'inference', kind: 'Pod', status: 'pending', memoryMib: '0', computeCores: 0 }),
+              pods: 1, readyPods: 0, pendingPods: 1, abnormalPods: 0,
+              allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+              scheduling: pctScheduling,
+            },
+          ], { statusCounts: { all: 1, pending: 1, abnormal: 0, waiting: 0, success: 0, closed: 0 } }),
+          pendingMatchingGroups: 1,
+        },
+      }))
+      await page.route('**/api/v1/scheduling/pods/*/*?*', (route) => route.fulfill({
+        json: {
+          pod: { ...pctScheduling, lastFeedbackAt: '2026-12-07T09:10:00Z' },
+          events: [], eventStatus: 'available', eventsFetchedAt: '2026-12-07T09:11:00Z',
+        },
+      }))
+      await page.route('**/api/v1/overview/inventory', (route) => route.fulfill({
+        json: makePhysicalInventory([node], devices),
+      }))
+      await page.route((url) => url.pathname.endsWith('/api/v1/devices'), (route) => route.fulfill({
+        json: {
+          list: devices.map((d) => ({
+            nodeName: node.name, nodeUid: node.uid, uuid: d.deviceId, type: d.model, vendor: d.provider, health: true,
+          })),
+        },
+      }))
+
+      await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+      await page.locator('[data-testid="workload-group-pending-trigger"]').first().click()
+      const dialog = page.getByRole('dialog')
+      const link = dialog.locator('[data-testid="sd-next-link"]')
+      await link.waitFor()
+      // Verify clipboard copy failure feedback stays visible outside the collapsed records fold.
+      assert.equal(await dialog.locator('[data-testid="sd-records"]').evaluate((el) => el.open), false)
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: () => Promise.reject(new DOMException('Denied', 'NotAllowedError')) },
+        })
+      })
+      await dialog.locator('[data-testid="sd-copy-summary"]').click()
+      const copyNotice = dialog.locator('[role="status"]', { hasText: copyFailedText })
+      await copyNotice.waitFor({ state: 'visible' })
+      assert.equal((await copyNotice.boundingBox()).height > 0, true)
+      assert.equal((await link.innerText()).trim(), actionLabel)
+      await link.click()
+      await page.waitForURL((url) => url.pathname === `${basePath}accelerators` && url.searchParams.get('q') === 'NVIDIA-A100' && !url.searchParams.has('type'))
+      await page.locator('tbody tr', { hasText: 'GPU-a100-80g' }).waitFor()
+      await page.locator('tbody tr', { hasText: 'GPU-a100-40g' }).waitFor()
+      assert.equal(await page.locator('tbody tr', { hasText: 'GPU-h100-80g' }).count(), 0, 'Unrelated H100 card must be filtered out')
+    })
+  }
 })

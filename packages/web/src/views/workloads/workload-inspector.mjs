@@ -295,17 +295,20 @@ export const buildActiveAlert = (target, { graph, pod, now = Date.now() } = {}, 
     }
     if (pendingPods.length) {
       const first = pendingPods[0];
+      const hasNonSummable = pendingPods.length > 1 && pendingPods.some((p) => p.requestNonSummable);
       const reqSummary = pendingPods.length === 1
         ? first
-        : {
-          ...pendingPods.reduce((acc, p) => ({
-            requestCount: acc.requestCount + p.requestCount,
-            requestMemoryMiB: acc.requestMemoryMiB + p.requestMemoryMiB,
-            requestCores: acc.requestCores + (p.requestCores || 0),
-            requestMemoryPercent: acc.requestMemoryPercent + (p.requestMemoryPercent || 0),
-          }), { requestCount: 0, requestMemoryMiB: 0, requestCores: 0, requestMemoryPercent: 0 }),
-          requestRaw: mergePodRawRequests(pendingPods),
-        };
+        : (hasNonSummable
+          ? null
+          : {
+            ...pendingPods.reduce((acc, p) => ({
+              requestCount: acc.requestCount + p.requestCount,
+              requestMemoryMiB: acc.requestMemoryMiB + p.requestMemoryMiB,
+              requestCores: acc.requestCores + (p.requestCores || 0),
+              requestMemoryPercent: acc.requestMemoryPercent + (p.requestMemoryPercent || 0),
+            }), { requestCount: 0, requestMemoryMiB: 0, requestCores: 0, requestMemoryPercent: 0 }),
+            requestRaw: mergePodRawRequests(pendingPods),
+          });
       const diagnosis = pendingPods.length === 1 && first.scheduling
         ? getSchedulingSummary(first.scheduling, t)
         : '';

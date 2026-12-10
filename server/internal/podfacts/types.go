@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	viewv1 "vgpu/api/observability/v1"
+	"vgpu/internal/devicecatalog"
 	"vgpu/internal/resourceview"
 )
 
@@ -137,4 +138,7 @@ type Issue struct {
 
 // Options accepts exact configured accelerator names in addition to the known
 // NVIDIA/AMD resource families. It never guesses by "gpu" suffix or vendor label.
-type Options struct{ ResourceNames []corev1.ResourceName }
+type Options struct {
+	ResourceNames []corev1.ResourceName
+	Catalog       *devicecatalog.Snapshot
+}

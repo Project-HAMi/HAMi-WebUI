@@ -157,18 +157,7 @@ func acceleratorResource(name string, catalog *devicecatalog.Snapshot, dialects 
 			return true
 		}
 	}
-	if !catalog.Loaded() {
-		return false
-	}
-	if catalog.NodeResourceNames[name] {
-		return true
-	}
-	for _, names := range catalog.ResourceNames {
-		if name == names.Count || name == names.Memory || name == names.Compute {
-			return true
-		}
-	}
-	return false
+	return catalog.HasResource(name)
 }
 func percentShare(q resourceview.Quantity) resourceview.Quantity {
 	q = q.DeepCopy()

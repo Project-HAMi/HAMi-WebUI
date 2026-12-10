@@ -78,11 +78,24 @@ type DeviceResourceNames struct {
 	Memory           string `yaml:"resourceMemoryName"`
 	Compute          string `yaml:"resourceCoreName"`
 	MemoryPercentage string `yaml:"resourceMemoryPercentageName"`
+	MemoryFactor     int32  `yaml:"memoryFactor"`
+}
+
+// ResourceMeta describes the semantic role, display unit, vendor, and optional
+// MiB scaling semantics of an explicitly configured accelerator extended resource.
+type ResourceMeta struct {
+	Kind              string // "count", "core", "memory", "memory_percentage"
+	Unit              string // "", "%", "MiB"
+	Vendor            string // canonical provider/vendor label
+	MemoryFactor      int32  // MiB per bare integer unit (<=1 means 1 MiB)
+	AllowQuantityUnit bool   // true when suffixed K8s quantities (e.g. 16Gi, 2048Mi) convert bytes->MiB
 }
 
 // Snapshot is an immutable view of the catalog.
 type Snapshot struct {
 	ResourceNames   map[string]DeviceResourceNames
+	ResourceMeta    map[string]ResourceMeta
+	ResourceVendors map[string]string
 	State           State
 	Reason          string
 	Ref             Ref
@@ -95,6 +108,20 @@ type Snapshot struct {
 
 	// NodeResourceNames contains node capacity keys for providers without a registration decoder.
 	NodeResourceNames map[string]bool
+
+	// Cached sorted slice of AllResourceNames built once per snapshot update for hot paths.
+	cachedResourceNames []string
+	// Parse indexes every configured key, including keys with raw display semantics.
+	completeResourceIndex bool
+}
+
+// LoadParsed installs a configuration returned by Parse before publishing the snapshot.
+func (s *Snapshot) LoadParsed(p Parsed) {
+	s.State, s.HamiVnpuCore, s.Ascend, s.Issues = StateLoaded, p.HamiVnpuCore, p.Ascend, p.Issues
+	s.ResourceNames, s.ResourceMeta, s.ResourceVendors = p.ResourceNames, p.ResourceMeta, p.ResourceVendors
+	s.Cambricon, s.NodeResourceNames = p.Cambricon, p.NodeResourceNames
+	s.completeResourceIndex = true
+	s.PrimeCache()
 }
 
 type Source interface {
@@ -139,6 +166,22 @@ func (s *Snapshot) AllResourceNames() []string {
 	if !s.Loaded() {
 		return nil
 	}
+	if s.cachedResourceNames != nil {
+		return s.cachedResourceNames
+	}
+	return s.computeAllResourceNames()
+}
+
+// PrimeCache precomputes immutable lookup caches on a loaded snapshot so hot
+// informer paths avoid rebuilding and sorting resource lists on every Pod event.
+func (s *Snapshot) PrimeCache() {
+	if !s.Loaded() {
+		return
+	}
+	s.cachedResourceNames = s.computeAllResourceNames()
+}
+
+func (s *Snapshot) computeAllResourceNames() []string {
 	seen := make(map[string]struct{})
 	add := func(name string) {
 		if name != "" {
@@ -172,6 +215,146 @@ func (s *Snapshot) AllResourceNames() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// VendorOfResource reports the vendor owning an explicitly configured resource key
+// in a loaded catalog snapshot, regardless of whether display units are structured.
+func (s *Snapshot) VendorOfResource(name string) string {
+	if !s.Loaded() || name == "" {
+		return ""
+	}
+	if vendor := s.ResourceVendors[name]; vendor != "" || s.completeResourceIndex {
+		return vendor
+	}
+	meta, _ := s.lookupProviderFields(name, true)
+	return meta.Vendor
+}
+
+// HasResource reports whether name is explicitly configured in a loaded catalog snapshot.
+func (s *Snapshot) HasResource(name string) bool {
+	if !s.Loaded() || name == "" {
+		return false
+	}
+	if _, ok := s.ResourceVendors[name]; ok || s.completeResourceIndex {
+		return ok
+	}
+	if _, ok := s.ResourceMeta[name]; ok || s.NodeResourceNames[name] {
+		return true
+	}
+	_, ok := s.lookupProviderFields(name, true)
+	return ok
+}
+
+// LookupResource resolves verified display metadata (kind, unit, vendor) for an
+// extended resource explicitly configured in a loaded catalog snapshot.
+// Resources whose upstream unit/factor or profile semantics differ from standard
+// card count / MiB / % return false so callers preserve exact keys and Kubernetes quantities.
+func (s *Snapshot) LookupResource(name string) (ResourceMeta, bool) {
+	if !s.Loaded() || name == "" {
+		return ResourceMeta{}, false
+	}
+	if meta, ok := s.ResourceMeta[name]; ok || s.completeResourceIndex {
+		return meta, ok
+	}
+	return s.lookupProviderFields(name, false)
+}
+
+// Hand-built snapshots may have only typed provider fields. For ownership,
+// the first matching field counts even when its display metadata is unknown.
+func (s *Snapshot) lookupProviderFields(name string, includeRaw bool) (ResourceMeta, bool) {
+	for kind, names := range s.ResourceNames {
+		if includeRaw && (name == names.Count || name == names.Memory || name == names.Compute || name == names.MemoryPercentage) {
+			return ResourceMeta{Vendor: canonicalCatalogVendor(kind)}, true
+		}
+		if meta, ok := matchDeviceResourceNames(kind, names, name); ok {
+			return meta, true
+		}
+	}
+	if meta, ok := s.Cambricon.resourceMeta(name); ok {
+		return meta, true
+	}
+	if word, role, ok := s.AscendResource(name); ok {
+		if !includeRaw && role == "memory" {
+			for _, model := range s.Ascend {
+				if model.ResourceMemoryName == name {
+					return model.resourceMeta(role), true
+				}
+			}
+		}
+		return s.Ascend[word].resourceMeta(role), true
+	}
+	return ResourceMeta{}, false
+}
+
+func (c *CambriconConfig) resourceMeta(name string) (ResourceMeta, bool) {
+	if c == nil || name == "" {
+		return ResourceMeta{}, false
+	}
+	names := DeviceResourceNames{Count: c.ResourceCountName, Compute: c.ResourceCoreName, Memory: c.ResourceMemoryName, MemoryFactor: 256}
+	return names.structuredMeta("MLU", name, false)
+}
+
+func (m AscendModel) resourceMeta(role string) ResourceMeta {
+	meta := ResourceMeta{Kind: role, Vendor: "Ascend"}
+	switch role {
+	case "core":
+		meta.Unit = "%"
+	case "memory":
+		meta.Unit = "MiB"
+		meta.MemoryFactor = normalizedMemoryFactor(m.MemoryFactor)
+	}
+	return meta
+}
+
+func normalizedMemoryFactor(factor int32) int32 {
+	if factor > 1 {
+		return factor
+	}
+	return 0
+}
+
+func matchDeviceResourceNames(kind string, names DeviceResourceNames, target string) (ResourceMeta, bool) {
+	// Select only roles backed by a known unit before matching names. Slice or
+	// profile keys still contribute ownership without a card/percent interpretation.
+	switch kind {
+	case "NVIDIA", "DCU", "HCU":
+	case "Metax-GPU":
+		names = DeviceResourceNames{Count: names.Count}
+	case "Metax-SGPU":
+		names.MemoryPercentage = ""
+		names.MemoryFactor = 1024 // Bare vmemory is GiB. Suffixed quantities are bytes.
+	case "Mthreads":
+		names.Compute, names.MemoryPercentage = "", "" // Devcore is 16 slices per card.
+		names.MemoryFactor = 512
+	default:
+		return ResourceMeta{}, false
+	}
+	return names.structuredMeta(canonicalCatalogVendor(kind), target, kind == "Metax-SGPU")
+}
+
+func (n DeviceResourceNames) structuredMeta(vendor, target string, allowQuantityUnit bool) (ResourceMeta, bool) {
+	switch target {
+	case "":
+		return ResourceMeta{}, false
+	case n.Count:
+		return ResourceMeta{Kind: "count", Vendor: vendor}, true
+	case n.Compute:
+		return ResourceMeta{Kind: "core", Unit: "%", Vendor: vendor}, true
+	case n.MemoryPercentage:
+		return ResourceMeta{Kind: "memory_percentage", Unit: "%", Vendor: vendor}, true
+	case n.Memory:
+		return ResourceMeta{Kind: "memory", Unit: "MiB", Vendor: vendor, MemoryFactor: normalizedMemoryFactor(n.MemoryFactor), AllowQuantityUnit: allowQuantityUnit}, true
+	}
+	return ResourceMeta{}, false
+}
+
+func canonicalCatalogVendor(kind string) string {
+	switch kind {
+	case "Metax-GPU", "Metax-SGPU":
+		return "Metax"
+	default:
+		return kind
+	}
 }
 
 func (m AscendModel) Template(name string) (AscendTemplate, bool) {

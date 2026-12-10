@@ -99,6 +99,9 @@ func (s *WorkloadService) ListWorkloadGroups(ctx context.Context, req *pb.ListWo
 		if groupMatchesScope(g, filters, false, false, false, false) {
 			reply.StatusCounts[workloadStatusAll]++
 			reply.StatusCounts[workloadFilterBucket(g.summary)]++
+			if groupMatchesStatus(g, workloadStatusPending) {
+				reply.PendingMatchingGroups++
+			}
 		}
 		if groupMatchesScope(g, filters, true, true, false, false) && g.namespace != "" {
 			reply.NamespaceCounts[g.namespace]++
@@ -619,6 +622,25 @@ func finalizeGroupSummary(g *workloadGroupAccum, filters groupFilters) *pb.Workl
 		summary.RepresentativeContainer = explain.summary.RepresentativeContainer
 		if explain.summary.Pending {
 			summary.Scheduling = explain.summary.Scheduling
+		} else if pendingCount == 0 && explain.summary.Scheduling != nil &&
+			(explain.summary.Scheduling.Stage == "allocation_failed" || explain.summary.Scheduling.BindPhase == "failed") {
+			summary.Scheduling = explain.summary.Scheduling
+		}
+	}
+	// Preserve a deterministic representative pending Pod even when abnormal or running
+	// members dominate the group status, so grouped views always expose a direct pending entry.
+	if pendingCount > 0 && summary.Scheduling == nil {
+		var bestPending *podBuildResult
+		for _, p := range g.effectivePods {
+			if !p.summary.Pending || p.summary.Scheduling == nil {
+				continue
+			}
+			if bestPending == nil || podSummaryLess(p.summary, bestPending.summary) {
+				bestPending = p
+			}
+		}
+		if bestPending != nil {
+			summary.Scheduling = bestPending.summary.Scheduling
 		}
 	}
 	if filters.deviceID != "" {
@@ -716,6 +738,9 @@ func isWorkloadFilterBucket(filter string) bool {
 func groupMatchesStatus(g *workloadGroupAccum, filter string) bool {
 	if filter == "" || filter == workloadStatusAll {
 		return true
+	}
+	if filter == workloadStatusPending {
+		return g.summary.GetPendingPods() > 0 || workloadFilterBucket(g.summary) == workloadStatusPending
 	}
 	if isWorkloadFilterBucket(filter) {
 		return workloadFilterBucket(g.summary) == filter

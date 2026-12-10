@@ -4,13 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	viewv1 "vgpu/api/observability/v1"
+	"vgpu/internal/devicecatalog"
 	"vgpu/internal/resourceview"
 )
 
@@ -151,15 +151,13 @@ func (f *Facts) consider(request Request) {
 	}
 }
 func recognizes(name corev1.ResourceName, options Options) bool {
+	if options.Catalog.HasResource(string(name)) {
+		return true
+	}
 	if slices.Contains(options.ResourceNames, name) {
 		return true
 	}
-	switch name {
-	case "nvidia.com/gpu", "nvidia.com/gpucores", "nvidia.com/gpumem", "nvidia.com/gpumem-percentage", "amd.com/gpu":
-		return true
-	}
-	value := string(name)
-	return (strings.HasPrefix(value, "nvidia.com/mig-") && len(value) > len("nvidia.com/mig-")) || (strings.HasPrefix(value, "amd.com/gpu-") && len(value) > len("amd.com/gpu-"))
+	return devicecatalog.IsBuiltinNativeAcceleratorResource(string(name))
 }
 func cloneState(s *viewv1.FieldState) *viewv1.FieldState {
 	if s == nil {

@@ -95,8 +95,9 @@
     <SchedulingDrawer
       :identity-pod="selectedSchedulingPod"
       :container-name="selectedSchedulingContainer"
+      :group-scope="selectedSchedulingGroup"
       :focus-return-target="tableWrap"
-      @close="selectedSchedulingPod = null"
+      @close="selectedSchedulingPod = null; selectedSchedulingGroup = null"
       @updated="onSchedulingUpdated"
     />
   </div>
@@ -141,13 +142,14 @@ import {
   resolveGroupDeviceNodeUid,
   workloadKindIcon,
 } from './workload-group-display.mjs';
-import { summarizeRequestForPill } from './workload-topology.mjs';
+import { summarizePodRequestsForPill, summarizeRequestForPill } from './workload-topology.mjs';
 
 const { t, locale } = useI18n();
 const tableWrap = ref(null);
 const summaryRefreshKey = ref(0);
 const selectedSchedulingPod = ref(null);
 const selectedSchedulingContainer = ref('');
+const selectedSchedulingGroup = ref(null);
 const viewMode = ref('groups');
 const isGroupView = computed(() => viewMode.value === 'groups');
 const filters = reactive({
@@ -281,6 +283,7 @@ const clearScopeFilters = () => {
   applyFilters();
 };
 const statusCounts = ref(null);
+const pendingMatchingGroups = ref(null);
 const statusTabOptions = computed(() => {
   const counts = statusCounts.value;
   return [
@@ -290,7 +293,9 @@ const statusTabOptions = computed(() => {
       ...(isGroupView.value ? [{ value: 'closed', label: t('task.statusCompleted') }] : []),
     ].map((option) => ({
       ...option,
-      count: counts ? counts[option.value] ?? 0 : undefined,
+      count: option.value === 'pending' && isGroupView.value && pendingMatchingGroups.value !== null
+        ? pendingMatchingGroups.value
+        : (counts ? counts[option.value] ?? 0 : undefined),
       tone: option.value === 'abnormal' ? 'danger' : undefined,
     })),
   ];
@@ -361,13 +366,13 @@ const baseColumns = computed(() => [
           </span>
           <span class="task-name-text-wrap vgpu-table-name-text-wrap">
             <span class="workload-identity">
-              {scheduling && resourceRequest ? (
+              {scheduling && (resourceRequest || scheduling.stage === 'allocation_failed' || scheduling.bindPhase === 'failed') ? (
                 <button
                   type="button"
                   class="workload-identity-primary vgpu-resource-link workload-identity-button"
                   aria-label={workloadName}
                   aria-haspopup="dialog"
-                  onClick={() => { selectedSchedulingContainer.value = name; selectedSchedulingPod.value = scheduling; }}
+                  onClick={() => { selectedSchedulingGroup.value = null; selectedSchedulingContainer.value = name; selectedSchedulingPod.value = scheduling; }}
                 >
                   {identityLabel}
                   {containerKindBadge}
@@ -398,7 +403,18 @@ const baseColumns = computed(() => [
   {
     title: t('task.status'),
     dataIndex: 'status',
-    render: (workload) => <WorkloadStatus workload={workload} />,
+    render: (workload) => (
+      <WorkloadStatus
+        workload={workload}
+        showInlinePendingReason
+        clickablePending
+        onOpenScheduling={(scheduling) => {
+          selectedSchedulingGroup.value = null;
+          selectedSchedulingContainer.value = workload.name || '';
+          selectedSchedulingPod.value = scheduling;
+        }}
+      />
+    ),
   },
   {
     title: t('task.resourceConfiguration'),
@@ -618,9 +634,19 @@ const groupColumns = computed(() => [
     key: 'group_status',
     title: t('task.status'),
     dataIndex: 'status',
-    render: (group) => {
-      return <WorkloadGroupStatus summary={group} />;
-    },
+    render: (group) => (
+      <WorkloadGroupStatus
+        summary={group}
+        clickablePending
+        onOpenScheduling={(pod) => {
+          selectedSchedulingContainer.value = '';
+          selectedSchedulingGroup.value = Number(group?.pendingPods || 0) > 1
+            ? { name: group?.owner?.name || pod?.name || '', pendingCount: Number(group.pendingPods), to: buildWorkloadGroupLocation(group) }
+            : null;
+          selectedSchedulingPod.value = pod;
+        }}
+      />
+    ),
   },
   {
     key: 'group_allocated',
@@ -628,12 +654,21 @@ const groupColumns = computed(() => [
     dataIndex: 'allocated',
     render: (group) => {
       const totals = getActiveAllocated(group, { deviceId: filters.deviceId });
-      if (!totals?.hasAllocation) return <span class="workload-group-muted">{t('task.group.noAllocation')}</span>;
+      if (!totals?.hasAllocation) {
+        if (!filters.deviceId && Number(group?.pods || 0) === 1 && group?.scheduling?.requests?.length) {
+          const req = summarizePodRequestsForPill(group.scheduling.requests);
+          if (req) {
+            return renderResourceSummaryPill(buildResourcePillData({ requested: true, ...req }, t));
+          }
+        }
+        return <span class="workload-group-muted">{t('task.group.noAllocation')}</span>;
+      }
       const pill = buildResourcePillData({
         requested: false,
         cardCount: totals.cardCount,
         compute: totals.coresKnown && totals.computeCores != null ? Number(totals.computeCores) : null,
         memoryMiB: totals.memoryMib,
+        pendingPods: !filters.deviceId ? Number(group?.pendingPods || 0) : 0,
       }, t);
       return renderResourceSummaryPill(pill);
     },
@@ -683,6 +718,7 @@ const resetTableForViewChange = () => {
   tableState.refreshError = false;
   pagination.total = 0;
   statusCounts.value = null;
+  pendingMatchingGroups.value = null;
   namespaceCounts.value = null;
   nodeCounts.value = null;
   deviceCounts.value = null;
@@ -758,6 +794,9 @@ const applyTablePageResult = async ({
   // Older backends omit status counts; the filter then shows labels only.
   const counts = result?.statusCounts;
   statusCounts.value = counts && typeof counts === 'object' && Object.values(counts).every(Number.isInteger) ? counts : null;
+  pendingMatchingGroups.value = includeNamespaceCounts && Number.isInteger(result?.pendingMatchingGroups) && result.pendingMatchingGroups >= 0
+    ? result.pendingMatchingGroups
+    : null;
   namespaceCounts.value = includeNamespaceCounts ? readOptionCounts(result?.namespaceCounts) : null;
   nodeCounts.value = readOptionCounts(result?.nodeCounts);
   deviceCounts.value = readOptionCounts(result?.deviceCounts);
@@ -862,12 +901,14 @@ const changePage = ({ current, pageSize }) => {
 };
 const onSchedulingUpdated = (pod) => {
   if (pod.nodeName || ['bound', 'terminating', 'finished'].includes(pod.stage)) {
-    if (tableData.value.some((item) => item.pending && item.podUid === pod.uid)) fetchTableData();
+    if (tableData.value.some((item) => (item.pending && item.podUid === pod.uid) || item.scheduling?.uid === pod.uid)) fetchTableData();
     return;
   }
-  tableData.value = tableData.value.map((item) => (
-    item.pending && item.podUid === pod.uid ? { ...item, scheduling: pod } : item
-  ));
+  tableData.value = tableData.value.map((item) => {
+    if (item.pending && item.podUid === pod.uid) return { ...item, scheduling: pod };
+    if (item.scheduling?.uid === pod.uid) return { ...item, scheduling: pod };
+    return item;
+  });
 };
 const { getTrimValue, applyFilters, refreshTable } = useTableFilters({
   fetchTableData,

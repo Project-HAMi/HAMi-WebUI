@@ -18,6 +18,7 @@ import (
 
 type resourcePoolDialect struct {
 	name     string
+	vendors  map[string]bool
 	exact    map[string]bool
 	prefixes []string
 }
@@ -25,7 +26,12 @@ type resourcePoolDialect struct {
 func (d resourcePoolDialect) Name() string        { return d.name }
 func (d resourcePoolDialect) SelectorKey() string { return "" }
 
-func (d resourcePoolDialect) OwnsResource(name string, _ *devicecatalog.Snapshot) bool {
+func (d resourcePoolDialect) OwnsResource(name string, catalog *devicecatalog.Snapshot) bool {
+	if catalog.Loaded() && len(d.vendors) > 0 {
+		if vendor := catalog.VendorOfResource(name); d.vendors[vendor] {
+			return true
+		}
+	}
 	if d.exact[name] {
 		return true
 	}
@@ -56,7 +62,8 @@ func DefaultInventoryDialects() []provider.InventoryDialect {
 		ascend.NewDialect(),
 		mlu.NewDialect(),
 		resourcePoolDialect{
-			name: "native-accelerator-pools",
+			name:    "native-accelerator-pools",
+			vendors: map[string]bool{"Mthreads": true, "AMD": true},
 			exact: map[string]bool{
 				"mthreads.com/gpu":         true,
 				"mthreads.com/vgpu":        true,

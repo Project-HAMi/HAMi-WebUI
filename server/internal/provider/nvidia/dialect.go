@@ -23,7 +23,13 @@ func NewInventoryDialect() provider.InventoryDialect {
 func (inventoryDialect) Name() string        { return NvidiaGPUDevice }
 func (inventoryDialect) SelectorKey() string { return NvidiaGPUDevice }
 
-func (inventoryDialect) OwnsResource(name string, _ *devicecatalog.Snapshot) bool {
+func (inventoryDialect) OwnsResource(name string, catalog *devicecatalog.Snapshot) bool {
+	if catalog.Loaded() {
+		names := catalog.ResourceNames[NvidiaGPUDevice]
+		if name != "" && (name == names.Count || name == names.Memory || name == names.Compute || name == names.MemoryPercentage) {
+			return true
+		}
+	}
 	return name == "nvidia.com/gpu" || name == "nvidia.com/gpu.shared" || strings.HasPrefix(name, "nvidia.com/mig-")
 }
 

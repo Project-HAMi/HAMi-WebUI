@@ -1,4 +1,4 @@
-import { formatSchedulingResource, getWorkloadRequestTotals } from './scheduling-display.mjs';
+import { canPairStructuredResources, formatSchedulingResource, getWorkloadRequestTotals } from './scheduling-display.mjs';
 
 export const GROUP_POD_LIMIT = 4;
 // Above this many members the middle column shows groups only.
@@ -305,8 +305,10 @@ const parseRawItem = (r) => {
 };
 
 const isCompatibleRawEntry = (a, b) => (
-  (a.kind === 'quantity' && b.kind === 'quantity')
-  || (a.kind === 'unit' && b.kind === 'unit' && a.unit === b.unit)
+  a.summable !== false && b.summable !== false && (
+    (a.kind === 'quantity' && b.kind === 'quantity')
+    || (a.kind === 'unit' && b.kind === 'unit' && a.unit === b.unit)
+  )
 );
 
 const formatCombinedRawDisplay = (a, b, base) => {
@@ -336,7 +338,9 @@ const extractContainerRequest = (request) => {
     };
   }
   const nonRaw = resources.filter((r) => r && r.kind !== 'raw');
-  const req = nonRaw.length ? getWorkloadRequestTotals({ resources: nonRaw }) : null;
+  const hasRaw = resources.some((r) => r?.kind === 'raw');
+  const pairable = canPairStructuredResources(resources);
+  const req = pairable && nonRaw.length ? getWorkloadRequestTotals({ resources: nonRaw }) : null;
   const count = Number(req?.count || 0);
   const memoryMiB = Number(req?.memoryMiB || 0);
   let cores = 0;
@@ -344,7 +348,7 @@ const extractContainerRequest = (request) => {
   if (req?.cores != null && req.cores >= 0) {
     cores = req.cores;
     hasCores = true;
-  } else {
+  } else if (pairable) {
     const perCardCore = readSinglePercent(nonRaw, 'core');
     if (perCardCore !== null) {
       cores = perCardCore;
@@ -352,15 +356,22 @@ const extractContainerRequest = (request) => {
     }
   }
   let memoryPercent = 0;
-  const perCardMemPct = readSinglePercent(nonRaw, 'memory_percentage');
-  if (perCardMemPct !== null) {
-    memoryPercent = count > 0 ? count * perCardMemPct : perCardMemPct;
+  if (pairable) {
+    const perCardMemPct = readSinglePercent(nonRaw, 'memory_percentage');
+    if (perCardMemPct !== null) {
+      memoryPercent = count > 0 ? count * perCardMemPct : perCardMemPct;
+    }
   }
+  // Degraded multi-vendor structured fields (which carry per-card memory/core values)
+  // and raw resources paired with a structured card count cannot be proved additive
+  // across containers or Pods, so keep them visible per container/Pod but non-summable.
+  const hasNonSummable = (!pairable && nonRaw.length > 0) || (pairable && count > 0 && hasRaw);
   const raw = [];
   const rawItems = [];
   for (const r of resources) {
-    if (r?.kind === 'raw' && r.name) {
+    if ((r?.kind === 'raw' || !pairable) && r?.name) {
       const item = parseRawItem(r);
+      if (hasNonSummable) item.summable = false;
       raw.push(item.display);
       rawItems.push(item);
     }
@@ -373,10 +384,11 @@ const extractContainerRequest = (request) => {
     requestMemoryPercent: memoryPercent,
     requestRaw: raw,
     rawItems,
+    hasNonSummable,
   };
 };
 
-// Summarize one container/pod GPU request into shared pill input dimensions.
+// Summarize one container GPU request into shared pill input dimensions.
 export function summarizeRequestForPill(request) {
   const ext = extractContainerRequest(request);
   return {
@@ -385,6 +397,121 @@ export function summarizeRequestForPill(request) {
     memoryMiB: ext.requestMemoryMiB > 0 ? ext.requestMemoryMiB : null,
     memoryPercent: ext.requestMemoryPercent > 0 ? ext.requestMemoryPercent : null,
     raw: ext.requestRaw,
+  };
+}
+
+// Compute effective Kubernetes Pod-level peak request across init, sidecar, and regular containers:
+// max(each init + preceding sidecars, sum(regular + all sidecars)).
+// Accepts either WorkloadPodSummary.containers ({ kind, request }) or SchedulingPod.requests ({ containerKind, resources }).
+export function aggregatePodContainerRequests(entries = []) {
+  let scCount = 0;
+  let scMemoryMiB = 0;
+  let scCores = 0;
+  let scMemoryPercent = 0;
+  const scRawMap = new Map();
+  let peakCount = 0;
+  let peakMemoryMiB = 0;
+  let peakCores = 0;
+  let peakMemoryPercent = 0;
+  let peakRawMap = new Map();
+  let appCount = 0;
+  let appMemoryMiB = 0;
+  let appCores = 0;
+  let appMemoryPercent = 0;
+  let requestHasCores = false;
+  const nonSummableContainers = [];
+  const appRawMap = new Map();
+
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const request = entry?.request || (Array.isArray(entry?.resources) ? entry : null);
+    if (!request) continue;
+    const kind = entry.containerKind || entry.kind || 'regular';
+    const extracted = extractContainerRequest(request);
+    if (extracted.hasCores) requestHasCores = true;
+    const summableRaw = extracted.rawItems.filter((item) => item.summable !== false);
+    const nonSummableRaw = extracted.rawItems.filter((item) => item.summable === false);
+    if (nonSummableRaw.length) {
+      nonSummableContainers.push({
+        container: String(entry.container || entry.containerName || entry.name || '').trim(),
+        items: nonSummableRaw,
+      });
+    }
+    if (kind === 'sidecar') {
+      scCount += extracted.requestCount;
+      scMemoryMiB += extracted.requestMemoryMiB;
+      scCores += extracted.requestCores;
+      scMemoryPercent += extracted.requestMemoryPercent;
+      addRawItems(scRawMap, summableRaw);
+      peakCount = Math.max(peakCount, scCount);
+      peakMemoryMiB = Math.max(peakMemoryMiB, scMemoryMiB);
+      peakCores = Math.max(peakCores, scCores);
+      peakMemoryPercent = Math.max(peakMemoryPercent, scMemoryPercent);
+      peakRawMap = maxRawMaps(peakRawMap, scRawMap);
+    } else if (kind === 'init') {
+      peakCount = Math.max(peakCount, scCount + extracted.requestCount);
+      peakMemoryMiB = Math.max(peakMemoryMiB, scMemoryMiB + extracted.requestMemoryMiB);
+      peakCores = Math.max(peakCores, scCores + extracted.requestCores);
+      peakMemoryPercent = Math.max(peakMemoryPercent, scMemoryPercent + extracted.requestMemoryPercent);
+      peakRawMap = maxRawMaps(peakRawMap, sumRawMaps(scRawMap, summableRaw));
+    } else {
+      appCount += extracted.requestCount;
+      appMemoryMiB += extracted.requestMemoryMiB;
+      appCores += extracted.requestCores;
+      appMemoryPercent += extracted.requestMemoryPercent;
+      addRawItems(appRawMap, summableRaw);
+    }
+  }
+
+  const steadyCount = scCount + appCount;
+  const steadyMemoryMiB = scMemoryMiB + appMemoryMiB;
+  const steadyCores = scCores + appCores;
+  const steadyMemoryPercent = scMemoryPercent + appMemoryPercent;
+  const steadyRawMap = sumRawMaps(scRawMap, appRawMap);
+
+  const requestCount = Math.max(peakCount, steadyCount);
+  const requestMemoryMiB = Math.max(peakMemoryMiB, steadyMemoryMiB);
+  const requestCores = Math.max(peakCores, steadyCores);
+  const requestMemoryPercent = Math.max(peakMemoryPercent, steadyMemoryPercent);
+  const summableRawItems = [...maxRawMaps(peakRawMap, steadyRawMap).values()].flat();
+  const qualifyContainer = nonSummableContainers.length > 1;
+  const nonSummableRawItems = nonSummableContainers.flatMap(({ container, items }) => items.map((item) => (
+    qualifyContainer && container
+      ? { ...item, display: `${container}: ${item.display}` }
+      : item
+  )));
+  const requestNonSummable = nonSummableContainers.length > 0;
+  const requestRawItems = [...summableRawItems, ...nonSummableRawItems];
+  const requestRaw = requestRawItems.map((item) => item.display);
+
+  return {
+    requestCount,
+    requestMemoryMiB,
+    requestCores,
+    requestHasCores,
+    requestMemoryPercent,
+    requestRawItems,
+    requestRaw,
+    requestNonSummable,
+  };
+}
+
+// Summarize a Pod's container request list into shared pill input dimensions, or null when empty.
+export function summarizePodRequestsForPill(requests = []) {
+  const list = Array.isArray(requests) ? requests : [];
+  if (!list.length) return null;
+  const agg = aggregatePodContainerRequests(list);
+  const hasAny = agg.requestCount > 0
+    || agg.requestHasCores
+    || agg.requestMemoryMiB > 0
+    || agg.requestMemoryPercent > 0
+    || agg.requestRaw.length > 0;
+  if (!hasAny) return null;
+  return {
+    cardCount: agg.requestCount > 0 ? agg.requestCount : null,
+    compute: agg.requestHasCores ? agg.requestCores : null,
+    memoryMiB: agg.requestMemoryMiB > 0 ? agg.requestMemoryMiB : null,
+    memoryPercent: agg.requestMemoryPercent > 0 ? agg.requestMemoryPercent : null,
+    raw: agg.requestRaw,
   };
 }
 
@@ -458,53 +585,18 @@ export function collectPods(rawPods = []) {
     const cardKeys = [];
     const seenCardKeys = new Set();
 
-    let scCount = 0;
-    let scMemoryMiB = 0;
-    let scCores = 0;
-    let scMemoryPercent = 0;
-    const scRawMap = new Map();
-    let peakCount = 0;
-    let peakMemoryMiB = 0;
-    let peakCores = 0;
-    let peakMemoryPercent = 0;
-    let peakRawMap = new Map();
-    let appCount = 0;
-    let appMemoryMiB = 0;
-    let appCores = 0;
-    let appMemoryPercent = 0;
-    let requestHasCores = false;
-    const appRawMap = new Map();
+    const {
+      requestCount,
+      requestMemoryMiB,
+      requestCores,
+      requestHasCores,
+      requestMemoryPercent,
+      requestRawItems,
+      requestRaw,
+      requestNonSummable,
+    } = aggregatePodContainerRequests(raw.pending ? containers : []);
 
     for (const container of containers) {
-      if (raw.pending && container.request) {
-        const extracted = extractContainerRequest(container.request);
-        if (extracted.hasCores) requestHasCores = true;
-        if (container.kind === 'sidecar') {
-          scCount += extracted.requestCount;
-          scMemoryMiB += extracted.requestMemoryMiB;
-          scCores += extracted.requestCores;
-          scMemoryPercent += extracted.requestMemoryPercent;
-          addRawItems(scRawMap, extracted.rawItems);
-          peakCount = Math.max(peakCount, scCount);
-          peakMemoryMiB = Math.max(peakMemoryMiB, scMemoryMiB);
-          peakCores = Math.max(peakCores, scCores);
-          peakMemoryPercent = Math.max(peakMemoryPercent, scMemoryPercent);
-          peakRawMap = maxRawMaps(peakRawMap, scRawMap);
-        } else if (container.kind === 'init') {
-          peakCount = Math.max(peakCount, scCount + extracted.requestCount);
-          peakMemoryMiB = Math.max(peakMemoryMiB, scMemoryMiB + extracted.requestMemoryMiB);
-          peakCores = Math.max(peakCores, scCores + extracted.requestCores);
-          peakMemoryPercent = Math.max(peakMemoryPercent, scMemoryPercent + extracted.requestMemoryPercent);
-          peakRawMap = maxRawMaps(peakRawMap, sumRawMaps(scRawMap, extracted.rawItems));
-        } else {
-          appCount += extracted.requestCount;
-          appMemoryMiB += extracted.requestMemoryMiB;
-          appCores += extracted.requestCores;
-          appMemoryPercent += extracted.requestMemoryPercent;
-          addRawItems(appRawMap, extracted.rawItems);
-        }
-      }
-
       if (raw.pending || container.allocationState !== 'allocated') continue;
       for (const device of Array.isArray(container.devices) ? container.devices : []) {
         if (!device?.id) continue;
@@ -515,19 +607,6 @@ export function collectPods(rawPods = []) {
         }
       }
     }
-
-    const steadyCount = scCount + appCount;
-    const steadyMemoryMiB = scMemoryMiB + appMemoryMiB;
-    const steadyCores = scCores + appCores;
-    const steadyMemoryPercent = scMemoryPercent + appMemoryPercent;
-    const steadyRawMap = sumRawMaps(scRawMap, appRawMap);
-
-    const requestCount = Math.max(peakCount, steadyCount);
-    const requestMemoryMiB = Math.max(peakMemoryMiB, steadyMemoryMiB);
-    const requestCores = Math.max(peakCores, steadyCores);
-    const requestMemoryPercent = Math.max(peakMemoryPercent, steadyMemoryPercent);
-    const requestRawItems = [...maxRawMaps(peakRawMap, steadyRawMap).values()].flat();
-    const requestRaw = requestRawItems.map((item) => item.display);
 
     const totalMemMiB = Number(allocated.memoryMib || 0);
     const coresKnown = allocated.coresKnown !== false && (!allocated.hasAllocation || allocated.computeCores != null);
@@ -578,6 +657,7 @@ export function collectPods(rawPods = []) {
       requestMemoryPercent,
       requestRawItems,
       requestRaw,
+      requestNonSummable,
       cardKeys,
       scheduling: raw.scheduling || null,
     });
@@ -586,8 +666,12 @@ export function collectPods(rawPods = []) {
 }
 
 export function mergePodRawRequests(pods = []) {
+  const list = Array.isArray(pods) ? pods : [];
+  if (list.length > 1 && list.some((pod) => pod?.requestNonSummable || (pod?.requestRawItems || []).some((item) => item?.summable === false))) {
+    return [];
+  }
   const merged = new Map();
-  for (const pod of Array.isArray(pods) ? pods : []) {
+  for (const pod of list) {
     if (Array.isArray(pod?.requestRawItems) && pod.requestRawItems.length) {
       addRawItems(merged, pod.requestRawItems);
     } else if (Array.isArray(pod?.requestRaw) && pod.requestRaw.length) {

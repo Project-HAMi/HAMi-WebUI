@@ -274,9 +274,7 @@ func (r *deviceCatalog) build(previous *devicecatalog.Snapshot) *devicecatalog.S
 				next.State, next.Reason = devicecatalog.StateInvalid, err.Error()
 				break
 			}
-			next.State, next.HamiVnpuCore, next.Ascend, next.Issues = devicecatalog.StateLoaded, parsed.HamiVnpuCore, parsed.Ascend, parsed.Issues
-			next.ResourceNames, next.Cambricon = parsed.ResourceNames, parsed.Cambricon
-			next.NodeResourceNames = parsed.NodeResourceNames
+			next.LoadParsed(parsed)
 		}
 	}
 	if next.State == previous.State && next.Reason == previous.Reason && next.ResourceVersion == previous.ResourceVersion && content == r.content {

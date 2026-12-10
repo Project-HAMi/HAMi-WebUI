@@ -3,16 +3,26 @@ import test from 'node:test';
 import english from '../../locales/en.js';
 import chinese from '../../locales/zh.js';
 import {
-  SCHEDULING_REASON_ICONS, describeSchedulingConstraints, formatSchedulingAgo, formatSchedulingDuration, formatSchedulingResource, formatSchedulingWait, formatToleration, getSchedulingChecks,
-  getSchedulingDetailError, getSchedulingReasons, getSchedulingRequestTiles, getWorkloadRequestTotals, getSchedulingSummary, schedulingIdentity, tokenizeJSON,
+  SCHEDULING_REASON_ICONS, describeSchedulingConstraints, formatSchedulingAgo, formatSchedulingDuration,
+  formatSchedulingPlainSummary, formatSchedulingRequestEvidence, formatSchedulingResource, formatSchedulingWait,
+  formatToleration, getSchedulingBreakdownView, getSchedulingChecks, getSchedulingDetailError,
+  getSchedulingDiagnosticStage, getSchedulingNextLink, getSchedulingPrimaryHint, getSchedulingReasons,
+  getSchedulingRequestTiles, getSchedulingStageLabelKey, getWorkloadRequestTotals, getSchedulingSummary,
+  hasImplicitMemoryRequest, schedulingIdentity, shouldAutoExpandConstraints, shouldAutoExpandRecords, tokenizeJSON,
 } from './scheduling-display.mjs';
 
 const en = english.scheduling;
 const zh = chinese.scheduling;
 let language = zh;
-const t = (key, params = {}) => {
-  const text = key.split('.').slice(1).reduce((value, part) => value?.[part], language);
-  assert.equal(typeof text, 'string', `Missing translation: ${key}`);
+const t = (key, params = {}, plural) => {
+  const raw = key.split('.').slice(1).reduce((value, part) => value?.[part], language);
+  assert.equal(typeof raw, 'string', `Missing translation: ${key}`);
+  let text = raw;
+  if (text.includes(' | ')) {
+    const parts = text.split(' | ');
+    const choice = plural ?? params.count;
+    text = choice === 1 ? parts[0] : parts[1];
+  }
   return text.replace(/\{(\w+)\}/g, (_, name) => params[name]);
 };
 
@@ -106,9 +116,16 @@ test('Kubernetes extended resource failure stays distinct from HAMi compute or G
   language = zh;
 });
 
-test('multiple constraints are summarized without repeating aliases or exposing raw error blobs', () => {
-  assert.equal(getSchedulingSummary({ reasonCodes: ['NodeInsufficientDevice', 'AllocatedCardsInsufficientRequest'] }, t), zh.reason.devices);
-  assert.equal(getSchedulingSummary({ reasonCodes: ['CardInsufficientMemory', 'NodeAffinity'] }, t), zh.multipleReasons);
+test('multiple constraints keep primary reason visible and separate NodeInsufficientDevice from fragmentation', () => {
+  const both = { reasonCodes: ['NodeInsufficientDevice', 'AllocatedCardsInsufficientRequest'] };
+  assert.notEqual(
+    getSchedulingSummary({ reasonCodes: ['NodeInsufficientDevice'] }, t),
+    getSchedulingSummary({ reasonCodes: ['AllocatedCardsInsufficientRequest'] }, t),
+  );
+  assert.notEqual(getSchedulingSummary(both, t), zh.multipleReasons);
+  const mixed = getSchedulingSummary({ reasonCodes: ['CardInsufficientMemory', 'NodeAffinity'] }, t);
+  assert.notEqual(mixed, zh.multipleReasons);
+  assert.match(mixed, /GPU 可分配显存不足/);
   assert.equal(getSchedulingSummary({ reasonCodes: ['unrecognized'], condition: { message: '<script>alert(1)</script>' } }, t), zh.reason.unknown);
   assert.equal(getSchedulingReasons({ reasonCodes: ['NoFeedback'] }, t)[0].label, zh.reason.noFeedback);
 });
@@ -122,12 +139,14 @@ test('GPULinkNotFit explains interconnect constraints alone and alongside card c
     assert.deepEqual(getSchedulingChecks(solo, t), [messages.check.gpuLink]);
 
     const combined = { stage: 'waiting', reasonCodes: ['AllocatedCardsInsufficientRequest', 'GPULinkNotFit'], reasonSource: 'hami' };
-    assert.equal(getSchedulingSummary(combined, t), messages.multipleReasons);
+    const combinedSummary = getSchedulingSummary(combined, t);
+    assert.notEqual(combinedSummary, messages.multipleReasons);
+    assert.ok(combinedSummary.includes(messages.reason.gpuLink));
     assert.deepEqual(getSchedulingReasons(combined, t), [
-      { key: 'devices', label: messages.reason.devices },
+      { key: 'fragmented', label: messages.reason.fragmented },
       { key: 'gpuLink', label: messages.reason.gpuLink },
     ]);
-    assert.deepEqual(getSchedulingChecks(combined, t), [messages.check.resources, messages.check.gpuLink]);
+    assert.deepEqual(getSchedulingChecks(combined, t), [messages.check.fragmented, messages.check.gpuLink]);
   }
   assert.equal(SCHEDULING_REASON_ICONS.gpuLink, 'vgpu-card');
   for (const key of Object.keys(en.reason)) {
@@ -138,6 +157,359 @@ test('GPULinkNotFit explains interconnect constraints alone and alongside card c
   assert.match(en.check.gpuLink, /requested count/i);
   assert.match(zh.check.gpuLink, /申请数量/);
   language = zh;
+});
+
+test('breakdown reads fragmentation numerator as matched cards, folds background noise, omits mismatched MIG ratios, and keeps bare NodeInsufficientDevice primary', () => {
+  for (const messages of [zh, en]) {
+    language = messages;
+    const fragPod = {
+      stage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['CardInsufficientMemory', 'AllocatedCardsInsufficientRequest', 'NodeUnregistered'],
+      reasonBreakdown: [
+        { code: 'NodeUnregistered', source: 'hami', nodeCount: 48, background: true },
+        { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 2, cardNumerator: 1, cardDenominator: 8, clauseGroup: 1, background: false },
+        { code: 'CardInsufficientMemory', source: 'hami', nodeCount: 2, cardNumerator: 7, cardDenominator: 8, clauseGroup: 1, background: false },
+      ],
+    };
+    const summary = getSchedulingSummary(fragPod, t);
+    assert.notEqual(summary, messages.multipleReasons);
+    assert.match(summary, /2/);
+    assert.ok(summary.includes(messages.reason.memory));
+    const view = getSchedulingBreakdownView(fragPod, t);
+    assert.equal(view.backgroundNodeCount, 48);
+    assert.equal(view.primary.length, 1);
+    assert.equal(view.primary[0].label, summary);
+    assert.match(view.primary[0].label, messages === zh ? /每台仅 1 张卡满足条件（其余 7 张/ : /matched only 1 of 8 cards.*other 7/i);
+    assert.equal(shouldAutoExpandRecords(fragPod), false);
+    assert.equal(getSchedulingPrimaryHint(fragPod, t), '');
+
+    const allCardsOomPod = {
+      stage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['CardInsufficientMemory'],
+      reasonBreakdown: [
+        { code: 'CardInsufficientMemory', source: 'hami', nodeCount: 2, cardNumerator: 8, cardDenominator: 8, background: false },
+      ],
+    };
+    const allCardsSummary = getSchedulingSummary(allCardsOomPod, t);
+    assert.doesNotMatch(allCardsSummary, /8\/8|8 of 8|共 8 卡/);
+    const nodeShortRatioPod = {
+      stage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['NodeInsufficientDevice'],
+      reasonBreakdown: [
+        { code: 'NodeInsufficientDevice', source: 'hami', nodeCount: 2, cardNumerator: 2, cardDenominator: 4, background: false },
+      ],
+    };
+    assert.match(
+      getSchedulingSummary(nodeShortRatioPod, t),
+      messages === zh ? /每台仅 2 张卡，不足申请的 4 张/ : /only 2 cards each, fewer than the 4 requested/i,
+    );
+
+    const shortPod = {
+      stage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['NodeInsufficientDevice', 'CardInsufficientMemory'],
+      reasonBreakdown: [
+        { code: 'CardInsufficientMemory', source: 'hami', nodeCount: 2, cardNumerator: 8, cardDenominator: 8, background: false },
+        { code: 'NodeInsufficientDevice', source: 'hami', nodeCount: 4, cardNumerator: 0, cardDenominator: 0, background: false },
+      ],
+    };
+    const shortView = getSchedulingBreakdownView(shortPod, t);
+    assert.equal(shortView.backgroundNodeCount, 0);
+    assert.deepEqual(shortView.primary.map((item) => item.code), ['NodeInsufficientDevice', 'CardInsufficientMemory']);
+    const shortSummary = getSchedulingSummary(shortPod, t);
+    assert.match(shortSummary, /4/);
+    assert.ok(shortSummary.includes(messages.reason.nodeDevices));
+    assert.deepEqual(getSchedulingChecks(shortPod, t), [messages.check.nodeDevices, messages.check.memory]);
+
+    // When MIG fit counts MIG instances against physical card totals (e.g. 3/2 or 2/4 with 4/4 CardMigTopologyInfeasible),
+    // omit the k/n physical-card ratio rather than displaying misleading card counts.
+    const migMismatchPod = {
+      stage: 'waiting',
+      diagnosticStage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['CardMigTopologyInfeasible', 'AllocatedCardsInsufficientRequest'],
+      reasonBreakdown: [
+        { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 2, cardNumerator: 3, cardDenominator: 2, clauseGroup: 1, background: false },
+        { code: 'CardMigTopologyInfeasible', source: 'hami', nodeCount: 2, cardNumerator: 2, cardDenominator: 2, clauseGroup: 1, background: false },
+      ],
+    };
+    const migSummary = getSchedulingSummary(migMismatchPod, t);
+    assert.doesNotMatch(migSummary, /3\/2/);
+    assert.ok(migSummary.includes(messages.reason.mig));
+
+    const migUnderDenomPod = {
+      stage: 'waiting',
+      diagnosticStage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['CardMigTopologyInfeasible', 'AllocatedCardsInsufficientRequest'],
+      reasonBreakdown: [
+        { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 1, cardNumerator: 2, cardDenominator: 4, clauseGroup: 1, background: false },
+        { code: 'CardMigTopologyInfeasible', source: 'hami', nodeCount: 1, cardNumerator: 4, cardDenominator: 4, clauseGroup: 1, background: false },
+      ],
+    };
+    const migUnderSummary = getSchedulingSummary(migUnderDenomPod, t);
+    assert.doesNotMatch(migUnderSummary, /2\/4/);
+    assert.ok(migUnderSummary.includes(messages.reason.mig));
+
+    const migMultiCausePod = {
+      stage: 'waiting',
+      diagnosticStage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['AllocatedCardsInsufficientRequest', 'CardMigTopologyInfeasible', 'NumaNotFit'],
+      reasonBreakdown: [
+        { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 1, cardNumerator: 1, cardDenominator: 2, clauseGroup: 1, background: false },
+        { code: 'CardMigTopologyInfeasible', source: 'hami', nodeCount: 1, cardNumerator: 2, cardDenominator: 2, clauseGroup: 1, background: false },
+        { code: 'NumaNotFit', source: 'hami', nodeCount: 1, cardNumerator: 2, cardDenominator: 2, clauseGroup: 1, background: false },
+      ],
+    };
+    const migMultiView = getSchedulingBreakdownView(migMultiCausePod, t);
+    const migMultiSummary = getSchedulingSummary(migMultiCausePod, t);
+    assert.doesNotMatch(migMultiSummary, /1\/2|2\/2/);
+    assert.equal(migMultiView.primary.length, 3);
+    for (const row of migMultiView.primary) {
+      assert.doesNotMatch(row.label, /1\/2|2\/2/);
+    }
+    assert.ok(migMultiView.primary.some((row) => row.code === 'NumaNotFit' && row.label.includes(messages.reason.numa)));
+  }
+  language = zh;
+});
+
+test('bind phases, BindingFailed, native GPU shortage, first-screen helpers, heterogeneous containers, and auto-expand rules behave deterministically', () => {
+  for (const messages of [zh, en]) {
+    language = messages;
+    const preallocated = {
+      stage: 'waiting',
+      diagnosticStage: 'preallocated',
+      failureCode: '',
+      preallocated: true,
+      preallocatedNode: 'gpu-02',
+      bindPhase: 'allocating',
+      reasonCodes: ['UnknownSchedulingReason'],
+    };
+    assert.equal(getSchedulingDiagnosticStage(preallocated), 'preallocated');
+    assert.equal(getSchedulingStageLabelKey(preallocated), 'scheduling.stage.preallocated');
+    assert.match(getSchedulingSummary(preallocated, t), /gpu-02/);
+    assert.deepEqual(getSchedulingChecks(preallocated, t), [messages.check.preallocated]);
+    assert.equal(getSchedulingPrimaryHint(preallocated, t), messages.check.preallocated);
+    assert.doesNotMatch(getSchedulingPrimaryHint(preallocated, t), /bind failed|绑定失败/i);
+    assert.equal(shouldAutoExpandRecords(preallocated), false);
+
+    const bindFailed = {
+      stage: 'waiting',
+      diagnosticStage: 'bind_failed',
+      failureCode: 'bind_failed',
+      preallocated: true,
+      preallocatedNode: 'gpu-02',
+      bindPhase: 'allocating',
+      bindFailureAt: '2026-12-07T10:00:12Z',
+      bindFailureMessage: 'node gpu-02 lock conflict',
+      reasonCodes: ['UnknownSchedulingReason'],
+    };
+    assert.equal(getSchedulingDiagnosticStage(bindFailed), 'bind_failed');
+    assert.equal(getSchedulingStageLabelKey(bindFailed), 'scheduling.stage.bindFailed');
+    assert.match(getSchedulingSummary(bindFailed, t), /gpu-02/);
+    assert.deepEqual(getSchedulingChecks(bindFailed, t), [messages.check.bindFailed]);
+    assert.equal(getSchedulingPrimaryHint(bindFailed, t), messages.check.bindFailed);
+    assert.equal(shouldAutoExpandRecords(bindFailed), true);
+
+    const allocating = { stage: 'bound', diagnosticStage: 'allocating', nodeName: 'gpu-02', bindPhase: 'allocating', allocatedContainers: ['main'] };
+    assert.equal(getSchedulingDiagnosticStage(allocating, 'main'), 'allocating');
+    assert.equal(getSchedulingStageLabelKey(allocating, 'main'), 'scheduling.stage.allocating');
+    assert.match(getSchedulingSummary(allocating, t, 'main'), /gpu-02/);
+    assert.equal(shouldAutoExpandRecords(allocating, 'main'), false);
+
+    const allocFailed = { stage: 'bound', diagnosticStage: 'allocation_failed', failureCode: 'allocation_failed', nodeName: 'gpu-02', bindPhase: 'failed', allocatedContainers: ['main'] };
+    assert.equal(getSchedulingDiagnosticStage(allocFailed, 'main'), 'allocation_failed');
+    assert.equal(shouldAutoExpandRecords(allocFailed, 'main'), true);
+
+    // Distinct node groups must never cross-pair fragmentation with another node group's failure.
+    const crossGroup = {
+      stage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['CardInsufficientMemory', 'AllocatedCardsInsufficientRequest', 'CardTypeMismatch'],
+      reasonBreakdown: [
+        { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 1, cardNumerator: 1, cardDenominator: 8, clauseGroup: 1, background: false },
+        { code: 'CardTypeMismatch', source: 'hami', nodeCount: 1, cardNumerator: 7, cardDenominator: 8, clauseGroup: 1, background: false },
+        { code: 'CardInsufficientMemory', source: 'hami', nodeCount: 2, cardNumerator: 8, cardDenominator: 8, clauseGroup: 2, background: false },
+      ],
+    };
+    const crossSummary = getSchedulingSummary(crossGroup, t);
+    assert.doesNotMatch(crossSummary, messages === zh ? /1 台节点单台凑不齐.*显存/ : /1 node cannot fit.*memory/i);
+    assert.match(crossSummary, messages === zh ? /2 台节点：GPU 可分配显存不足/ : /2 nodes: Insufficient allocatable GPU memory/i);
+
+    // Singleton clauseGroup=0 breakdown entries from separate node groups must NEVER cross-pair.
+    const separateSingletons = {
+      stage: 'waiting',
+      reasonSource: 'hami',
+      reasonBreakdown: [
+        { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 1, clauseGroup: 0, background: false },
+        { code: 'GPULinkNotFit', source: 'hami', nodeCount: 1, cardNumerator: 1, cardDenominator: 2, clauseGroup: 0, background: false },
+      ],
+    };
+    const singletonSummary = getSchedulingSummary(separateSingletons, t);
+    assert.doesNotMatch(singletonSummary, messages === zh ? /凑不齐申请卡数（.*互联/ : /cannot fit requested cards.*link/i);
+    assert.match(singletonSummary, messages === zh ? /另有 1 项/ : /\+1 more/);
+
+    // Native GPU shortage without HAMi annotations must never escalate to a platform fault.
+    const nativeShortage = {
+      stage: 'waiting',
+      schedulerName: 'default-scheduler',
+      reasonSource: 'kubernetes',
+      reasonCodes: ['ExtendedResourceUnavailable'],
+      zeroRegisteredVendor: true,
+    };
+    assert.equal(getSchedulingDiagnosticStage(nativeShortage), 'waiting');
+    assert.equal(getSchedulingSummary(nativeShortage, t), messages.reason.extendedResource);
+    assert.deepEqual(getSchedulingChecks(nativeShortage, t), [messages.check.extendedResource]);
+    assert.equal(shouldAutoExpandRecords(nativeShortage), false);
+
+    const unknownTail = { stage: 'waiting', reasonCodes: ['CardInsufficientMemory'], hasUnrecognizedClauses: true };
+    assert.equal(shouldAutoExpandRecords(unknownTail), true);
+
+    const vgpuModeMismatch = {
+      stage: 'waiting',
+      diagnosticStage: 'waiting',
+      reasonCodes: ['CardTypeMismatch'],
+      constraints: [{ name: 'nvidia.com/vgpu-mode', value: 'mig', kind: 'vgpuMode' }],
+    };
+    assert.equal(getSchedulingBreakdownView(vgpuModeMismatch, t).hasVgpuModeMismatchHint, true);
+
+    // First-screen helpers: evidence line, % memory check, heterogeneous multi-vendor retention, direct next link, copy summary.
+    const fragRequestPod = {
+      name: 'llama-0',
+      namespace: 'ml',
+      stage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['AllocatedCardsInsufficientRequest', 'CardInsufficientMemory'],
+      reasonBreakdown: [
+        { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 2, cardNumerator: 1, cardDenominator: 2, clauseGroup: 1 },
+        { code: 'CardInsufficientMemory', source: 'hami', nodeCount: 2, cardNumerator: 1, cardDenominator: 2, clauseGroup: 1 },
+      ],
+      requests: [{
+        container: 'trainer',
+        containerKind: 'regular',
+        resources: [
+          { name: 'nvidia.com/gpu', kind: 'count', value: '2' },
+          { name: 'nvidia.com/gpumem', kind: 'memory', value: '24576', unit: 'MiB' },
+        ],
+      }],
+    };
+    const evLine = formatSchedulingRequestEvidence(fragRequestPod, t);
+    assert.match(evLine, /2/);
+    assert.match(evLine, /24 GiB/);
+    assert.equal(getSchedulingNextLink(fragRequestPod, {}, t)?.to?.path, '/nodes');
+    assert.equal(shouldAutoExpandConstraints(fragRequestPod), false);
+
+    const pctMemPod = {
+      stage: 'waiting',
+      diagnosticStage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['CardInsufficientMemory'],
+      constraints: [{ name: 'nvidia.com/use-gputype', value: 'NVIDIA-A100', kind: 'useGpuType' }],
+      requests: [{
+        container: 'serve',
+        containerKind: 'regular',
+        resources: [
+          { name: 'nvidia.com/gpu', kind: 'count', value: '1' },
+          { name: 'nvidia.com/gpumem-percentage', kind: 'memory_percentage', value: '50', unit: '%' },
+        ],
+      }],
+    };
+    const pctLine = formatSchedulingRequestEvidence(pctMemPod, t);
+    assert.match(pctLine, /50%/);
+    assert.doesNotMatch(pctLine, /GiB|MiB/);
+    assert.deepEqual(getSchedulingChecks(pctMemPod, t), [messages.check.memoryPercentage]);
+    const pctLink = getSchedulingNextLink(pctMemPod, {}, t);
+    assert.deepEqual(pctLink?.to, { path: '/accelerators', query: { q: 'NVIDIA-A100' } });
+    assert.equal(pctLink?.label, messages === zh ? '搜索 NVIDIA-A100' : 'Search NVIDIA-A100');
+
+    const bindLink = getSchedulingNextLink(bindFailed, { targetNodeUid: 'node-uid-2' }, t);
+    assert.deepEqual(bindLink?.to, { path: '/nodes/node-uid-2', query: { nodeName: 'gpu-02' } });
+    assert.equal(shouldAutoExpandConstraints({ stage: 'waiting', reasonCodes: ['GPULinkNotFit'] }), true);
+
+    const plain = formatSchedulingPlainSummary({
+      pod: fragRequestPod,
+      stageLabel: messages.stage.hamiFilter,
+      headline: getSchedulingSummary(fragRequestPod, t),
+      evidence: evLine,
+      feedback: '2m ago',
+      nextStep: getSchedulingChecks(fragRequestPod, t)[0],
+    });
+    assert.match(plain, /ml\/llama-0/);
+    assert.doesNotMatch(plain, /·/);
+
+    // Heterogeneous requests inside one container preserve every vendor key without dropping the second vendor.
+    const heteroReq = {
+      container: 'hybrid',
+      containerKind: 'regular',
+      resources: [
+        { name: 'hygon.com/dcunum', kind: 'count', value: '1', vendor: 'DCU' },
+        { name: 'hygon.com/dcumem', kind: 'memory', value: '4096', unit: 'MiB', vendor: 'DCU' },
+        { name: 'nvidia.com/gpu', kind: 'count', value: '2', vendor: 'NVIDIA' },
+        { name: 'nvidia.com/gpumem', kind: 'memory', value: '8192', unit: 'MiB', vendor: 'NVIDIA' },
+      ],
+    };
+    const heteroEvidence = formatSchedulingRequestEvidence({ stage: 'waiting', reasonSource: 'hami', requests: [heteroReq] }, t);
+    assert.match(heteroEvidence, /hygon\.com\/dcunum=1/);
+    assert.match(heteroEvidence, /hygon\.com\/dcumem=4 GiB/);
+    assert.match(heteroEvidence, /nvidia\.com\/gpu=2/);
+    assert.match(heteroEvidence, /nvidia\.com\/gpumem=8 GiB/);
+    assert.deepEqual(
+      getSchedulingRequestTiles(heteroReq).map((tile) => `${tile.name}=${tile.value}`),
+      ['hygon.com/dcunum=1', 'hygon.com/dcumem=4 GiB', 'nvidia.com/gpu=2', 'nvidia.com/gpumem=8 GiB'],
+    );
+    assert.deepEqual(getWorkloadRequestTotals(heteroReq), { count: null, cores: null, memoryMiB: null });
+
+    // A declared raw memory resource (e.g. scaled memoryFactor > 1) alongside GPU count must
+    // neither claim "uses scheduler default policy" nor emit contradictory "Not set" memory tiles.
+    const scaledMemPod = {
+      stage: 'waiting',
+      reasonSource: 'hami',
+      requests: [{
+        container: 'train',
+        containerKind: 'regular',
+        resources: [
+          { name: 'nvidia.com/gpu', kind: 'count', value: '1', vendor: 'NVIDIA' },
+          { name: 'nvidia.com/gpumem', kind: 'raw', value: '2048' },
+        ],
+      }],
+    };
+    const scaledEvidence = formatSchedulingRequestEvidence(scaledMemPod, t);
+    assert.match(scaledEvidence, /nvidia\.com\/gpumem=2048/);
+    assert.ok(!scaledEvidence.includes(messages.evidence.defaultMemoryPolicy));
+    assert.equal(hasImplicitMemoryRequest(scaledMemPod), false);
+    assert.deepEqual(getSchedulingRequestTiles(scaledMemPod.requests[0]), [
+      { kind: 'count', value: '1', vendor: 'NVIDIA' },
+      { kind: 'raw', name: 'nvidia.com/gpumem', value: '2048' },
+    ]);
+  }
+  language = zh;
+});
+
+test('multi-vendor constraints including vgpu-mode, vnpu-mode, MetaX QoS, and dynamic Ascend UUIDs map cleanly', () => {
+  const view = describeSchedulingConstraints([
+    { name: 'nvidia.com/vgpu-mode', value: 'mig', kind: 'vgpuMode' },
+    { name: 'huawei.com/vnpu-mode', value: 'hami-core', kind: 'vnpuMode' },
+    { name: 'cambricon.com/use-mlutype', value: 'MLU370', kind: 'useGpuType' },
+    { name: 'metax-tech.com/sgpu-qos-policy', value: 'best-effort', kind: 'sgpuQosPolicy' },
+    { name: 'metax-tech.com/sgpu-app-class', value: 'online', kind: 'sgpuAppClass' },
+    { name: 'hami.io/use-Ascend910B3-uuid', value: 'npu-0,npu-1', kind: 'useGpuUuid' },
+    { name: 'hami.io/no-use-Ascend910B3-uuid', value: 'npu-2', kind: 'noUseGpuUuid' },
+    { name: 'hami.io/numa-alignment', value: 'true', kind: 'numaAlignment' },
+  ]);
+  assert.deepEqual(view.device, [
+    { key: 'vgpuMode', name: 'nvidia.com/vgpu-mode', values: ['mig'] },
+    { key: 'vnpuMode', name: 'huawei.com/vnpu-mode', values: ['hami-core'] },
+    { key: 'useGpuType', name: 'cambricon.com/use-mlutype', values: ['MLU370'] },
+    { key: 'sgpuQosPolicy', name: 'metax-tech.com/sgpu-qos-policy', values: ['best-effort'] },
+    { key: 'sgpuAppClass', name: 'metax-tech.com/sgpu-app-class', values: ['online'] },
+    { key: 'useGpuUuid', name: 'hami.io/use-Ascend910B3-uuid', values: ['npu-0', 'npu-1'] },
+    { key: 'noUseGpuUuid', name: 'hami.io/no-use-Ascend910B3-uuid', values: ['npu-2'] },
+    { key: 'numaAlignment', name: 'hami.io/numa-alignment', values: ['true'] },
+  ]);
 });
 
 test('container requests use the same total resource basis as allocated rows', () => {
@@ -220,9 +592,9 @@ test('scheduling constraints become readable groups and keep unparsed values', (
   };
   const view = describeSchedulingConstraints([
     { name: 'nodeSelector.pool', value: 'inference' },
-    { name: 'nvidia.com/use-gputype', value: 'A100, H100,' },
-    { name: 'hami.io/gpu-scheduler-policy', value: 'binpack,spread' },
-    { name: 'amd.com/link-bind', value: 'true' },
+    { name: 'nvidia.com/use-gputype', value: 'A100, H100,', kind: 'useGpuType' },
+    { name: 'hami.io/gpu-scheduler-policy', value: 'binpack,spread', kind: 'gpuPolicy' },
+    { name: 'amd.com/link-bind', value: 'true', kind: 'linkBind' },
     { name: 'priorityClassName', value: 'research-high' },
     { name: 'tolerations', value: JSON.stringify([{ key: 'dedicated', operator: 'Equal', value: 'training', effect: 'NoSchedule' }, { operator: 'Exists' }]) },
     { name: 'affinity', value: JSON.stringify(affinity) },
@@ -290,6 +662,133 @@ test('pending wait time uses one coarse unit and omits invalid or future timesta
     for (const [value, now] of [['', at(0)], ['not-a-time', at(0)], [created, at(-1)], [created, Number.NaN]]) {
       assert.equal(formatSchedulingWait(value, now, t), '');
     }
+  }
+  language = zh;
+});
+
+test('admission failures, extender outages, lock contention, implicit memory, and separator hygiene', () => {
+  for (const messages of [zh, en]) {
+    language = messages;
+    // Zero middle dots in scheduling stage summaries and card ratio summaries.
+    assert.doesNotMatch(messages.stageSummary.bindFailedOnNode, /·/);
+    assert.doesNotMatch(messages.summary.cardRatioWithNodes, /·/);
+
+    // UnexpectedAdmissionError with no binding pod found (webhook bypassed -> HAMi device admission).
+    const admitFail = {
+      stage: 'allocation_failed',
+      diagnosticStage: 'allocation_failed',
+      failureCode: 'allocation_no_binding_pod',
+      reasonSource: 'hami',
+      nodeName: 'gpu-01',
+      reasonCodes: ['UnexpectedAdmissionError'],
+      bindFailureMessage: 'Allocate failed due to rpc error: code = Unknown desc = no binding pod found on node gpu-01, which is unexpected',
+    };
+    assert.equal(getSchedulingDiagnosticStage(admitFail), 'allocation_failed');
+    assert.equal(getSchedulingStageLabelKey(admitFail), 'scheduling.stage.allocationFailed');
+    assert.equal(shouldAutoExpandRecords(admitFail), true);
+    assert.deepEqual(getSchedulingChecks(admitFail, t), [messages.check.allocationNoBindingPod]);
+
+    // Generic kubelet UnexpectedAdmissionError ([memorymanager]) stays K8s node admission, never HAMi device plugin.
+    const kubeAdmitFail = {
+      stage: 'allocation_failed',
+      diagnosticStage: 'node_admission_failed',
+      failureCode: 'node_admission_failed',
+      reasonSource: 'kubernetes',
+      nodeName: 'gpu-01',
+      reasonCodes: ['UnexpectedAdmissionError'],
+      bindFailureMessage: 'Allocate failed due to [memorymanager]: unable to satisfy memory request',
+    };
+    assert.equal(getSchedulingDiagnosticStage(kubeAdmitFail), 'node_admission_failed');
+    assert.equal(getSchedulingStageLabelKey(kubeAdmitFail), 'scheduling.stage.nodeAdmissionFailed');
+    assert.equal(shouldAutoExpandRecords(kubeAdmitFail), true);
+    assert.deepEqual(getSchedulingChecks(kubeAdmitFail, t), [messages.check.nodeAdmissionFailed]);
+
+    // Strict NUMA refit failure and MIG failure get targeted checks via backend failureCode (no frontend regex).
+    assert.deepEqual(
+      getSchedulingChecks({ stage: 'allocation_failed', diagnosticStage: 'allocation_failed', failureCode: 'allocation_numa_refit', reasonSource: 'hami', nodeName: 'gpu-02' }, t),
+      [messages.check.allocationNumaRefit],
+    );
+    assert.deepEqual(
+      getSchedulingChecks({ stage: 'allocation_failed', diagnosticStage: 'allocation_failed', failureCode: 'allocation_mig', reasonSource: 'hami', nodeName: 'gpu-02' }, t),
+      [messages.check.allocationMig],
+    );
+
+    // Bind node-lock contention gets targeted node-lock check via backend failureCode.
+    const lockFail = {
+      stage: 'waiting',
+      diagnosticStage: 'bind_failed',
+      failureCode: 'bind_node_lock',
+      preallocatedNode: 'gpu-02',
+      bindFailureAt: '2026-12-07T10:00:00Z',
+    };
+    assert.deepEqual(getSchedulingChecks(lockFail, t), [messages.check.bindNodeLock]);
+
+    // ExtenderUnavailable distinguishes HAMi extender vs unrelated third-party extender.
+    const hamiExtFail = {
+      stage: 'waiting',
+      reasonSource: 'hami',
+      reasonCodes: ['ExtenderUnavailable'],
+      reasonBreakdown: [{ code: 'ExtenderUnavailable', source: 'hami', nodeCount: 0, background: false }],
+    };
+    assert.equal(shouldAutoExpandRecords(hamiExtFail), true);
+    assert.deepEqual(getSchedulingChecks(hamiExtFail, t), [messages.check.extenderUnavailableHami]);
+    assert.equal(getSchedulingSummary(hamiExtFail, t), messages.reason.extenderUnavailableHami);
+
+    const thirdPartyExtFail = {
+      stage: 'waiting',
+      reasonSource: 'kubernetes',
+      reasonCodes: ['ExtenderUnavailable'],
+      reasonBreakdown: [{ code: 'ExtenderUnavailable', source: 'kubernetes', nodeCount: 0, background: false }],
+    };
+    assert.equal(shouldAutoExpandRecords(thirdPartyExtFail), true);
+    assert.deepEqual(getSchedulingChecks(thirdPartyExtFail, t), [messages.check.extenderUnavailable]);
+    assert.equal(getSchedulingSummary(thirdPartyExtFail, t), messages.reason.extenderUnavailable);
+    assert.doesNotMatch(getSchedulingChecks(thirdPartyExtFail, t)[0], /hami-scheduler/i);
+
+    // New K8s reasons map cleanly.
+    const emptyCluster = {
+      stage: 'waiting',
+      reasonSource: 'kubernetes',
+      reasonCodes: ['NoNodesAvailable'],
+      reasonBreakdown: [{ code: 'NoNodesAvailable', source: 'kubernetes', nodeCount: 0, background: false }],
+    };
+    assert.deepEqual(getSchedulingChecks(emptyCluster, t), [messages.check.noNodesAvailable]);
+
+    const notReady = {
+      stage: 'waiting',
+      reasonSource: 'kubernetes',
+      reasonCodes: ['NodeNotReady'],
+      reasonBreakdown: [{ code: 'NodeNotReady', source: 'kubernetes', nodeCount: 2, background: false }],
+    };
+    assert.deepEqual(getSchedulingChecks(notReady, t), [messages.check.nodeNotReady]);
+  }
+
+  assert.equal(hasImplicitMemoryRequest({ reasonSource: 'hami', requests: [{ resources: [{ kind: 'count', value: '2', vendor: 'NVIDIA' }] }] }), true);
+  assert.equal(hasImplicitMemoryRequest({ preallocated: true, requests: [{ resources: [{ kind: 'count', value: '2', vendor: 'NVIDIA' }] }] }), true);
+  assert.equal(hasImplicitMemoryRequest({ reasonSource: 'kubernetes', requests: [{ resources: [{ kind: 'count', value: '2', vendor: 'NVIDIA' }] }] }), false);
+  assert.equal(hasImplicitMemoryRequest({ reasonSource: 'unknown', requests: [{ resources: [{ kind: 'count', value: '2', vendor: 'AMD' }] }] }), false);
+  assert.equal(hasImplicitMemoryRequest({ reasonSource: 'hami', requests: [{ resources: [{ kind: 'count', value: '2', vendor: 'NVIDIA' }, { kind: 'memory', value: '4096', vendor: 'NVIDIA' }] }] }), false);
+  assert.equal(hasImplicitMemoryRequest({ reasonSource: 'hami', requests: [{ resources: [{ kind: 'count', value: '2', vendor: 'NVIDIA' }, { kind: 'memory_percentage', value: '50', vendor: 'NVIDIA' }] }] }), false);
+  assert.equal(hasImplicitMemoryRequest({ reasonSource: 'hami', requests: [{ resources: [{ kind: 'count', value: '1', vendor: 'DCU' }, { kind: 'count', value: '2', vendor: 'NVIDIA' }] }] }), false);
+  language = zh;
+});
+
+test('getSchedulingSummary preserves +1 more when distinct fragmented groups fail for different card causes', () => {
+  const multiFragPod = {
+    stage: 'waiting',
+    reasonSource: 'hami',
+    reasonCodes: ['AllocatedCardsInsufficientRequest', 'CardInsufficientMemory', 'CardTypeMismatch'],
+    reasonBreakdown: [
+      { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 2, cardNumerator: 1, cardDenominator: 8, clauseGroup: 1 },
+      { code: 'CardInsufficientMemory', source: 'hami', nodeCount: 2, cardNumerator: 7, cardDenominator: 8, clauseGroup: 1 },
+      { code: 'AllocatedCardsInsufficientRequest', source: 'hami', nodeCount: 1, cardNumerator: 1, cardDenominator: 8, clauseGroup: 2 },
+      { code: 'CardTypeMismatch', source: 'hami', nodeCount: 1, cardNumerator: 7, cardDenominator: 8, clauseGroup: 2 },
+    ],
+  };
+  for (const [messages, pattern] of [[zh, /另有 1 项/], [en, /\+1 more/]]) {
+    language = messages;
+    const summary = getSchedulingSummary(multiFragPod, t);
+    assert.match(summary, pattern);
   }
   language = zh;
 });

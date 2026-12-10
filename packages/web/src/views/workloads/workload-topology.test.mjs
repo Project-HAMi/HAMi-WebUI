@@ -5,6 +5,7 @@ import { createI18n } from 'vue-i18n';
 import en from '../../locales/en.js';
 import zh from '../../locales/zh.js';
 import {
+  aggregatePodContainerRequests,
   buildTopologyGraph,
   cardKeyOf,
   classifyCardCoTenancy,
@@ -21,6 +22,7 @@ import {
   requestText,
   selectTopology,
   splitPodDisplayName,
+  summarizePodRequestsForPill,
   summarizeRequestForPill,
   summarizeWorkloadCards,
 } from './workload-topology.mjs';
@@ -504,6 +506,30 @@ test('summarizeRequestForPill and requestParts preserve memory_percentage, stand
     }),
     { cardCount: null, compute: null, memoryMiB: null, memoryPercent: null, raw: ['rdma/hca: 1'] },
   );
+  // Multi-vendor heterogeneous container requests cannot be collapsed into one card/memory tuple,
+  // so every resource degrades into explicit key-value entries instead of empty placeholders.
+  assert.deepEqual(
+    summarizeRequestForPill({
+      resources: [
+        { kind: 'memory', name: 'hygon.com/dcumem', value: '4096', unit: 'MiB', vendor: 'DCU' },
+        { kind: 'count', name: 'hygon.com/dcunum', value: '1', unit: '', vendor: 'DCU' },
+        { kind: 'count', name: 'nvidia.com/gpu', value: '2', unit: '', vendor: 'NVIDIA' },
+        { kind: 'memory', name: 'nvidia.com/gpumem', value: '8192', unit: 'MiB', vendor: 'NVIDIA' },
+      ],
+    }),
+    {
+      cardCount: null,
+      compute: null,
+      memoryMiB: null,
+      memoryPercent: null,
+      raw: [
+        'hygon.com/dcumem: 4 GiB',
+        'hygon.com/dcunum: 1',
+        'nvidia.com/gpu: 2',
+        'nvidia.com/gpumem: 8 GiB',
+      ],
+    },
+  );
 });
 
 test('getBarePod detects single-Pod workloads only', () => {
@@ -912,4 +938,166 @@ test('mergePodRawRequests sums compatible raw quantities across pods and preserv
     'vendor.io/mem: 8 GiB',
     'vendor.io/mem: 25%',
   ]);
+
+  // Multi-vendor heterogeneous pending pods contain per-card memory declarations (e.g. 2 GPUs x 8 GiB),
+  // which are preserved per pod but must not be naively added across pods into misleading totals.
+  const heteroRequest = {
+    resources: [
+      { kind: 'memory', name: 'hygon.com/dcumem', value: '4096', unit: 'MiB', vendor: 'DCU' },
+      { kind: 'count', name: 'hygon.com/dcunum', value: '1', unit: '', vendor: 'DCU' },
+      { kind: 'count', name: 'nvidia.com/gpu', value: '2', unit: '', vendor: 'NVIDIA' },
+      { kind: 'memory', name: 'nvidia.com/gpumem', value: '8192', unit: 'MiB', vendor: 'NVIDIA' },
+    ],
+  };
+  const heteroPods = collectPods([
+    {
+      podUid: 'h1',
+      name: 'h1',
+      pending: true,
+      status: 'pending',
+      allocated: { hasAllocation: false },
+      containers: [{ name: 'worker', kind: 'regular', status: 'pending', request: heteroRequest }],
+    },
+    {
+      podUid: 'h2',
+      name: 'h2',
+      pending: true,
+      status: 'pending',
+      allocated: { hasAllocation: false },
+      containers: [{ name: 'worker', kind: 'regular', status: 'pending', request: heteroRequest }],
+    },
+  ]);
+  const [h1, h2] = [...heteroPods.values()];
+  assert.equal(h1.requestNonSummable, true);
+  assert.deepEqual(h1.requestRaw, [
+    'hygon.com/dcumem: 4 GiB',
+    'hygon.com/dcunum: 1',
+    'nvidia.com/gpu: 2',
+    'nvidia.com/gpumem: 8 GiB',
+  ]);
+  assert.deepEqual(mergePodRawRequests([h1]), h1.requestRaw);
+  assert.deepEqual(mergePodRawRequests([h1, h2]), []);
+});
+
+test('summarizePodRequestsForPill aggregates Pod scheduling requests with init/sidecar peak and raw resources', () => {
+  assert.equal(summarizePodRequestsForPill([]), null);
+
+  // Regular containers precede init/sidecar in SchedulingPod.requests, matching Kubernetes peak math.
+  const peakPill = summarizePodRequestsForPill([
+    {
+      container: 'worker',
+      containerKind: 'regular',
+      resources: [
+        { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+        { name: 'nvidia.com/gpucores', value: '25', unit: '%', kind: 'core', vendor: 'NVIDIA' },
+        { name: 'nvidia.com/gpumem-percentage', value: '50', unit: '%', kind: 'memory_percentage', vendor: 'NVIDIA' },
+      ],
+    },
+    {
+      container: 'validator',
+      containerKind: 'regular',
+      resources: [
+        { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+        { name: 'nvidia.com/gpumem', value: '8192', unit: 'MiB', kind: 'memory', vendor: 'NVIDIA' },
+      ],
+    },
+    {
+      container: 'sidecar-proxy',
+      containerKind: 'sidecar',
+      resources: [
+        { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+        { name: 'nvidia.com/gpumem', value: '2048', unit: 'MiB', kind: 'memory', vendor: 'NVIDIA' },
+      ],
+    },
+    {
+      container: 'heavy-init',
+      containerKind: 'init',
+      resources: [
+        { name: 'nvidia.com/gpu', value: '3', kind: 'count', vendor: 'NVIDIA' },
+        { name: 'nvidia.com/gpumem', value: '4096', unit: 'MiB', kind: 'memory', vendor: 'NVIDIA' },
+      ],
+    },
+  ]);
+  assert.deepEqual(peakPill, {
+    cardCount: 4, // max(init 3 + sidecar 1, regular 2 + sidecar 1)
+    compute: 25,
+    memoryMiB: 14336, // max(init 3*4096 + sidecar 2048 = 14336, regular 8192 + sidecar 2048 = 10240)
+    memoryPercent: 50,
+    raw: [],
+  });
+
+  // Raw-only custom vendor resources preserve exact keys and values without fabricating units.
+  const rawOnly = summarizePodRequestsForPill([
+    {
+      container: 'worker-0',
+      containerKind: 'regular',
+      resources: [
+        { name: 'metax-tech.com/sgpu', value: '1', unit: '', kind: 'raw' },
+        { name: 'metax-tech.com/vmemory', value: '65', unit: '', kind: 'raw' },
+      ],
+    },
+  ]);
+  assert.deepEqual(rawOnly, {
+    cardCount: null,
+    compute: null,
+    memoryMiB: null,
+    memoryPercent: null,
+    raw: ['metax-tech.com/sgpu: 1', 'metax-tech.com/vmemory: 65'],
+  });
+
+  // Single sidecar with structured card count + non-summable raw resource must not duplicate across peak and steady maps.
+  const sidecarMixed = summarizePodRequestsForPill([
+    {
+      container: 'proxy',
+      containerKind: 'sidecar',
+      resources: [
+        { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+        { name: 'custom.io/accelerator', value: '2', unit: '', kind: 'raw' },
+      ],
+    },
+  ]);
+  assert.deepEqual(sidecarMixed, {
+    cardCount: 1,
+    compute: null,
+    memoryMiB: null,
+    memoryPercent: null,
+    raw: ['custom.io/accelerator: 2'],
+  });
+
+  // Multiple regular containers with non-summable raw resources retain container-qualified declarations
+  // alongside unrelated summable raw resources, while cross-Pod merge still refuses unsafe sums.
+  const multiContainer = aggregatePodContainerRequests([
+    {
+      container: 'trainer-a',
+      containerKind: 'regular',
+      resources: [
+        { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+        { name: 'custom.io/accelerator', value: '2', unit: '', kind: 'raw' },
+      ],
+    },
+    {
+      container: 'trainer-b',
+      containerKind: 'regular',
+      resources: [
+        { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' },
+        { name: 'custom.io/accelerator', value: '2', unit: '', kind: 'raw' },
+      ],
+    },
+    {
+      container: 'helper',
+      containerKind: 'regular',
+      resources: [
+        { name: 'custom.io/fpga', value: '1', unit: '', kind: 'raw' },
+      ],
+    },
+  ]);
+  assert.equal(multiContainer.requestCount, 2);
+  assert.equal(multiContainer.requestNonSummable, true);
+  assert.deepEqual(multiContainer.requestRaw, [
+    'custom.io/fpga: 1',
+    'trainer-a: custom.io/accelerator: 2',
+    'trainer-b: custom.io/accelerator: 2',
+  ]);
+  assert.deepEqual(mergePodRawRequests([multiContainer]), multiContainer.requestRaw);
+  assert.deepEqual(mergePodRawRequests([multiContainer, multiContainer]), []);
 });

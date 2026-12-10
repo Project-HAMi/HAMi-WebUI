@@ -701,4 +701,28 @@ test('Round 1.5/2 resourceNames hint handles memory-only Ascend, terminating unb
       'Configure Helm scheduling.resourceNames for accelerator feedback.',
     );
   }
+
+  // 4. Multi-Pod heterogeneous pending workload omits cross-Pod chips rather than adding per-card memory.
+  const heteroMembers = ['mix-0', 'mix-1'].map((name) => ({
+    id: `pod:${name}`,
+    uid: name,
+    name,
+    pending: true,
+    status: 'pending',
+    requestCount: 0,
+    requestMemoryMiB: 0,
+    requestCores: 0,
+    requestMemoryPercent: 0,
+    requestNonSummable: true,
+    requestRaw: ['hygon.com/dcumem: 4 GiB', 'hygon.com/dcunum: 1', 'nvidia.com/gpu: 2', 'nvidia.com/gpumem: 8 GiB'],
+    containers: [],
+  }));
+  const heteroRootAlert = buildActiveAlert({ kind: 'root' }, {
+    graph: { root: { owner: { name: 'mix' } }, groups: [{ kind: 'all', members: heteroMembers }] },
+  }, t);
+  assert.deepEqual(heteroRootAlert.chips, []);
+  const singleHeteroAlert = buildActiveAlert({ kind: 'root' }, {
+    graph: { root: { owner: { name: 'mix' } }, groups: [{ kind: 'all', members: [heteroMembers[0]] }] },
+  }, t);
+  assert.deepEqual(singleHeteroAlert.chips, heteroMembers[0].requestRaw);
 });

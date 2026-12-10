@@ -1834,8 +1834,8 @@ func TestWorkloadGroupSummaryPopulatesSchedulingOnlyWhenExplainPending(t *testin
 	if g := byUID["sts-partial"]; g == nil || g.Status != "partial" || g.Scheduling == nil || g.Scheduling.Uid != "pod-part-pend" || len(g.Scheduling.ReasonCodes) != 1 || g.Scheduling.ReasonCodes[0] != "NodeAffinityMismatch" {
 		t.Fatalf("partial group summary = %+v, want Scheduling populated from pod-part-pend", g)
 	}
-	if g := byUID["sts-degraded"]; g == nil || g.Status != "degraded" || g.Scheduling != nil {
-		t.Fatalf("degraded group (abnormal explain) summary = %+v, want Scheduling=nil", g)
+	if g := byUID["sts-degraded"]; g == nil || g.Status != "degraded" || g.RepresentativePodUid != "pod-deg-err" || g.Scheduling == nil || g.Scheduling.Uid != "pod-deg-pend" {
+		t.Fatalf("degraded group with pending member summary = %+v, want RepresentativePodUid=pod-deg-err and Scheduling=pod-deg-pend", g)
 	}
 	if g := byUID["pod-bound-wait"]; g == nil || g.Status != "waiting" || g.Scheduling != nil {
 		t.Fatalf("bound waiting group summary = %+v, want Scheduling=nil", g)
@@ -1844,9 +1844,184 @@ func TestWorkloadGroupSummaryPopulatesSchedulingOnlyWhenExplainPending(t *testin
 		t.Fatalf("unready running group summary = %+v, want Scheduling=nil", g)
 	}
 
+	// Filtering status=pending must surface degraded mixed groups with PendingPods > 0
+	// while keeping status_counts mutually exclusive (all == sum(buckets), no double counting).
+	sum := list.StatusCounts["abnormal"] + list.StatusCounts["pending"] + list.StatusCounts["waiting"] + list.StatusCounts["success"] + list.StatusCounts["closed"]
+	if sum != list.StatusCounts["all"] {
+		t.Fatalf("status_counts partition broken: %+v", list.StatusCounts)
+	}
+	pendingList, err := svc.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{Status: "pending", Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups(status=pending): %v", err)
+	}
+	pendingUIDs := map[string]bool{}
+	for _, it := range pendingList.Items {
+		pendingUIDs[it.Owner.Uid] = true
+	}
+	for _, want := range []string{"pod-pure-pend", "sts-partial", "sts-degraded"} {
+		if !pendingUIDs[want] {
+			t.Fatalf("status=pending missing %s; got %+v", want, pendingUIDs)
+		}
+	}
+	if pendingUIDs["pod-bound-wait"] || pendingUIDs["pod-unready"] {
+		t.Fatalf("status=pending included non-pending group: %+v", pendingUIDs)
+	}
+	if list.PendingMatchingGroups != pendingList.Total {
+		t.Fatalf("PendingMatchingGroups = %d, want status=pending total %d", list.PendingMatchingGroups, pendingList.Total)
+	}
+	// Narrowed solely to sts-degraded: exclusive status_counts has abnormal=1 pending=0,
+	// while PendingMatchingGroups=1 matches the status=pending filter total.
+	degOnly, err := svc.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{Keyword: "degraded-sts", Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups(keyword=degraded-sts): %v", err)
+	}
+	if degOnly.StatusCounts["all"] != 1 || degOnly.StatusCounts["abnormal"] != 1 || degOnly.StatusCounts["pending"] != 0 || degOnly.PendingMatchingGroups != 1 {
+		t.Fatalf("degraded-sts counts = %+v pendingMatching=%d, want all=1 abnormal=1 pending=0 pendingMatching=1", degOnly.StatusCounts, degOnly.PendingMatchingGroups)
+	}
+
 	detPart, err := svc.GetWorkloadGroup(context.Background(), &pb.GetWorkloadGroupRequest{Uid: "sts-partial"})
 	if err != nil || detPart.Summary.Scheduling == nil || detPart.Summary.Scheduling.Uid != "pod-part-pend" {
 		t.Fatalf("GetWorkloadGroup(sts-partial) Scheduling = %+v, err=%v", detPart.GetSummary().GetScheduling(), err)
+	}
+}
+
+func TestBoundBindPhaseFailedPreservesAllocationAndSurfacesSchedulingDiagnosis(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	nodes := []*biz.Node{{Name: "n1", Uid: "n1-uid"}}
+	devices := []*biz.DeviceInfo{{Id: "GPU-1", AliasId: "GPU-1", NodeName: "n1", NodeUid: "n1-uid", Provider: biz.NvidiaGPUDevice, Type: "NVIDIA-A100", Devmem: 81920, Count: 10}}
+	containers := []*biz.Container{{
+		Name: "worker", PodName: "numa-fail-pod", PodUID: "pod-bind-fail", Namespace: "ml",
+		NodeName: "n1", NodeUID: "n1-uid", Status: biz.ContainerStatusWaiting, CreateTime: now,
+		ContainerDevices: biz.ContainerDevices{{UUID: "GPU-1", Type: "NVIDIA-A100", Vendor: biz.NvidiaGPUDevice, Usedmem: 8192, Usedcores: 20}},
+	}}
+	owners := map[string]biz.PodOwnerMeta{
+		"pod-bind-fail": {
+			PodUID: "pod-bind-fail", Namespace: "ml", Name: "numa-fail-pod", NodeName: "n1",
+			Phase: string(corev1.PodPending), CreatedAt: now, HAMiAssigned: true,
+			Containers: []biz.PodContainerSummary{{Name: "worker", Kind: "regular", Status: biz.ContainerStatusWaiting}},
+			ContainerAllocations: map[string]biz.ContainerDevices{
+				"worker": {{UUID: "GPU-1", Type: "NVIDIA-A100", Vendor: biz.NvidiaGPUDevice, Usedmem: 8192, Usedcores: 20}},
+			},
+		},
+	}
+	schedPods := []*biz.SchedulingPod{{
+		UID: "pod-bind-fail", Name: "numa-fail-pod", Namespace: "ml", NodeName: "n1",
+		Stage: "bound", BindPhase: "failed", CreatedAt: now,
+		Requests: []biz.SchedulingContainerRequest{{
+			Container: "worker", ContainerKind: "regular", Status: biz.ContainerStatusWaiting,
+			Resources: []biz.SchedulingResource{{Name: "nvidia.com/gpu", Value: "1", Kind: "count"}},
+		}},
+	}}
+	svc := newWGTestService(nodes, devices, containers, owners, schedPods, nil)
+
+	// Container list keeps exact allocation accounting while attaching Scheduling to the existing row.
+	wlist, err := svc.ListWorkloads(context.Background(), &pb.ListWorkloadsRequest{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("ListWorkloads: %v", err)
+	}
+	if len(wlist.Items) != 1 || wlist.Items[0].AllocatedDevices != 1 || wlist.Items[0].Scheduling == nil || wlist.Items[0].Scheduling.BindPhase != "failed" {
+		t.Fatalf("ListWorkloads items = %+v, want 1 allocated row with Scheduling(bindPhase=failed)", wlist.Items)
+	}
+
+	// Group summary & member Pod expose Scheduling for drawer launch without losing allocations.
+	glist, err := svc.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups: %v", err)
+	}
+	if len(glist.Items) != 1 || glist.Items[0].Scheduling == nil || glist.Items[0].Scheduling.BindPhase != "failed" {
+		t.Fatalf("ListWorkloadGroups items = %+v, want Scheduling(bindPhase=failed) preserved on group", glist.Items)
+	}
+	if glist.Items[0].Allocated == nil || glist.Items[0].Allocated.CardCount != 1 {
+		t.Fatalf("group allocation accounting disturbed: %+v", glist.Items[0].Allocated)
+	}
+
+	// Custom resource names with discovery disabled leave scheduling.Requests empty,
+	// yet the bound allocated row, group summary, and member MUST still expose Scheduling.
+	customSched := []*biz.SchedulingPod{{
+		UID: "pod-bind-fail", Name: "numa-fail-pod", Namespace: "ml", NodeName: "n1",
+		Stage: "bound", BindPhase: "failed", CreatedAt: now,
+		AllocatedContainers: []string{"worker"},
+	}}
+	svcCustom := newWGTestService(nodes, devices, containers, owners, customSched, nil)
+	cwlist, err := svcCustom.ListWorkloads(context.Background(), &pb.ListWorkloadsRequest{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("custom ListWorkloads: %v", err)
+	}
+	if len(cwlist.Items) != 1 || cwlist.Items[0].AllocatedDevices != 1 || cwlist.Items[0].Scheduling == nil || cwlist.Items[0].Scheduling.BindPhase != "failed" {
+		t.Fatalf("custom resource ListWorkloads = %+v, want Scheduling attached despite empty Requests", cwlist.Items)
+	}
+	cglist, err := svcCustom.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("custom ListWorkloadGroups: %v", err)
+	}
+	if len(cglist.Items) != 1 || cglist.Items[0].Scheduling == nil || cglist.Items[0].Scheduling.BindPhase != "failed" {
+		t.Fatalf("custom resource ListWorkloadGroups = %+v, want group Scheduling(bindPhase=failed)", cglist.Items)
+	}
+
+	// Mixed ReplicaSet: 1 abnormal bound Pod (bind-phase=failed) + 1 unbound pending sibling.
+	// The group's "[1 pending]" summary trigger MUST point to the pending sibling, never the bound failed Pod,
+	// while the bound failed Pod keeps its own Scheduling diagnosis in WorkloadGroup detail members.
+	rsOwner := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs-mixed", UID: "rs-mixed-uid"}
+	mixedContainers := []*biz.Container{{
+		Name: "worker", PodName: "rs-mixed-bound", PodUID: "worker-uid", Namespace: "ml",
+		NodeName: "n1", NodeUID: "n1-uid", Status: biz.ContainerStatusError, CreateTime: now,
+		ContainerDevices: biz.ContainerDevices{{UUID: "GPU-1", Type: "NVIDIA-A100", Vendor: biz.NvidiaGPUDevice, Usedmem: 8192, Usedcores: 20}},
+	}}
+	mixedOwners := map[string]biz.PodOwnerMeta{
+		"worker-uid": {
+			PodUID: "worker-uid", Namespace: "ml", Name: "rs-mixed-bound", NodeName: "n1",
+			Phase: string(corev1.PodPending), CreatedAt: now, HAMiAssigned: true, Owner: rsOwner,
+			Containers: []biz.PodContainerSummary{{Name: "worker", Kind: "regular", Status: biz.ContainerStatusError}},
+			ContainerAllocations: map[string]biz.ContainerDevices{
+				"worker": {{UUID: "GPU-1", Type: "NVIDIA-A100", Vendor: biz.NvidiaGPUDevice, Usedmem: 8192, Usedcores: 20}},
+			},
+		},
+		"not-scheduled-uid": {
+			PodUID: "not-scheduled-uid", Namespace: "ml", Name: "rs-mixed-pend",
+			Phase: string(corev1.PodPending), CreatedAt: now.Add(time.Second), Owner: rsOwner,
+			Containers: []biz.PodContainerSummary{{Name: "worker", Kind: "regular", Status: workloadStatusPending, RequestedGPU: true}},
+		},
+	}
+	mixedSched := []*biz.SchedulingPod{
+		{
+			UID: "worker-uid", Name: "rs-mixed-bound", Namespace: "ml", NodeName: "n1",
+			Stage: "bound", BindPhase: "failed", CreatedAt: now, AllocatedContainers: []string{"worker"},
+		},
+		{
+			UID: "not-scheduled-uid", Name: "rs-mixed-pend", Namespace: "ml",
+			Stage: "waiting", ReasonCodes: []string{"InsufficientCPU"}, ReasonSource: "kubernetes", CreatedAt: now.Add(time.Second),
+			Requests: []biz.SchedulingContainerRequest{{
+				Container: "worker", ContainerKind: "regular", Status: workloadStatusPending,
+				Resources: []biz.SchedulingResource{{Name: "nvidia.com/gpu", Value: "1", Kind: "count"}},
+			}},
+		},
+	}
+	svcMixed := newWGTestService(nodes, devices, mixedContainers, mixedOwners, mixedSched, nil)
+	mglist, err := svcMixed.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("mixed ListWorkloadGroups: %v", err)
+	}
+	if len(mglist.Items) != 1 || mglist.Items[0].PendingPods != 1 {
+		t.Fatalf("mixed ListWorkloadGroups = %+v, want 1 group with pendingPods=1", mglist.Items)
+	}
+	if mglist.Items[0].Scheduling == nil || mglist.Items[0].Scheduling.Uid != "not-scheduled-uid" || mglist.Items[0].Scheduling.Stage != "waiting" {
+		t.Fatalf("mixed group pending trigger pointed to wrong Pod: %+v, want not-scheduled-uid/waiting", mglist.Items[0].Scheduling)
+	}
+	mdetail, err := svcMixed.GetWorkloadGroup(context.Background(), &pb.GetWorkloadGroupRequest{Uid: "rs-mixed-uid"})
+	if err != nil {
+		t.Fatalf("mixed GetWorkloadGroup: %v", err)
+	}
+	foundBoundFail, foundPending := false, false
+	for _, p := range mdetail.Pods {
+		if p.PodUid == "worker-uid" && p.Scheduling != nil && p.Scheduling.BindPhase == "failed" {
+			foundBoundFail = true
+		}
+		if p.PodUid == "not-scheduled-uid" && p.Scheduling != nil && p.Scheduling.Stage == "waiting" {
+			foundPending = true
+		}
+	}
+	if !foundBoundFail || !foundPending {
+		t.Fatalf("mixed GetWorkloadGroup member scheduling missing: boundFail=%v pending=%v pods=%+v", foundBoundFail, foundPending, mdetail.Pods)
 	}
 }
 
