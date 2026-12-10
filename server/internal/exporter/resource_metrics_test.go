@@ -135,8 +135,23 @@ func TestInterruptedInventoryIsRetriedAndIncompleteBatchWithdrawn(t *testing.T) 
 		}},
 	}
 
-	// 1. Transient node churn/handshake/relist states recover within retry budget.
-	f := &sequenceFacts{available: []resourceview.Snapshot{pending, partial, relisting, good}}
+	// 1. Transient node churn/handshake/relist states recover within retry budget,
+	// including production snapshots where DeviceCoverage carries a derived
+	// registered_device_inventory=unknown source alongside transient NodeCoverage.
+	derivedDeviceCov := func(continuity string) *viewv1.Coverage {
+		return &viewv1.Coverage{
+			Entity: "device",
+			Sources: []*viewv1.SourceState{
+				{Source: "shared_node_informer", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"continuity": continuity}},
+				{Source: "registered_device_inventory", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"completeness": "unmapped_or_unavailable_source"}},
+			},
+		}
+	}
+	pendingWithDerived := pending
+	pendingWithDerived.DeviceCoverage = derivedDeviceCov("consumer_pending_or_changed")
+	relistingWithDerived := relisting
+	relistingWithDerived.DeviceCoverage = derivedDeviceCov("relisting")
+	f := &sequenceFacts{available: []resourceview.Snapshot{pendingWithDerived, partial, relistingWithDerived, good}}
 	g := &MetricsGenerator{resourceSource: f, now: func() time.Time { return at }}
 	if err := g.refreshResourceSnapshot(context.Background(), nil); err != nil || f.reads != 4 || g.resourceSnapshot == nil {
 		t.Fatalf("did not recover from transient retry: reads=%d err=%v snap=%v", f.reads, err, g.resourceSnapshot)

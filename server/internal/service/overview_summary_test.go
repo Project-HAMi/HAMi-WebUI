@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -106,4 +108,296 @@ func TestCompactInventoryOmitsEmptySummary(t *testing.T) {
 	if reply.Summary != nil {
 		t.Fatalf("expected nil summary for empty fleet, got %+v", reply.Summary)
 	}
+}
+
+type sequenceSnapshotSource struct {
+	calls     int
+	snapshots []resourceview.Snapshot
+}
+
+func (s *sequenceSnapshotSource) Snapshot(context.Context) (resourceview.Snapshot, error) {
+	idx := s.calls
+	s.calls++
+	if idx >= len(s.snapshots) {
+		return resourceview.Snapshot{}, errors.New("exhausted")
+	}
+	return s.snapshots[idx], nil
+}
+
+func overviewFixtureSnapshot(nodeCov, devCov, allocCov *pb.Coverage, computeShare, memAlloc string) resourceview.Snapshot {
+	node := testNode("worker-1", proto.Bool(true))
+	dev := testCard(node, "NVIDIA", "GPU-1", "GPU-1", "NVIDIA A100")
+	dev.Configured = proto.Bool(true)
+	dev.ComputeCapacityShare = configuredQuantity("1")
+	dev.MemoryCapacityBytes = configuredQuantity("80Gi")
+	dev.AllocationCoverage = allocCov
+	if computeShare != "" {
+		dev.EffectiveOccupancies = []resourceview.EffectiveOccupancy{{
+			Source:                "pod",
+			PodUID:                "pod-1",
+			Device:                dev.Identity,
+			SlotsAllocated:        configuredQuantity("1"),
+			ComputeAllocatedShare: configuredQuantity(computeShare),
+			MemoryAllocatedBytes:  configuredQuantity(memAlloc),
+			Complete:              true,
+		}}
+	}
+	return resourceview.Snapshot{
+		At:             time.Unix(600, 0).UTC(),
+		NodeCoverage:   nodeCov,
+		DeviceCoverage: devCov,
+		Nodes:          []resourceview.Node{node},
+		Devices:        []resourceview.Device{dev},
+	}
+}
+
+func completeOverviewCov(entity, source string, n int32) *pb.Coverage {
+	return &pb.Coverage{
+		Entity:   entity,
+		Complete: true,
+		Observed: n,
+		Total:    &n,
+		Sources:  []*pb.SourceState{{Source: source, State: resourceview.Known}},
+	}
+}
+
+func incompleteOverviewCov(entity, source, continuity string) *pb.Coverage {
+	return &pb.Coverage{
+		Entity:   entity,
+		Complete: false,
+		Observed: 1,
+		Sources: []*pb.SourceState{{
+			Source: source,
+			State:  resourceview.Unknown,
+			Reason: "unverified",
+			Params: map[string]string{"continuity": continuity},
+		}},
+	}
+}
+
+func TestOverviewServiceBoundedTransientRetry(t *testing.T) {
+	completeNode := completeOverviewCov("node", "shared_node_informer", 1)
+	completeDev := completeOverviewCov("device", "shared_node_informer", 1)
+	completeAlloc := completeOverviewCov("occupancy", "shared_pod_informer", 1)
+	good := overviewFixtureSnapshot(completeNode, completeDev, completeAlloc, "0.35", "6Gi")
+	transientAlloc := overviewFixtureSnapshot(completeNode, completeDev, incompleteOverviewCov("occupancy", "shared_pod_informer", "consumer_pending_or_changed"), "0.2", "4Gi")
+	transientNode := overviewFixtureSnapshot(incompleteOverviewCov("node", "shared_node_informer", "relisting"), incompleteOverviewCov("device", "shared_node_informer", "relisting"), completeAlloc, "0.2", "4Gi")
+	watchClosedAlloc := overviewFixtureSnapshot(completeNode, completeDev, incompleteOverviewCov("occupancy", "shared_pod_informer", "watch_closed"), "0.2", "4Gi")
+	mixedClosedAndReplay := overviewFixtureSnapshot(completeNode, completeDev, &pb.Coverage{
+		Entity:   "occupancy",
+		Complete: false,
+		Observed: 1,
+		Sources: []*pb.SourceState{
+			{Source: "shared_pod_informer", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"continuity": "watch_closed"}},
+			{Source: "pod_fact_replay", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"continuity": "dependent_fact_replay_pending"}},
+		},
+	}, "0.2", "4Gi")
+	watchClosedNodeWithTransientAlloc := overviewFixtureSnapshot(
+		incompleteOverviewCov("node", "shared_node_informer", "watch_closed"),
+		incompleteOverviewCov("device", "shared_node_informer", "watch_closed"),
+		incompleteOverviewCov("occupancy", "shared_pod_informer", "consumer_pending_or_changed"),
+		"0.2", "4Gi",
+	)
+	replayPendingWithUnmatchedIdentity := overviewFixtureSnapshot(completeNode, completeDev, &pb.Coverage{
+		Entity:   "occupancy",
+		Complete: false,
+		Observed: 0,
+		Sources: []*pb.SourceState{
+			{Source: "shared_node_informer", State: resourceview.Known},
+			{Source: "shared_pod_informer", State: resourceview.Known},
+			{Source: "hami_annotation:NVIDIA", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"scope": "hami_allocation_annotations", "completeness": "unmatched_allocation_identity"}},
+			{Source: "pod_fact_replay", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"continuity": "dependent_fact_replay_pending"}},
+		},
+	}, "0.2", "4Gi")
+	standaloneUnmatchedIdentity := overviewFixtureSnapshot(completeNode, completeDev, &pb.Coverage{
+		Entity:   "occupancy",
+		Complete: false,
+		Observed: 0,
+		Sources: []*pb.SourceState{
+			{Source: "shared_node_informer", State: resourceview.Known},
+			{Source: "shared_pod_informer", State: resourceview.Known},
+			{Source: "hami_annotation:NVIDIA", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"scope": "hami_allocation_annotations", "completeness": "unmatched_allocation_identity"}},
+		},
+	}, "0.2", "4Gi")
+	replayPendingWithMappingFailure := overviewFixtureSnapshot(completeNode, completeDev, &pb.Coverage{
+		Entity:   "occupancy",
+		Complete: false,
+		Observed: 0,
+		Sources: []*pb.SourceState{
+			{Source: "shared_node_informer", State: resourceview.Known},
+			{Source: "shared_pod_informer", State: resourceview.Known},
+			{Source: "hami_annotation:NVIDIA", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"scope": "hami_allocation_annotations", "completeness": "resource_mapping_unverified"}},
+			{Source: "pod_fact_replay", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"continuity": "dependent_fact_replay_pending"}},
+		},
+	}, "0.2", "4Gi")
+	replayPendingWithWatchForbidden := overviewFixtureSnapshot(completeNode, completeDev, &pb.Coverage{
+		Entity:   "occupancy",
+		Complete: false,
+		Observed: 0,
+		Sources: []*pb.SourceState{
+			{Source: "shared_node_informer", State: resourceview.Known},
+			{Source: "shared_pod_informer", State: resourceview.Unknown, Reason: "no_permission", Params: map[string]string{"continuity": "watch_forbidden"}},
+			{Source: "hami_annotation:NVIDIA", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"scope": "hami_allocation_annotations", "completeness": "unmatched_allocation_identity"}},
+			{Source: "pod_fact_replay", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"continuity": "dependent_fact_replay_pending"}},
+		},
+	}, "0.2", "4Gi")
+
+	t.Run("recovers transient allocation continuity on single retry", func(t *testing.T) {
+		src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{transientAlloc, good}}
+		svc := &OverviewService{source: src, retryDelay: time.Millisecond}
+		reply, err := svc.GetInventory(context.Background(), &pb.InventoryRequest{})
+		if err != nil {
+			t.Fatalf("GetInventory() error = %v", err)
+		}
+		if src.calls != 2 {
+			t.Fatalf("Snapshot calls = %d, want 2", src.calls)
+		}
+		if math.Abs(reply.GetSummary().GetComputeAllocatedRatio()-0.35) > 1e-9 {
+			t.Fatalf("summary = %+v, want compute=0.35 from retry snapshot", reply.GetSummary())
+		}
+	})
+
+	t.Run("recovers transient node relist even when derived DeviceCoverage has unmapped inventory", func(t *testing.T) {
+		nodeRelistingWithDerived := overviewFixtureSnapshot(
+			incompleteOverviewCov("node", "shared_node_informer", "relisting"),
+			&pb.Coverage{
+				Entity:   "device",
+				Complete: false,
+				Observed: 1,
+				Sources: []*pb.SourceState{
+					{Source: "shared_node_informer", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"continuity": "relisting"}},
+					{Source: "registered_device_inventory", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"completeness": "unmapped_or_unavailable_source"}},
+				},
+			},
+			completeAlloc,
+			"0.2", "4Gi",
+		)
+		src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{nodeRelistingWithDerived, good}}
+		svc := &OverviewService{source: src, retryDelay: time.Millisecond}
+		reply, err := svc.GetInventory(context.Background(), &pb.InventoryRequest{})
+		if err != nil {
+			t.Fatalf("GetInventory() error = %v", err)
+		}
+		if src.calls != 2 || !reply.GetNodeCoverage().GetComplete() {
+			t.Fatalf("calls=%d nodeCoverage=%+v", src.calls, reply.GetNodeCoverage())
+		}
+	})
+
+	t.Run("recovers transient allocation on verified card when DeviceCoverage is partial from another node", func(t *testing.T) {
+		partialDevCov := &pb.Coverage{
+			Entity:   "device",
+			Complete: false,
+			Observed: 1,
+			Sources: []*pb.SourceState{
+				{Source: "shared_node_informer", State: resourceview.Known},
+				{Source: "registered_device_inventory", State: resourceview.Unknown, Reason: "unverified", Params: map[string]string{"completeness": "unmapped_or_unavailable_source"}},
+			},
+		}
+		partialTransient := overviewFixtureSnapshot(completeNode, partialDevCov, incompleteOverviewCov("occupancy", "shared_pod_informer", "consumer_pending_or_changed"), "0.2", "4Gi")
+		partialRecovered := overviewFixtureSnapshot(completeNode, partialDevCov, completeAlloc, "0.35", "6Gi")
+		src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{partialTransient, partialRecovered}}
+		svc := &OverviewService{source: src, retryDelay: time.Millisecond}
+		reply, err := svc.GetInventory(context.Background(), &pb.InventoryRequest{})
+		if err != nil {
+			t.Fatalf("GetInventory() error = %v", err)
+		}
+		if src.calls != 2 || reply.GetDeviceCoverage().GetComplete() {
+			t.Fatalf("calls=%d deviceCoverage=%+v, want 2 calls and preserved partial DeviceCoverage", src.calls, reply.GetDeviceCoverage())
+		}
+		if math.Abs(reply.GetSummary().GetComputeAllocatedRatio()-0.35) > 1e-9 {
+			t.Fatalf("summary = %+v, want recovered compute=0.35", reply.GetSummary())
+		}
+	})
+
+	t.Run("recovers transient node relist on single retry", func(t *testing.T) {
+		src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{transientNode, good}}
+		svc := &OverviewService{source: src, retryDelay: time.Millisecond}
+		reply, err := svc.GetInventory(context.Background(), &pb.InventoryRequest{})
+		if err != nil {
+			t.Fatalf("GetInventory() error = %v", err)
+		}
+		if src.calls != 2 || !reply.GetNodeCoverage().GetComplete() {
+			t.Fatalf("calls=%d nodeCoverage=%+v", src.calls, reply.GetNodeCoverage())
+		}
+	})
+
+	t.Run("caps retry at one when transient state persists without fabricating allocations", func(t *testing.T) {
+		src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{transientAlloc, transientAlloc, good}}
+		svc := &OverviewService{source: src, retryDelay: time.Millisecond}
+		reply, err := svc.GetInventory(context.Background(), &pb.InventoryRequest{})
+		if err != nil {
+			t.Fatalf("GetInventory() error = %v", err)
+		}
+		if src.calls != 2 {
+			t.Fatalf("Snapshot calls = %d, want 2 (bounded 1 retry)", src.calls)
+		}
+		if reply.GetSummary() != nil && (reply.GetSummary().ComputeAllocatedRatio != nil || reply.GetSummary().MemoryAllocatedBytes != nil) {
+			t.Fatalf("unsynced retry fabricated allocation summary: %+v", reply.GetSummary())
+		}
+	})
+
+	t.Run("recovers dependent fact replay with unmatched allocation identity on single retry", func(t *testing.T) {
+		src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{replayPendingWithUnmatchedIdentity, good}}
+		svc := &OverviewService{source: src, retryDelay: time.Millisecond}
+		reply, err := svc.GetInventory(context.Background(), &pb.InventoryRequest{})
+		if err != nil {
+			t.Fatalf("GetInventory() error = %v", err)
+		}
+		if src.calls != 2 || math.Abs(reply.GetSummary().GetComputeAllocatedRatio()-0.35) > 1e-9 {
+			t.Fatalf("calls=%d summary=%+v, want 2 calls and recovered compute=0.35", src.calls, reply.GetSummary())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		snap resourceview.Snapshot
+	}{
+		{name: "watch_closed allocation", snap: watchClosedAlloc},
+		{name: "watch_closed plus replay pending", snap: mixedClosedAndReplay},
+		{name: "watch_closed node with transient alloc", snap: watchClosedNodeWithTransientAlloc},
+		{name: "standalone unmatched allocation identity", snap: standaloneUnmatchedIdentity},
+		{name: "replay pending plus resource mapping failure", snap: replayPendingWithMappingFailure},
+		{name: "replay pending plus watch_forbidden", snap: replayPendingWithWatchForbidden},
+	} {
+		t.Run("skips retry on "+tc.name, func(t *testing.T) {
+			src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{tc.snap, good}}
+			svc := &OverviewService{source: src, retryDelay: time.Millisecond}
+			if _, err := svc.GetInventory(context.Background(), &pb.InventoryRequest{}); err != nil {
+				t.Fatalf("GetInventory() error = %v", err)
+			}
+			if src.calls != 1 {
+				t.Fatalf("Snapshot calls = %d, want 1 (must not retry non-transient failure)", src.calls)
+			}
+		})
+	}
+
+	t.Run("skips retry under tight deadline and returns degraded snapshot", func(t *testing.T) {
+		src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{transientAlloc, good}}
+		svc := &OverviewService{source: src, retryDelay: 50 * time.Millisecond}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		reply, err := svc.GetInventory(ctx, &pb.InventoryRequest{})
+		if err != nil {
+			t.Fatalf("GetInventory() error = %v, want degraded HTTP 200 snapshot", err)
+		}
+		if src.calls != 1 || len(reply.Devices) != 1 {
+			t.Fatalf("calls=%d devices=%d, want 1/1", src.calls, len(reply.Devices))
+		}
+	})
+
+	t.Run("honors context cancellation during retry wait", func(t *testing.T) {
+		src := &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{transientAlloc, good}}
+		svc := &OverviewService{source: src, retryDelay: 5 * time.Second}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+		if _, err := svc.GetInventory(ctx, &pb.InventoryRequest{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("GetInventory() error = %v, want context.Canceled", err)
+		}
+		if src.calls != 1 {
+			t.Fatalf("Snapshot calls = %d, want 1", src.calls)
+		}
+	})
 }

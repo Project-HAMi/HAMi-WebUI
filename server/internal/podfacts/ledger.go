@@ -115,11 +115,19 @@ func (l *Ledger) Get(uid types.UID) (Entry, bool) {
 	return Entry{Assignment: assignment, InputRevision: revision, Facts: f, Occupancies: EffectiveOccupancies(f)}, true
 }
 
-func (l *Ledger) Snapshot() Inventory { return l.snapshot(Clone) }
+func (l *Ledger) Snapshot() Inventory { return l.snapshot(Clone, nil) }
 
 // AllocationSnapshot keeps every Pod identity for informer continuity. Device
 // accounting does not need the declarations of terminal or ordinary CPU Pods.
 func (l *Ledger) AllocationSnapshot() Inventory {
+	return l.AllocationSnapshotAfterRead(nil)
+}
+
+// AllocationSnapshotAfterRead invokes afterRead (if non-nil) immediately after
+// releasing the ledger read lock and capturing the immutable entry pointers,
+// before detaching and sorting copies. Callers can verify informer sequence
+// continuity at that point without holding the ledger lock.
+func (l *Ledger) AllocationSnapshotAfterRead(afterRead func()) Inventory {
 	return l.snapshot(func(f *Facts) *Facts {
 		view := *f
 		if f.Terminal || !slices.ContainsFunc(f.Containers, func(c Container) bool {
@@ -128,16 +136,19 @@ func (l *Ledger) AllocationSnapshot() Inventory {
 			view.Containers = nil
 		}
 		return Clone(&view)
-	})
+	}, afterRead)
 }
 
-func (l *Ledger) snapshot(clone func(*Facts) *Facts) Inventory {
+func (l *Ledger) snapshot(clone func(*Facts) *Facts, afterRead func()) Inventory {
 	l.mu.RLock()
 	entries := make([]Entry, 0, len(l.pods))
 	for uid, f := range l.pods {
 		entries = append(entries, Entry{Facts: f, InputRevision: l.revisions[uid], Assignment: l.assignments[uid]})
 	}
 	l.mu.RUnlock()
+	if afterRead != nil {
+		afterRead()
+	}
 	// Put replaces immutable records; detach them outside the lock so readers
 	// do not block informer updates while copying and aggregating the inventory.
 	for i := range entries {

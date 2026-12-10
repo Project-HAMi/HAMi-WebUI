@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"math"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -11,8 +12,11 @@ import (
 	"vgpu/internal/resourceview"
 )
 
+const overviewSnapshotRetryDelay = 50 * time.Millisecond
+
 type OverviewService struct {
-	source resourceview.SnapshotSource
+	source     resourceview.SnapshotSource
+	retryDelay time.Duration
 }
 
 func NewOverviewService(source *resourceview.ObservedSnapshotSource) *OverviewService {
@@ -24,7 +28,35 @@ func (s *OverviewService) GetInventory(ctx context.Context, _ *pb.InventoryReque
 	if err != nil {
 		return nil, err
 	}
+	if shouldRetryOverviewSnapshot(snapshot) {
+		delay := s.retryDelay
+		if delay <= 0 {
+			delay = overviewSnapshotRetryDelay
+		}
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > delay {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+				retrySnapshot, retryErr := s.source.Snapshot(ctx)
+				if retryErr != nil {
+					return nil, retryErr
+				}
+				snapshot = retrySnapshot
+			}
+		}
+	}
 	return makeInventory(snapshot).compactInventory(), nil
+}
+
+func shouldRetryOverviewSnapshot(snapshot resourceview.Snapshot) bool {
+	nodeTransient, allocTransient := resourceview.TransientContinuityScope(snapshot)
+	if snapshot.NodeCoverage != nil && !snapshot.NodeCoverage.GetComplete() {
+		return nodeTransient
+	}
+	return nodeTransient || allocTransient
 }
 
 // The homepage joins cards to node incarnations. Both sets must come from

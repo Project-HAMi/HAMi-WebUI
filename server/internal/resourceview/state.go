@@ -156,3 +156,74 @@ func ValidateCoverage(coverage *viewv1.Coverage) error {
 	}
 	return nil
 }
+
+// IsTransientContinuityReason reports whether a continuity parameter represents
+// a short-lived informer transition (relayout, replay, or concurrent update)
+// rather than an outage or permission error.
+func IsTransientContinuityReason(reason string) bool {
+	switch reason {
+	case "source_changed_during_snapshot",
+		"consumer_pending_or_changed",
+		"relist_required",
+		"relisting",
+		"awaiting_watch",
+		"dependent_fact_replay_pending":
+		return true
+	default:
+		return false
+	}
+}
+
+func coverageHasOnlyTransientContinuity(c *viewv1.Coverage) bool {
+	if c == nil || c.GetComplete() {
+		return false
+	}
+	hasPendingReplay := false
+	for _, source := range c.GetSources() {
+		if source != nil && source.GetState() != Known && source.GetState() != NotApplicable &&
+			source.GetParams()["continuity"] == "dependent_fact_replay_pending" {
+			hasPendingReplay = true
+			break
+		}
+	}
+	sawTransient := false
+	for _, source := range c.GetSources() {
+		if source == nil || source.GetState() == Known || source.GetState() == NotApplicable {
+			continue
+		}
+		if IsTransientContinuityReason(source.GetParams()["continuity"]) {
+			sawTransient = true
+			continue
+		}
+		// While async Pod fact replay is pending after a Node/catalog update,
+		// stale Pod records without the new Node UID can surface as
+		// unmatched_allocation_identity on the annotation source. Keep that
+		// combined state retryable while still rejecting independent watch,
+		// permission, or resource-mapping failures.
+		if hasPendingReplay &&
+			source.GetParams()["scope"] == "hami_allocation_annotations" &&
+			source.GetParams()["completeness"] == "unmatched_allocation_identity" {
+			continue
+		}
+		return false
+	}
+	return sawTransient
+}
+
+// TransientContinuityScope classifies whether incomplete node/device inventory
+// or per-device allocation coverage is caused solely by transient continuity
+// transitions (as opposed to disconnects, RBAC denials, or missing annotations).
+func TransientContinuityScope(snapshot Snapshot) (nodeTransient, allocTransient bool) {
+	if snapshot.NodeCoverage != nil && !snapshot.NodeCoverage.GetComplete() {
+		nodeTransient = coverageHasOnlyTransientContinuity(snapshot.NodeCoverage)
+	} else {
+		nodeTransient = coverageHasOnlyTransientContinuity(snapshot.DeviceCoverage)
+	}
+	for i := range snapshot.Devices {
+		if coverageHasOnlyTransientContinuity(snapshot.Devices[i].AllocationCoverage) {
+			allocTransient = true
+			break
+		}
+	}
+	return nodeTransient, allocTransient
+}

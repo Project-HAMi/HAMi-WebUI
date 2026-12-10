@@ -13,7 +13,6 @@ import (
 	"github.com/prometheus/common/model"
 	"k8s.io/apimachinery/pkg/types"
 
-	viewv1 "vgpu/api/observability/v1"
 	"vgpu/internal/data/prom"
 	"vgpu/internal/provider"
 	"vgpu/internal/resourceview"
@@ -306,7 +305,7 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 			break
 		}
 		nodeValid := snapshot.NodeCoverage.GetComplete() && resourceview.ValidateCoverage(snapshot.NodeCoverage) == nil
-		transientNode, transientAlloc := transientContinuityScope(snapshot)
+		transientNode, transientAlloc := resourceview.TransientContinuityScope(snapshot)
 		if !nodeValid {
 			if !transientNode {
 				break
@@ -337,7 +336,7 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	// The assembly time cannot establish when those nodes were last current.
 	// Pod completeness is assessed separately for each card's allocations.
 	if err == nil && (!snapshot.NodeCoverage.GetComplete() || resourceview.ValidateCoverage(snapshot.NodeCoverage) != nil) {
-		if transientNode, _ := transientContinuityScope(snapshot); transientNode {
+		if transientNode, _ := resourceview.TransientContinuityScope(snapshot); transientNode {
 			err = errors.New("inventory changed during retries")
 		} else {
 			err = errors.New("node inventory continuity is unverified")
@@ -555,32 +554,4 @@ func sampleInstanceError(samples provider.TelemetryRawFamilies, failedInstances 
 		}
 	}
 	return nil
-}
-
-func transientContinuityScope(snapshot resourceview.Snapshot) (nodeTransient, allocTransient bool) {
-	hasTransientSource := func(c *viewv1.Coverage) bool {
-		if c == nil || c.GetComplete() {
-			return false
-		}
-		for _, source := range c.GetSources() {
-			switch source.GetParams()["continuity"] {
-			case "source_changed_during_snapshot",
-				"consumer_pending_or_changed",
-				"relist_required",
-				"relisting",
-				"awaiting_watch",
-				"dependent_fact_replay_pending":
-				return true
-			}
-		}
-		return false
-	}
-	nodeTransient = hasTransientSource(snapshot.NodeCoverage) || hasTransientSource(snapshot.DeviceCoverage)
-	for i := range snapshot.Devices {
-		if hasTransientSource(snapshot.Devices[i].AllocationCoverage) {
-			allocTransient = true
-			break
-		}
-	}
-	return nodeTransient, allocTransient
 }

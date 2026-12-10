@@ -221,3 +221,90 @@ func TestContinuityAccessFailureKeepsExplicitReason(t *testing.T) {
 		t.Fatal("permission evidence hidden in internal parameters")
 	}
 }
+
+func TestContinuityBookmarkAdvancesRVWithoutBreakingSnapshotUnchanged(t *testing.T) {
+	s := newInformerContinuity("pods")
+	p := continuityPod("pod-1", "10")
+	listContinuity(s, "10", p)
+	o := metav1.ListOptions{ResourceVersion: "10"}
+	if err := s.allowWatch(o, true); err != nil {
+		t.Fatal(err)
+	}
+	upstream := watch.NewRaceFreeFake()
+	wrapped, err := s.wrapWatch(context.Background(), o, upstream, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wrapped.Stop()
+
+	before := s.snapshot()
+	upstream.Action(watch.Bookmark, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "200"}})
+	<-wrapped.ResultChan()
+
+	after := s.snapshot()
+	if !after.ready || after.rv != "200" {
+		t.Fatalf("bookmark did not advance rv while staying ready: %+v", after)
+	}
+	if !s.unchanged(before) {
+		t.Fatal("watch.Bookmark unexpectedly bumped sequence and invalidated unchanged()")
+	}
+	if healthy, reason := s.watchHealthy(before); !healthy || reason != "" {
+		t.Fatalf("watchHealthy after bookmark = (%t, %q), want (true, \"\")", healthy, reason)
+	}
+	if cov := continuityCoverage("pod", "shared_pod_informer", before, []metav1.Object{&p}, s.unchanged(before)); !cov.Complete {
+		t.Fatalf("coverage degraded after bookmark: %+v", cov)
+	}
+}
+
+func TestContinuityWatchHealthyDistinguishesOrdinaryEventsFromBreakOrRotation(t *testing.T) {
+	s := newInformerContinuity("pods")
+	p := continuityPod("pod-1", "10")
+	listContinuity(s, "10", p)
+	o := metav1.ListOptions{ResourceVersion: "10"}
+	if err := s.allowWatch(o, true); err != nil {
+		t.Fatal(err)
+	}
+	firstUpstream := watch.NewRaceFreeFake()
+	firstWrapped, err := s.wrapWatch(context.Background(), o, firstUpstream, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstWrapped.Stop()
+
+	before := s.snapshot()
+
+	// An ordinary object update on the same active watch generation changes
+	// sequence (breaking unchanged) while keeping watchHealthy true.
+	updated := p.DeepCopy()
+	updated.ResourceVersion = "11"
+	firstUpstream.Modify(updated)
+	<-firstWrapped.ResultChan()
+	if s.unchanged(before) {
+		t.Fatal("ordinary object update must increment sequence")
+	}
+	if healthy, reason := s.watchHealthy(before); !healthy || reason != "" {
+		t.Fatalf("ordinary update broke watchHealthy: (%t, %q)", healthy, reason)
+	}
+
+	// Closing the watch stream breaks watchHealthy and preserves exact reason.
+	firstUpstream.Stop()
+	awaitContinuity(t, func() bool { return !s.snapshot().ready })
+	if healthy, reason := s.watchHealthy(before); healthy || reason != "watch_closed" {
+		t.Fatalf("closed watch watchHealthy = (%t, %q), want (false, \"watch_closed\")", healthy, reason)
+	}
+
+	// Reconnecting on a new watch generation still fails watchHealthy against the older proof.
+	listContinuity(s, "20", *updated)
+	nextOpts := metav1.ListOptions{ResourceVersion: "20"}
+	if err := s.allowWatch(nextOpts, true); err != nil {
+		t.Fatal(err)
+	}
+	secondWrapped, err := s.wrapWatch(context.Background(), nextOpts, watch.NewRaceFreeFake(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondWrapped.Stop()
+	if healthy, reason := s.watchHealthy(before); healthy || reason != "source_changed_during_snapshot" {
+		t.Fatalf("rotated watch generation watchHealthy = (%t, %q), want (false, \"source_changed_during_snapshot\")", healthy, reason)
+	}
+}
