@@ -54,11 +54,13 @@ func (v *rawVNPUs) UnmarshalYAML(unmarshal func(interface{}) error) error {
 }
 
 type Parsed struct {
-	ResourceNames map[string]DeviceResourceNames
-	HamiVnpuCore  bool
-	Cambricon     *CambriconConfig
-	Ascend        map[string]AscendModel
-	Issues        []string
+	ResourceNames   map[string]DeviceResourceNames
+	ResourceMeta    map[string]ResourceMeta
+	ResourceVendors map[string]string
+	HamiVnpuCore    bool
+	Cambricon       *CambriconConfig
+	Ascend          map[string]AscendModel
+	Issues          []string
 
 	NodeResourceNames map[string]bool
 }
@@ -87,20 +89,105 @@ func Parse(data []byte) (Parsed, error) {
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return Parsed{}, fmt.Errorf("parse device-config.yaml: %w", err)
 	}
-	parsed := Parsed{Cambricon: document.Cambricon, HamiVnpuCore: document.VNPUs.HamiVnpuCore, Ascend: map[string]AscendModel{}}
-	parsed.NodeResourceNames = nodeResourceNames(document.Other)
-	parsed.ResourceNames = map[string]DeviceResourceNames{}
-	for kind, names := range map[string]*DeviceResourceNames{"NVIDIA": document.Nvidia, "DCU": document.Hygon, "HCU": document.HCU, "Mthreads": document.Mthreads} {
-		if names != nil {
-			parsed.ResourceNames[kind] = *names
+	parsed := Parsed{
+		ResourceNames:   map[string]DeviceResourceNames{},
+		Cambricon:       document.Cambricon,
+		HamiVnpuCore:    document.VNPUs.HamiVnpuCore,
+		Ascend:          map[string]AscendModel{},
+		ResourceMeta:    map[string]ResourceMeta{},
+		ResourceVendors: map[string]string{},
+	}
+	seenMeta := map[string]ResourceMeta{}
+	conflicted := map[string]bool{}
+	addResource := func(name string, meta ResourceMeta) {
+		if name == "" {
+			return
+		}
+		if conflicted[name] {
+			if prev := seenMeta[name]; prev.Vendor != meta.Vendor {
+				parsed.ResourceVendors[name] = ""
+			}
+			return
+		}
+		if prev, exists := seenMeta[name]; exists {
+			if prev != meta {
+				conflicted[name] = true
+				delete(parsed.ResourceMeta, name)
+				if prev.Vendor != meta.Vendor {
+					parsed.ResourceVendors[name] = ""
+				}
+				parsed.Issues = append(parsed.Issues, fmt.Sprintf("resource %q has conflicting definitions; keeping raw representation", name))
+			}
+			return
+		}
+		seenMeta[name] = meta
+		parsed.ResourceVendors[name] = meta.Vendor
+		if meta.Kind != "" {
+			parsed.ResourceMeta[name] = meta
+		}
+	}
+	addProvider := func(kind string, names DeviceResourceNames) {
+		parsed.ResourceNames[kind] = names
+		vendor := canonicalCatalogVendor(kind)
+		for _, field := range []struct {
+			name   string
+			subset DeviceResourceNames
+		}{
+			{names.Count, DeviceResourceNames{Count: names.Count}},
+			{names.Memory, DeviceResourceNames{Memory: names.Memory, MemoryFactor: names.MemoryFactor}},
+			{names.Compute, DeviceResourceNames{Compute: names.Compute}},
+			{names.MemoryPercentage, DeviceResourceNames{MemoryPercentage: names.MemoryPercentage}},
+		} {
+			if field.name == "" {
+				continue
+			}
+			meta, ok := matchDeviceResourceNames(kind, field.subset, field.name)
+			if !ok {
+				meta.Vendor = vendor
+			}
+			addResource(field.name, meta)
+		}
+	}
+
+	parsed.NodeResourceNames = nodeResourceNames(document.Other, addResource)
+	for _, provider := range []struct {
+		kind  string
+		names *DeviceResourceNames
+	}{
+		{"NVIDIA", document.Nvidia},
+		{"DCU", document.Hygon},
+		{"HCU", document.HCU},
+		{"Mthreads", document.Mthreads},
+	} {
+		if provider.names != nil {
+			addProvider(provider.kind, *provider.names)
 		}
 	}
 	if document.Metax != nil {
-		parsed.ResourceNames["Metax-GPU"] = DeviceResourceNames{Count: document.Metax.Count}
-		parsed.ResourceNames["Metax-SGPU"] = DeviceResourceNames{Count: document.Metax.VCount, Memory: document.Metax.VMemory, Compute: document.Metax.VCompute}
+		for _, provider := range []struct {
+			kind  string
+			names DeviceResourceNames
+		}{
+			{"Metax-GPU", DeviceResourceNames{Count: document.Metax.Count}},
+			{"Metax-SGPU", DeviceResourceNames{Count: document.Metax.VCount, Memory: document.Metax.VMemory, Compute: document.Metax.VCompute}},
+		} {
+			addProvider(provider.kind, provider.names)
+		}
 	}
 	if document.RemoteGPU != nil {
-		parsed.ResourceNames["RemoteGPU"] = DeviceResourceNames{Count: document.RemoteGPU.Count, Memory: document.RemoteGPU.Memory}
+		addProvider("RemoteGPU", DeviceResourceNames{Count: document.RemoteGPU.Count, Memory: document.RemoteGPU.Memory})
+	}
+	if c := document.Cambricon; c != nil {
+		for _, item := range []struct {
+			name string
+			meta ResourceMeta
+		}{
+			{c.ResourceCountName, ResourceMeta{Kind: "count", Vendor: "MLU"}},
+			{c.ResourceCoreName, ResourceMeta{Kind: "core", Unit: "%", Vendor: "MLU"}},
+			{c.ResourceMemoryName, ResourceMeta{Kind: "memory", Unit: "MiB", Vendor: "MLU", MemoryFactor: 256}},
+		} {
+			addResource(item.name, item.meta)
+		}
 	}
 	for i, raw := range document.VNPUs.Configs {
 		if raw.CommonWord == "" {
@@ -139,31 +226,42 @@ func Parse(data []byte) (Parsed, error) {
 			parsed.Issues = append(parsed.Issues, fmt.Sprintf("vnpus %q has no positive aiCore, so template compute shares are unknown", raw.CommonWord))
 		}
 		parsed.Ascend[raw.CommonWord] = model
+		addResource(model.ResourceName, model.resourceMeta("count"))
+		addResource(model.ResourceCoreName, model.resourceMeta("core"))
+		addResource(model.ResourceMemoryName, model.resourceMeta("memory"))
 	}
 	return parsed, nil
 }
 
 // These HAMi config fields name accelerator resources but do not identify
 // devices. Keep them separate from the provider mappings used for Pod accounting.
-func nodeResourceNames(sections map[string]any) map[string]bool {
+// Only resources with verified upstream HAMi unit/factor semantics receive
+// structured ResourceMeta; profile, non-linear, or non-percent core resources stay raw.
+func nodeResourceNames(sections map[string]any, addResource func(string, ResourceMeta)) map[string]bool {
 	names := map[string]bool{}
-	add := func(section any, fields ...string) {
+	add := func(section any, meta ResourceMeta, fields ...string) {
 		config, _ := section.(map[any]any)
 		for _, field := range fields {
 			if name, ok := config[field].(string); ok && name != "" {
 				names[name] = true
+				addResource(name, meta)
 			}
 		}
 	}
 	chips, _ := sections["iluvatars"].([]any)
 	for _, chip := range chips {
-		add(chip, "resourceCountName", "resourceMemoryName", "resourceCoreName")
+		add(chip, ResourceMeta{Kind: "count", Vendor: "Iluvatar"}, "resourceCountName")
+		add(chip, ResourceMeta{Kind: "core", Unit: "%", Vendor: "Iluvatar"}, "resourceCoreName")
+		add(chip, ResourceMeta{Kind: "memory", Unit: "MiB", Vendor: "Iluvatar", MemoryFactor: 256}, "resourceMemoryName")
 	}
-	add(sections["enflame"], "resourceNameGCU", "resourceNameDRSGCU", "resourceNameGCUMemory", "resourceNameGCUCore", "resourceNameVGCU", "resourceNameVGCUPercentage")
-	add(sections["kunlun"], "resourceCountName", "resourceVCountName", "resourceVMemoryName")
-	add(sections["awsneuron"], "resourceCountName", "resourceCoreName")
-	add(sections["amd"], "resourceCountName", "resourceCoreName", "resourceMemoryName", "resourceMemoryPercentageName")
-	add(sections["vastai"], "resourceCountName")
-	add(sections["biren"], "resourceCountName")
+	add(sections["enflame"], ResourceMeta{Vendor: "Enflame"}, "resourceNameGCU", "resourceNameDRSGCU", "resourceNameGCUMemory", "resourceNameGCUCore", "resourceNameVGCU", "resourceNameVGCUPercentage")
+	add(sections["kunlun"], ResourceMeta{Vendor: "Kunlunxin"}, "resourceCountName", "resourceVCountName", "resourceVMemoryName")
+	add(sections["awsneuron"], ResourceMeta{Vendor: "AWS"}, "resourceCountName", "resourceCoreName")
+	add(sections["amd"], ResourceMeta{Kind: "count", Vendor: "AMD"}, "resourceCountName")
+	add(sections["amd"], ResourceMeta{Kind: "core", Unit: "%", Vendor: "AMD"}, "resourceCoreName")
+	add(sections["amd"], ResourceMeta{Kind: "memory", Unit: "MiB", Vendor: "AMD"}, "resourceMemoryName")
+	add(sections["amd"], ResourceMeta{Kind: "memory_percentage", Unit: "%", Vendor: "AMD"}, "resourceMemoryPercentageName")
+	add(sections["vastai"], ResourceMeta{Vendor: "Vastai"}, "resourceCountName")
+	add(sections["biren"], ResourceMeta{Vendor: "Biren"}, "resourceCountName")
 	return names
 }

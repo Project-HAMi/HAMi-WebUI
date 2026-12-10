@@ -332,6 +332,7 @@ export const buildResourcePillData = ({
   memoryMiB = null,
   memoryPercent = null,
   raw = [],
+  pendingPods = 0,
 } = {}, t) => {
   const rawList = Array.isArray(raw) ? raw.filter(Boolean) : [];
   const hasCardCount = cardCount != null && Number.isFinite(Number(cardCount)) && Number(cardCount) > 0;
@@ -372,7 +373,13 @@ export const buildResourcePillData = ({
   }
 
   let memoryText = '--';
-  if (hasMemoryMiB) {
+  if (hasMemoryMiB && Number(memoryMiB) > 0 && hasMemoryPercent) {
+    const mibText = formatMemoryGiB(Number(memoryMiB));
+    const pct = round2(Number(memoryPercent));
+    memoryText = `${mibText} + ${pct}%`;
+    tooltipParts.push(t('task.group.resourceSummaryMemory', { value: mibText }));
+    tooltipParts.push(t('task.group.memoryPercent', { value: pct }));
+  } else if (hasMemoryMiB) {
     memoryText = formatMemoryGiB(Number(memoryMiB));
     tooltipParts.push(t('task.group.resourceSummaryMemory', { value: memoryText }));
   } else if (hasMemoryPercent) {
@@ -386,12 +393,19 @@ export const buildResourcePillData = ({
   const segments = [cardsText, computeText, memoryText, ...rawList];
   tooltipParts.push(...rawList);
   const joined = tooltipParts.join(sep);
+  const unallocatedPending = !requested && Number(pendingPods) > 0 ? Number(pendingPods) : 0;
+  let title = joined;
+  if (requested && joined) {
+    title = t('task.group.resourceSummaryRequested', { value: joined });
+  } else if (unallocatedPending > 0 && joined) {
+    title = t('task.group.resourceSummaryAllocatedPending', { value: joined, count: unallocatedPending }, unallocatedPending);
+  }
 
   return {
     requested: Boolean(requested),
     rawOnly: false,
     segments,
-    title: requested && joined ? t('task.group.resourceSummaryRequested', { value: joined }) : joined,
+    title,
   };
 };
 

@@ -38,7 +38,17 @@
     "preallocated": true,
     "allocatedContainers": [
       "trainer"
-    ]
+    ],
+    "totalNodes": 0,
+    "reasonBreakdown": [],
+    "hasUnrecognizedClauses": false,
+    "preallocatedNode": "",
+    "bindPhase": "",
+    "lastFeedbackAt": "",
+    "bindFailureAt": "",
+    "bindFailureMessage": "",
+    "diagnosticStage": "bound",
+    "failureCode": ""
   },
   "events": [
     {
@@ -54,5 +64,7 @@
   ],
   "eventStatus": "available",
   "eventsIncomplete": false,
-  "eventsFetchedAt": "2023-11-14T22:13:20Z"
+  "eventsFetchedAt": "2023-11-14T22:13:20Z",
+  "nodeLock": null,
+  "targetNodeUid": ""
 }

@@ -306,3 +306,167 @@ remotegpu:
 		t.Fatalf("remotegpu AllResourceNames = %v, want %v", gotRemote, wantRemote)
 	}
 }
+
+func TestSnapshotLookupResourceCoversAllVendorsAndMemoryFactors(t *testing.T) {
+	parsed := parseFixture(t, "hami-v2.10.0.yaml")
+	snap := &Snapshot{}
+	snap.LoadParsed(parsed)
+
+	// Vendors with verified upstream HAMi count, percent compute, and MiB/factor memory semantics get structured metadata.
+	for name, want := range map[string]ResourceMeta{
+		"nvidia.com/gpu":                 {Kind: "count", Unit: "", Vendor: "NVIDIA"},
+		"nvidia.com/gpumem":              {Kind: "memory", Unit: "MiB", Vendor: "NVIDIA"},
+		"nvidia.com/gpucores":            {Kind: "core", Unit: "%", Vendor: "NVIDIA"},
+		"nvidia.com/gpumem-percentage":   {Kind: "memory_percentage", Unit: "%", Vendor: "NVIDIA"},
+		"hygon.com/dcunum":               {Kind: "count", Unit: "", Vendor: "DCU"},
+		"hygon.com/dcumem":               {Kind: "memory", Unit: "MiB", Vendor: "DCU"},
+		"hygon.com/dcucores":             {Kind: "core", Unit: "%", Vendor: "DCU"},
+		"huawei.com/Ascend910B2":         {Kind: "count", Unit: "", Vendor: "Ascend"},
+		"huawei.com/Ascend910B2-memory":  {Kind: "memory", Unit: "MiB", Vendor: "Ascend"},
+		"huawei.com/Ascend910B2-core":    {Kind: "core", Unit: "%", Vendor: "Ascend"},
+		"amd.com/gpu":                    {Kind: "count", Unit: "", Vendor: "AMD"},
+		"amd.com/gpumem":                 {Kind: "memory", Unit: "MiB", Vendor: "AMD"},
+		"amd.com/gpucores":               {Kind: "core", Unit: "%", Vendor: "AMD"},
+		"metax-tech.com/gpu":             {Kind: "count", Unit: "", Vendor: "Metax"},
+		"metax-tech.com/sgpu":            {Kind: "count", Unit: "", Vendor: "Metax"},
+		"metax-tech.com/vcore":           {Kind: "core", Unit: "%", Vendor: "Metax"},
+		"metax-tech.com/vmemory":         {Kind: "memory", Unit: "MiB", Vendor: "Metax", MemoryFactor: 1024, AllowQuantityUnit: true},
+		"cambricon.com/vmlu":             {Kind: "count", Unit: "", Vendor: "MLU"},
+		"cambricon.com/mlu.smlu.vcore":   {Kind: "core", Unit: "%", Vendor: "MLU"},
+		"cambricon.com/mlu.smlu.vmemory": {Kind: "memory", Unit: "MiB", Vendor: "MLU", MemoryFactor: 256},
+		"mthreads.com/vgpu":              {Kind: "count", Unit: "", Vendor: "Mthreads"},
+		"mthreads.com/sgpu-memory":       {Kind: "memory", Unit: "MiB", Vendor: "Mthreads", MemoryFactor: 512},
+		"iluvatar.ai/MR-V100-vgpu":       {Kind: "count", Unit: "", Vendor: "Iluvatar"},
+		"iluvatar.ai/MR-V100.vCore":      {Kind: "core", Unit: "%", Vendor: "Iluvatar"},
+		"iluvatar.ai/MR-V100.vMem":       {Kind: "memory", Unit: "MiB", Vendor: "Iluvatar", MemoryFactor: 256},
+	} {
+		got, ok := snap.LookupResource(name)
+		if !ok || got != want {
+			t.Errorf("LookupResource(%q) = %+v, %v; want %+v, true", name, got, ok, want)
+		}
+		if !snap.HasResource(name) {
+			t.Errorf("HasResource(%q) = false, want true", name)
+		}
+	}
+
+	// Vendors with non-percent core counts (Mthreads 1/16 slices, AWS Neuron cores), DRS/profile slices,
+	// or non-linear memory trimming remain recognized by HasResource/VendorOfResource while staying raw.
+	for name, wantVendor := range map[string]string{
+		"mthreads.com/sgpu-core":    "Mthreads",
+		"enflame.com/gcu":           "Enflame",
+		"enflame.com/drs-gcu":       "Enflame",
+		"enflame.com/gcu-memory":    "Enflame",
+		"enflame.com/gcu-core":      "Enflame",
+		"kunlunxin.com/vxpu":        "Kunlunxin",
+		"kunlunxin.com/vxpu-memory": "Kunlunxin",
+		"aws.amazon.com/neuron":     "AWS",
+		"aws.amazon.com/neuroncore": "AWS",
+		"vastaitech.com/va":         "Vastai",
+		"birentech.com/gpu":         "Biren",
+	} {
+		if !snap.HasResource(name) {
+			t.Errorf("HasResource(%q) = false, want true", name)
+		}
+		if gotVendor := snap.VendorOfResource(name); gotVendor != wantVendor {
+			t.Errorf("VendorOfResource(%q) = %q, want %q", name, gotVendor, wantVendor)
+		}
+		if got, ok := snap.LookupResource(name); ok {
+			t.Errorf("LookupResource(%q) = %+v, true; want raw (false) to preserve original quantity/semantics", name, got)
+		}
+	}
+
+	// Prefix-based built-in resources (native MIG slices, AMD aliases) must stay raw in fallback lookup.
+	for _, rawKey := range []string{"nvidia.com/mig-1g.5gb", "amd.com/gpu-memory", "amd.com/gpu-cores", "amd.com/gpu"} {
+		if got, ok := LookupFallbackResource(rawKey); ok {
+			t.Errorf("LookupFallbackResource(%q) = %+v, true; want raw (false)", rawKey, got)
+		}
+	}
+
+	// Custom NVIDIA names work and preserve configured memoryFactor for exact MiB conversion,
+	// while keys defined with conflicting semantics across providers remain raw with an issue.
+	customParsed, err := Parse([]byte(`
+nvidia:
+  resourceCountName: custom.io/gpu
+  resourceMemoryName: custom.io/gpumem
+  resourceCoreName: custom.io/gpucores
+  resourceMemoryPercentageName: custom.io/gpumem-pct
+  memoryFactor: 1024
+awsneuron:
+  resourceCoreName: custom.io/gpu
+cambricon:
+  resourceMemoryName: custom.io/gpu
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	customSnap := &Snapshot{}
+	customSnap.LoadParsed(customParsed)
+	if !customSnap.HasResource("custom.io/gpu") {
+		t.Fatal("conflicting key must remain known to HasResource")
+	}
+	if owner := customSnap.VendorOfResource("custom.io/gpu"); owner != "" {
+		t.Fatalf("owner of conflicting cross-vendor key = %q, want empty", owner)
+	}
+	if got, ok := customSnap.LookupResource("custom.io/gpu"); ok {
+		t.Fatalf("conflicting key LookupResource = %+v, true; want raw (false)", got)
+	}
+	if len(customParsed.Issues) != 1 || !strings.Contains(customParsed.Issues[0], "custom.io/gpu") {
+		t.Fatalf("conflicting key issues = %v, want single conflict issue for custom.io/gpu", customParsed.Issues)
+	}
+	if got, ok := customSnap.LookupResource("custom.io/gpumem"); !ok || got != (ResourceMeta{Kind: "memory", Unit: "MiB", Vendor: "NVIDIA", MemoryFactor: 1024}) {
+		t.Fatalf("custom memory with memoryFactor=1024 = %+v, %v", got, ok)
+	}
+	if !customSnap.HasResource("custom.io/gpumem-pct") {
+		t.Fatal("HasResource must include MemoryPercentage")
+	}
+
+	// Conflicting memory definitions across NVIDIA and DCU must deterministically stay raw
+	// across repeated parses, while identical repeated definitions keep structured metadata.
+	conflictYAML := []byte(`
+nvidia:
+  resourceMemoryName: corp.io/mem
+  memoryFactor: 1024
+hygon:
+  resourceMemoryName: corp.io/mem
+  memoryFactor: 1
+iluvatars:
+  - chipName: BI-V100
+    resourceCoreName: iluvatar.ai/vcuda-core
+  - chipName: MR-V100
+    resourceCoreName: iluvatar.ai/vcuda-core
+`)
+	for i := 0; i < 64; i++ {
+		p, err := Parse(conflictYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &Snapshot{}
+		s.LoadParsed(p)
+		if !s.HasResource("corp.io/mem") {
+			t.Fatalf("iter %d: corp.io/mem must remain discoverable via HasResource", i)
+		}
+		if got, ok := s.LookupResource("corp.io/mem"); ok {
+			t.Fatalf("iter %d: conflicting corp.io/mem resolved to %+v, want raw", i, got)
+		}
+		if owner := s.VendorOfResource("corp.io/mem"); owner != "" {
+			t.Fatalf("iter %d: conflicting corp.io/mem vendor = %q, want empty", i, owner)
+		}
+		if len(p.Issues) != 1 || !strings.Contains(p.Issues[0], "corp.io/mem") {
+			t.Fatalf("iter %d: issues = %v, want single conflict issue for corp.io/mem", i, p.Issues)
+		}
+		if got, ok := s.LookupResource("iluvatar.ai/vcuda-core"); !ok || got != (ResourceMeta{Kind: "core", Unit: "%", Vendor: "Iluvatar"}) {
+			t.Fatalf("iter %d: identical repeated iluvatar core = %+v, %v", i, got, ok)
+		}
+	}
+
+	// Struct-constructed snapshots without Parse() still resolve via LookupResource.
+	directSnap := &Snapshot{
+		State: StateLoaded,
+		ResourceNames: map[string]DeviceResourceNames{
+			"NVIDIA": {Count: "corp.io/gpu", Memory: "corp.io/mem"},
+		},
+	}
+	if got, ok := directSnap.LookupResource("corp.io/mem"); !ok || got != (ResourceMeta{Kind: "memory", Unit: "MiB", Vendor: "NVIDIA"}) {
+		t.Fatalf("direct snapshot LookupResource = %+v, %v", got, ok)
+	}
+}

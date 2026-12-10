@@ -19,4 +19,20 @@ message SchedulingPodReply {
   string event_status = 3;
   bool events_incomplete = 4;
   string events_fetched_at = 5;
+  // Current live node lock annotation on the Pod's verified preallocated/bound node (separate from bind failure events).
+  SchedulingNodeLock node_lock = 6;
+  // Verified current UID of the Pod's bound or preallocated target node when observable in the Node informer cache.
+  string target_node_uid = 7;
+}
+
+message SchedulingNodeLock {
+  string node_name = 1;
+  string node_uid = 2;
+  string raw_value = 3;
+  string locked_at = 4;
+  string holder_namespace = 5;
+  string holder_pod_name = 6;
+  // present, not_found, replaced, or unreadable (empty when the lock annotation carries no holder identity).
+  string holder_status = 7;
+  bool is_self_pod = 8;
 }

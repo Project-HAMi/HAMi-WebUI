@@ -224,6 +224,34 @@ test('buildResourcePillData and renderResourceSummaryPill handle soft-split, mem
   assert.equal(rawOnlyPill.rawOnly, true);
   assert.deepEqual(rawOnlyPill.segments, ['rdma/hca: 1']);
   assert.equal(rawOnlyPill.title, '申请：rdma/hca: 1');
+
+  const mixedMemPill = buildResourcePillData({
+    requested: true,
+    cardCount: 2,
+    compute: 25,
+    memoryMiB: 90000,
+    memoryPercent: 50,
+  }, tZhReal);
+  assert.deepEqual(mixedMemPill.segments, ['2', '0.25', '87.89 GiB + 50%']);
+  assert.equal(mixedMemPill.title, '申请：2 卡，0.25 卡等效算力，87.89 GiB 显存，50% 显存');
+
+  const partialAllocZh = buildResourcePillData({
+    requested: false,
+    cardCount: 3,
+    compute: 120,
+    memoryMiB: 49152,
+    pendingPods: 1,
+  }, tZhReal);
+  assert.equal(partialAllocZh.title, '已分配：3 卡，1.2 卡等效算力，48 GiB 显存（另有 1 个待调度 Pod 未计入）');
+
+  const partialAllocEn = buildResourcePillData({
+    requested: false,
+    cardCount: 3,
+    compute: 120,
+    memoryMiB: 49152,
+    pendingPods: 2,
+  }, tEnReal);
+  assert.equal(partialAllocEn.title, 'Allocated: 3 cards, 1.2 card-equiv compute, 48 GiB memory (2 pending Pods not included)');
 });
 
 test('resolution notes, allocation states, option lists, and member hints stay consistent', () => {

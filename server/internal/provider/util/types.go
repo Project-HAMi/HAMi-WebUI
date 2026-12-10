@@ -25,6 +25,8 @@ var ErrTelemetryUnavailable = errors.New("telemetry unavailable")
 
 const (
 	AssignedNodeAnnotations = "hami.io/vgpu-node"
+	AssignedTimeAnnotations = "hami.io/vgpu-time"
+	BindPhaseAnnotation     = "hami.io/bind-phase"
 
 	ResourcePoolAnnotations = "hami.io/resource-pool"
 	FlavorAnnotations       = "hami.io/flavor"

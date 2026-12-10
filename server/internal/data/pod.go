@@ -44,6 +44,7 @@ type podRepo struct {
 	log                     *log.Helper
 	podIndexer              cache.Indexer
 	schedulingResourceNames map[corev1.ResourceName]struct{}
+	baseSchedulingIndexKeys schedulingIndexQuery
 	resolvedScheduling      atomic.Pointer[resolvedSchedulingResources]
 	schedulingEvents        *schedulingEventReader
 	ascend                  ascend.Decoder
@@ -74,6 +75,7 @@ func NewPodRepo(data *Data, logger log.Logger, config *conf.Bootstrap, catalog d
 		pods:                    make(map[k8stypes.UID]*biz.PodInfo),
 		log:                     log.NewHelper(logger),
 		schedulingResourceNames: resources,
+		baseSchedulingIndexKeys: buildSchedulingIndexKeys(resources),
 		schedulingEvents:        newSchedulingEventReader(eventsClient),
 		ascend:                  ascend.Decoder{Catalog: catalog, Policy: config.GetAscend().GetAnnotationlessPodMode()},
 	}
@@ -1038,34 +1040,24 @@ func (r *podRepo) recognizedGPUDispatchResources() map[corev1.ResourceName]struc
 	if r != nil {
 		extra = len(r.schedulingResourceNames)
 	}
-	out := make(map[corev1.ResourceName]struct{}, extra+8)
+	builtIns := devicecatalog.BuiltinNativeAcceleratorNames()
+	out := make(map[corev1.ResourceName]struct{}, extra+len(builtIns))
 	if r != nil {
 		for name := range r.schedulingResourceNames {
 			out[name] = struct{}{}
 		}
 	}
-	for _, builtIn := range []corev1.ResourceName{
-		"nvidia.com/gpu", "nvidia.com/gpucores", "nvidia.com/gpumem", "nvidia.com/gpumem-percentage", "amd.com/gpu",
-	} {
-		out[builtIn] = struct{}{}
+	for _, builtIn := range builtIns {
+		out[corev1.ResourceName(builtIn)] = struct{}{}
 	}
 	if r != nil && r.factsCatalog != nil {
 		if snap := r.factsCatalog.Snapshot(); snap != nil && snap.Loaded() {
-			for _, names := range snap.ResourceNames {
-				for _, n := range []string{names.Count, names.Memory, names.Compute, names.MemoryPercentage} {
-					if n != "" {
-						out[corev1.ResourceName(n)] = struct{}{}
-					}
-				}
+			for _, name := range snap.AllResourceNames() {
+				out[corev1.ResourceName(name)] = struct{}{}
 			}
 			for _, dialect := range r.factAllocationDialects() {
 				for _, name := range dialect.CatalogResourceNames(snap) {
 					out[name] = struct{}{}
-				}
-			}
-			for n := range snap.NodeResourceNames {
-				if n != "" {
-					out[corev1.ResourceName(n)] = struct{}{}
 				}
 			}
 		}
@@ -1077,9 +1069,7 @@ func isRecognizedAcceleratorResource(name corev1.ResourceName, recognized map[co
 	if _, ok := recognized[name]; ok {
 		return true
 	}
-	v := string(name)
-	return (strings.HasPrefix(v, "nvidia.com/mig-") && len(v) > len("nvidia.com/mig-")) ||
-		(strings.HasPrefix(v, "amd.com/gpu-") && len(v) > len("amd.com/gpu-"))
+	return devicecatalog.IsBuiltinDynamicAcceleratorResource(string(name))
 }
 
 func buildPodContainerSummaries(

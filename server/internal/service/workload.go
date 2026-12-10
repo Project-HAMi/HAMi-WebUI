@@ -329,7 +329,8 @@ func (s *WorkloadService) GetWorkloadRankings(ctx context.Context) (*pb.Workload
 func mergeWorkloads(allocated []*pb.ContainerReply, pods []*biz.SchedulingPod) []*pb.ContainerReply {
 	items := make([]*pb.ContainerReply, 0, len(allocated)+len(pods))
 	bound := make(map[string]bool)
-	allocatedIdentities := make(map[string]bool)
+	allocatedIdentities := make(map[string]bool, len(allocated))
+	allocatedByPod := make(map[string][]*pb.ContainerReply)
 	projected := make(map[string]bool)
 	unbound := make([]*pb.ContainerReply, 0)
 	for _, item := range allocated {
@@ -342,6 +343,7 @@ func mergeWorkloads(allocated []*pb.ContainerReply, pods []*biz.SchedulingPod) [
 		items = append(items, item)
 		bound[item.PodUid] = true
 		allocatedIdentities[workloadIdentity(item.PodUid, item.Name)] = true
+		allocatedByPod[item.PodUid] = append(allocatedByPod[item.PodUid], item)
 	}
 	for _, pod := range pods {
 		if bound[pod.UID] && pod.NodeName == "" {
@@ -349,8 +351,17 @@ func mergeWorkloads(allocated []*pb.ContainerReply, pods []*biz.SchedulingPod) [
 			continue
 		}
 		scheduling := schedulingPodReply(pod)
+		if pod.Stage == "allocation_failed" || pod.BindPhase == "failed" {
+			// Preserve allocation accounting on existing rows while still surfacing
+			// active device-plugin allocation failures, including Pods whose custom
+			// resource names were not expanded into scheduling.Requests.
+			for _, existing := range allocatedByPod[pod.UID] {
+				existing.Scheduling = scheduling
+			}
+		}
 		for i, request := range scheduling.Requests {
-			if !hasPositiveSchedulingRequest(request) || allocatedIdentities[workloadIdentity(pod.UID, request.Container)] {
+			id := workloadIdentity(pod.UID, request.Container)
+			if !hasPositiveSchedulingRequest(request) || allocatedIdentities[id] {
 				continue
 			}
 			row := &pb.ContainerReply{
@@ -369,7 +380,7 @@ func mergeWorkloads(allocated []*pb.ContainerReply, pods []*biz.SchedulingPod) [
 				row.StatusDetail = containerStatusDetailReply(pod.Requests[i].StatusDetail)
 			}
 			items = append(items, row)
-			projected[workloadIdentity(pod.UID, request.Container)] = true
+			projected[id] = true
 		}
 	}
 	// Keep reservations that no request row represents.

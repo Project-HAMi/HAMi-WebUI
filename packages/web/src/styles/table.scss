@@ -207,6 +207,7 @@
 .task-gpu-cell-info {
   display: inline-flex;
   align-items: center;
+  white-space: nowrap;
 }
 
 .task-gpu-cell-segment {
@@ -236,5 +237,55 @@
 
   .task-gpu-cell-segment {
     border-left-color: #fed7aa;
+  }
+}
+
+// Shared by the pod-row and group-row scheduling triggers. Scoped copies cannot
+// see each other's classes, so the chevron, hover, and focus ring live here.
+.scheduling-reason-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #697886;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color 140ms ease;
+
+  &::after {
+    content: '';
+    display: inline-block;
+    width: 5px;
+    height: 8px;
+    flex: none;
+    margin-left: -2px;
+    background: #939ea9;
+    clip-path: polygon(0 10%, 20% 0, 100% 50%, 20% 100%, 0 90%, 66% 50%);
+    transition: background-color 140ms ease, transform 140ms ease;
+  }
+
+  &:hover,
+  &:focus-visible,
+  &:active {
+    color: var(--td-brand-color, #2563eb);
+
+    .scheduling-reason-affordance {
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    &::after {
+      background: currentColor;
+      transform: translateX(1px);
+    }
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--td-brand-color, #2563eb);
+    outline-offset: 2px;
+    border-radius: 3px;
   }
 }

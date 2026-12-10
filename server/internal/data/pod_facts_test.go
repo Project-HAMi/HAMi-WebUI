@@ -22,6 +22,7 @@ import (
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/podfacts"
 	"vgpu/internal/provider/ascend"
+	"vgpu/internal/provider/nvidia"
 	"vgpu/internal/provider/util"
 	"vgpu/internal/resourceview"
 )
@@ -583,4 +584,28 @@ func TestOnFactsPodAtomicSubmitPreventsLostNodeUID(t *testing.T) {
 			t.Fatalf("concurrent updates lost NodeAssignment UID: final=%+v", r.facts.NodeAssignment(p.UID))
 		}
 	})
+}
+
+func TestFactCandidatesIncludeMemoryPercentageAndNodeResourcesFromCatalog(t *testing.T) {
+	catalog := loadedTestCatalog(t)
+	catalog.ResourceNames = map[string]devicecatalog.DeviceResourceNames{
+		"NVIDIA": {Count: "custom.io/gpu", MemoryPercentage: "custom.io/gpumem-pct"},
+	}
+	catalog.NodeResourceNames = map[string]bool{"iluvatar.ai/MR-V100-vgpu": true}
+
+	if !nvidia.NewInventoryDialect().OwnsResource("custom.io/gpu", catalog) ||
+		!nvidia.NewInventoryDialect().OwnsResource("custom.io/gpumem-pct", catalog) {
+		t.Fatal("NVIDIA dialect must own custom keys loaded from device-config")
+	}
+
+	for _, resName := range []corev1.ResourceName{"custom.io/gpumem-pct", "iluvatar.ai/MR-V100-vgpu"} {
+		p := factTestPod()
+		p.Annotations = nil
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{resName: resource.MustParse("1")}
+		r := factRepo(t, &mutableCatalog{current: catalog}, p)
+		entry := factEntry(t, r, p)
+		if entry.Facts.Candidate != podfacts.CandidateAccelerator {
+			t.Fatalf("resource %q not recognized as accelerator candidate: %s", resName, entry.Facts.Candidate)
+		}
+	}
 }

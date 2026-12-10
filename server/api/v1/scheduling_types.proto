@@ -22,6 +22,49 @@ message SchedulingPod {
   repeated SchedulingConstraint constraints = 13;
   bool preallocated = 14;
   repeated string allocated_containers = 15;
+  int32 total_nodes = 16;
+  repeated SchedulingReasonBreakdown reason_breakdown = 17;
+  bool has_unrecognized_clauses = 18;
+  string preallocated_node = 19;
+  // Value of hami.io/bind-phase ("allocating", "success", "failed", or "").
+  string bind_phase = 20;
+  // Latest normalized timestamp across same-UID scheduling feedback events (RFC3339).
+  // Empty when events are absent or unavailable; never substituted with condition.transition_at or events_fetched_at.
+  string last_feedback_at = 21;
+  // Failure details for bind, post-bind device allocation, or kubelet admission failures:
+  // - Unbound bind failure: message from active same-UID BindingFailed event or bind-specific
+  //   SchedulerError condition; timestamp populated only from verified BindingFailed events.
+  // - Bound allocation or admission failure: message from Pod.Status.Message or post-bind
+  //   UnexpectedAdmissionError/NumaRefitFailed events; timestamp from verified failure events,
+  //   falling back to Pod.Status.StartTime as a pod-start reference when absent.
+  string bind_failure_at = 22;
+  string bind_failure_message = 23;
+  // Authoritative Pod-level diagnostic stage derived on the backend:
+  // waiting, gated, preallocated, bind_failed, allocating, allocation_failed,
+  // node_admission_failed, bound_unobserved, bound, terminating, finished, or unknown.
+  string diagnostic_stage = 24;
+  // Authoritative failure sub-code derived on the backend for bind/allocation/admission failures:
+  // bind_node_lock, bind_failed, allocation_no_binding_pod, allocation_numa_refit,
+  // allocation_mig, allocation_failed, node_admission_failed, or "".
+  string failure_code = 25;
+}
+
+message SchedulingReasonBreakdown {
+  string code = 1;
+  // hami, kubernetes, or unknown.
+  string source = 2;
+  int32 node_count = 3;
+  // Numerator and denominator from "<k>/<n> <Code>" when present:
+  // for AllocatedCardsInsufficientRequest, numerator is matched cards out of denominator;
+  // for card-level HAMi reasons, numerator is failing cards out of denominator candidate cards.
+  int32 card_numerator = 4;
+  int32 card_denominator = 5;
+  string resource_name = 6;
+  // True for non-candidate background clauses demoted behind target HAMi card reasons.
+  bool background = 7;
+  string raw_clause = 8;
+  // Non-zero group identifier linking multiple HAMi clauses emitted for the same node group.
+  int32 clause_group = 9;
 }
 
 message SchedulingCondition {
@@ -53,6 +96,10 @@ message SchedulingResource {
 message SchedulingConstraint {
   string name = 1;
   string value = 2;
+  // Semantic device constraint kind when recognized by the backend (e.g. useGpuType,
+  // noUseGpuType, useGpuUuid, noUseGpuUuid, vgpuMode, vnpuMode, numaBind, linkBind,
+  // sgpuQosPolicy, sgpuAppClass, nodePolicy, gpuPolicy, numaAlignment), or "".
+  string kind = 3;
 }
 
 message SchedulingEvent {

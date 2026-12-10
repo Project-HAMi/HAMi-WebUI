@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 	"vgpu/internal/biz"
 	"vgpu/internal/conf"
 	"vgpu/internal/devicecatalog"
+	"vgpu/internal/podfacts"
 	"vgpu/internal/provider/util"
 
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
@@ -23,15 +27,13 @@ import (
 const (
 	schedulingGPUIndex         = "scheduling-gpu-candidate"
 	schedulingAssignedIndexKey = "hami-assigned"
+	hamiNodeLockAnnotation     = "hami.io/mutex.lock"
 )
 
-var defaultSchedulingResources = []string{
-	"nvidia.com/gpu", "nvidia.com/gpucores", "nvidia.com/gpumem", "nvidia.com/gpumem-percentage",
-}
-
 var defaultSchedulingResourceMap = func() map[corev1.ResourceName]struct{} {
-	m := make(map[corev1.ResourceName]struct{}, len(defaultSchedulingResources))
-	for _, name := range defaultSchedulingResources {
+	defaults := devicecatalog.DefaultSchedulingFallbackNames()
+	m := make(map[corev1.ResourceName]struct{}, len(defaults))
+	for _, name := range defaults {
 		m[corev1.ResourceName(name)] = struct{}{}
 	}
 	return m
@@ -65,8 +67,9 @@ func schedulingResources(config *conf.Scheduling) (map[corev1.ResourceName]struc
 	if len(configured) > 64 {
 		return nil, fmt.Errorf("scheduling.resource_names supports at most 64 resource names")
 	}
-	result := make(map[corev1.ResourceName]struct{}, len(defaultSchedulingResources)+len(configured))
-	for _, name := range defaultSchedulingResources {
+	defaults := devicecatalog.DefaultSchedulingFallbackNames()
+	result := make(map[corev1.ResourceName]struct{}, len(defaults)+len(configured))
+	for _, name := range defaults {
 		result[corev1.ResourceName(name)] = struct{}{}
 	}
 	for _, name := range configured {
@@ -80,8 +83,9 @@ func schedulingResources(config *conf.Scheduling) (map[corev1.ResourceName]struc
 
 func mergeSchedulingResources(base map[corev1.ResourceName]struct{}, snapshot *devicecatalog.Snapshot) map[corev1.ResourceName]struct{} {
 	catalogNames := snapshot.AllResourceNames()
-	result := make(map[corev1.ResourceName]struct{}, len(defaultSchedulingResources)+len(base)+len(catalogNames))
-	for _, name := range defaultSchedulingResources {
+	defaults := devicecatalog.DefaultSchedulingFallbackNames()
+	result := make(map[corev1.ResourceName]struct{}, len(defaults)+len(base)+len(catalogNames))
+	for _, name := range defaults {
 		result[corev1.ResourceName(name)] = struct{}{}
 	}
 	for name := range base {
@@ -129,6 +133,9 @@ func (r *podRepo) schedulingResourcesSnapshot() (*devicecatalog.Snapshot, map[co
 	snap := r.deviceCatalogSnapshot()
 	if snap == nil || !snap.Loaded() {
 		if len(r.schedulingResourceNames) > 0 {
+			if len(r.baseSchedulingIndexKeys) > 0 {
+				return snap, r.schedulingResourceNames, r.baseSchedulingIndexKeys
+			}
 			return snap, r.schedulingResourceNames, buildSchedulingIndexKeys(r.schedulingResourceNames)
 		}
 		return snap, defaultSchedulingResourceMap, defaultSchedulingIndexKeys
@@ -224,9 +231,53 @@ func (r *podRepo) schedulingIndex(obj interface{}) ([]string, error) {
 	}
 }
 
+func hasHAMiDeviceAdmissionEvidence(message string) bool {
+	lower := strings.ToLower(message)
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"no binding pod found",
+		"device number not matched",
+		"mig-parted",
+		"numa refit",
+		"no available slice device found for annotated gpu",
+		"no realised mig allocation found for pod",
+		"resolve allocated nvidia devices",
+		"record mig runtime placement",
+		"hami.io/",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeviceAdmissionFailed(pod *corev1.Pod) bool {
+	if pod == nil || pod.Status.Phase != corev1.PodFailed {
+		return false
+	}
+	return pod.Status.Reason == "UnexpectedAdmissionError" ||
+		strings.TrimSpace(pod.Annotations[util.BindPhaseAnnotation]) == "failed"
+}
+
+func isHAMiDeviceAdmissionFailure(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if strings.TrimSpace(pod.Annotations[util.BindPhaseAnnotation]) == "failed" {
+		return true
+	}
+	return pod.Status.Reason == "UnexpectedAdmissionError" && hasHAMiDeviceAdmissionEvidence(pod.Status.Message)
+}
+
 func schedulingStage(pod *corev1.Pod) string {
 	if pod.DeletionTimestamp != nil {
 		return "terminating"
+	}
+	if isDeviceAdmissionFailed(pod) {
+		return "allocation_failed"
 	}
 	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return "finished"
@@ -267,11 +318,13 @@ func (r *podRepo) ListSchedulingPods(ctx context.Context) ([]*biz.SchedulingPod,
 		}
 		pod := obj.(*corev1.Pod)
 		// A finished Pod holds no allocation, as in the allocation list.
-		if biz.IsPodInTerminatedState(pod) {
+		// Retain non-deleting device-plugin admission failures (UnexpectedAdmissionError /
+		// bind-phase=failed) so they remain directly diagnosable instead of vanishing.
+		if biz.IsPodInTerminatedState(pod) && (pod.DeletionTimestamp != nil || !isDeviceAdmissionFailed(pod)) {
 			continue
 		}
 		stage := schedulingStage(pod)
-		if pod.Spec.NodeName != "" || stage == "waiting" || stage == "gated" || stage == "unknown" {
+		if pod.Spec.NodeName != "" || stage == "waiting" || stage == "gated" || stage == "unknown" || stage == "allocation_failed" {
 			result = append(result, r.schedulingPodViewWith(pod, false, snapshot, resourceNames))
 		}
 	}
@@ -326,7 +379,16 @@ func (r *podRepo) GetSchedulingPod(ctx context.Context, namespace, name, uid str
 	if err != nil {
 		return nil, err
 	}
-	return &biz.SchedulingDetail{Pod: r.schedulingPodViewWith(pod, true, snapshot, resourceNames), Events: events}, nil
+	view := r.schedulingPodViewWith(pod, true, snapshot, resourceNames)
+	enrichSchedulingPodFromEvents(view, pod, events)
+	view.FinalizeDiagnosis()
+	targetNodeUID, nodeLock := r.observeTargetNodeEvidence(pod, view)
+	return &biz.SchedulingDetail{
+		Pod:           view,
+		Events:        events,
+		TargetNodeUID: targetNodeUID,
+		NodeLock:      nodeLock,
+	}, nil
 }
 
 func (r *podRepo) schedulingPod(pod *corev1.Pod) *biz.SchedulingPod {
@@ -339,11 +401,15 @@ func (r *podRepo) schedulingPodView(pod *corev1.Pod, detail bool) *biz.Schedulin
 }
 
 func (r *podRepo) schedulingPodViewWith(pod *corev1.Pod, detail bool, snapshot *devicecatalog.Snapshot, resourceNames map[corev1.ResourceName]struct{}) *biz.SchedulingPod {
+	preallocatedNode := strings.TrimSpace(pod.Annotations[util.AssignedNodeAnnotations])
+	bindPhase := strings.TrimSpace(pod.Annotations[util.BindPhaseAnnotation])
 	result := &biz.SchedulingPod{
 		Name: pod.Name, Namespace: pod.Namespace, UID: string(pod.UID),
 		CreatedAt: pod.CreationTimestamp.Time, SchedulerName: pod.Spec.SchedulerName,
 		NodeName: pod.Spec.NodeName, Stage: schedulingStage(pod), ReasonSource: "unknown",
-		Preallocated: pod.Annotations[util.AssignedNodeAnnotations] != "",
+		Preallocated:     preallocatedNode != "",
+		PreallocatedNode: preallocatedNode,
+		BindPhase:        bindPhase,
 	}
 	for _, condition := range pod.Status.Conditions {
 		if condition.Type == corev1.PodScheduled {
@@ -351,13 +417,41 @@ func (r *podRepo) schedulingPodViewWith(pod *corev1.Pod, detail bool, snapshot *
 			result.Condition = &biz.SchedulingCondition{Status: string(condition.Status), Reason: condition.Reason,
 				Message: message, TransitionAt: condition.LastTransitionTime.Time, MessageTruncated: truncated}
 			if result.Stage == "waiting" && condition.Status == corev1.ConditionFalse {
-				result.ReasonCodes, result.ReasonSource = schedulingReasons(condition.Message, resourceNames)
+				if result.PreallocatedNode != "" && condition.Reason == "SchedulerError" && isBindFailureConditionMessage(message) {
+					if lockedNode, ok := extractBindMessageNode(message); !ok || lockedNode == result.PreallocatedNode {
+						result.BindFailureMessage = message
+					}
+				}
+				parsed := parseSchedulingMessage(condition.Message, pod.Spec.SchedulerName, resourceNames)
+				result.TotalNodes = parsed.TotalNodes
+				result.ReasonCodes = parsed.ReasonCodes
+				result.ReasonSource = parsed.ReasonSource
+				result.ReasonBreakdown = parsed.Breakdown
+				result.HasUnrecognizedClauses = parsed.HasUnrecognizedClause
 			}
 			break
 		}
 	}
 	for _, gate := range pod.Spec.SchedulingGates {
 		result.Gates = append(result.Gates, gate.Name)
+	}
+	if result.Stage == "allocation_failed" {
+		if pod.Status.Reason == "UnexpectedAdmissionError" {
+			result.ReasonCodes = []string{"UnexpectedAdmissionError"}
+			if isHAMiDeviceAdmissionFailure(pod) {
+				result.ReasonSource = "hami"
+			} else {
+				result.ReasonSource = "kubernetes"
+			}
+		} else if isHAMiDeviceAdmissionFailure(pod) {
+			result.ReasonSource = "hami"
+		}
+		if msg := strings.TrimSpace(pod.Status.Message); msg != "" {
+			result.BindFailureMessage, _ = boundedSchedulingText(msg, 16*1024)
+		}
+		if pod.Status.StartTime != nil {
+			result.BindFailureAt = pod.Status.StartTime.Time
+		}
 	}
 	if result.Stage == "gated" {
 		result.ReasonCodes, result.ReasonSource = []string{"SchedulingGated"}, "kubernetes"
@@ -394,6 +488,7 @@ func (r *podRepo) schedulingPodViewWith(pod *corev1.Pod, detail bool, snapshot *
 		}
 		r.mutex.RUnlock()
 	}
+	result.FinalizeDiagnosis()
 	return result
 }
 
@@ -427,20 +522,22 @@ func schedulingContainerStatus(pod *corev1.Pod, ctr corev1.Container, kind strin
 	return status, detail
 }
 
+// schedulingContainerRequestWith matches HAMi's resource precedence by reading
+// Limits first and falling back to Requests for omitted keys.
 func schedulingContainerRequestWith(ctr corev1.Container, kind string, snapshot *devicecatalog.Snapshot, resourceNames map[corev1.ResourceName]struct{}) biz.SchedulingContainerRequest {
 	result := biz.SchedulingContainerRequest{Container: ctr.Name, ContainerKind: kind}
 	var seen map[corev1.ResourceName]struct{}
-	for name, quantity := range ctr.Resources.Requests {
+	for name, quantity := range ctr.Resources.Limits {
 		if _, ok := resourceNames[name]; !ok {
 			continue
 		}
 		if seen == nil {
-			seen = make(map[corev1.ResourceName]struct{}, len(ctr.Resources.Requests))
+			seen = make(map[corev1.ResourceName]struct{}, len(ctr.Resources.Limits))
 		}
 		seen[name] = struct{}{}
 		result.Resources = append(result.Resources, schedulingResource(snapshot, name, quantity))
 	}
-	for name, quantity := range ctr.Resources.Limits {
+	for name, quantity := range ctr.Resources.Requests {
 		if _, ok := resourceNames[name]; !ok {
 			continue
 		}
@@ -454,27 +551,141 @@ func schedulingContainerRequestWith(ctr corev1.Container, kind string, snapshot 
 }
 
 func schedulingResource(snapshot *devicecatalog.Snapshot, name corev1.ResourceName, quantity resource.Quantity) biz.SchedulingResource {
-	result := biz.SchedulingResource{Name: string(name), Value: quantity.String(), Kind: "raw"}
-	switch name {
-	case "nvidia.com/gpu":
-		result.Kind, result.Vendor = "count", biz.NvidiaGPUDevice
-	case "nvidia.com/gpucores":
-		result.Kind, result.Unit, result.Vendor = "core", "%", biz.NvidiaGPUDevice
-	case "nvidia.com/gpumem":
-		result.Kind, result.Unit, result.Vendor = "memory", "MiB", biz.NvidiaGPUDevice
-	case "nvidia.com/gpumem-percentage":
-		result.Kind, result.Unit, result.Vendor = "memory_percentage", "%", biz.NvidiaGPUDevice
-	default:
-		// HAMi's Ascend memory is in MiB and its core request a percentage, as for NVIDIA.
-		if _, role, ok := snapshot.AscendResource(string(name)); ok {
-			result.Kind, result.Vendor = role, biz.AscendGPUDevice
-			result.Unit = map[string]string{"memory": "MiB", "core": "%"}[role]
+	raw := biz.SchedulingResource{Name: string(name), Value: quantity.String(), Kind: "raw"}
+	// Loaded HAMi device-config is authoritative for every key it declares: when a
+	// configured key intentionally omits display metadata (e.g. non-percent core counts
+	// or profile/slice resources), keep it raw rather than falling back to defaults.
+	var (
+		meta devicecatalog.ResourceMeta
+		ok   bool
+	)
+	if m, found := snapshot.LookupResource(string(name)); found {
+		meta, ok = m, true
+	} else if !snapshot.HasResource(string(name)) {
+		if m, found := devicecatalog.LookupFallbackResource(string(name)); found {
+			meta, ok = m, true
 		}
 	}
-	if result.Kind != "raw" {
-		result.Value = quantity.AsDec().String()
+	if !ok {
+		return raw
 	}
-	return result
+	val, structured := formatStructuredSchedulingValue(meta, quantity)
+	if !structured {
+		return raw
+	}
+	return biz.SchedulingResource{
+		Name:   string(name),
+		Value:  val,
+		Unit:   meta.Unit,
+		Kind:   meta.Kind,
+		Vendor: meta.Vendor,
+	}
+}
+
+func formatStructuredSchedulingValue(meta devicecatalog.ResourceMeta, quantity resource.Quantity) (string, bool) {
+	if meta.Kind != "memory" || (meta.MemoryFactor <= 1 && !meta.AllowQuantityUnit) {
+		return quantity.AsDec().String(), true
+	}
+	v, valid := quantity.AsInt64()
+	if !valid || v < 0 {
+		return "", false
+	}
+	if quantity.Format == resource.BinarySI {
+		if !meta.AllowQuantityUnit {
+			return "", false
+		}
+		const bytesPerMiB = 1024 * 1024
+		if v%bytesPerMiB != 0 {
+			return "", false
+		}
+		mib := v / bytesPerMiB
+		if mib > math.MaxInt32 {
+			return "", false
+		}
+		return strconv.FormatInt(mib, 10), true
+	}
+	if meta.AllowQuantityUnit {
+		// DecimalSI/DecimalExponent quantities that canonicalize with a letter suffix
+		// (e.g. 1048576000 -> "1048576k", "1G", "1e3") cannot be distinguished from
+		// explicit decimal units after Quantity canonicalization; keep them raw.
+		if strings.IndexFunc(quantity.String(), func(r rune) bool {
+			return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		}) >= 0 {
+			return "", false
+		}
+	}
+	factor := int64(meta.MemoryFactor)
+	if factor <= 1 {
+		return strconv.FormatInt(v, 10), true
+	}
+	if v > int64(math.MaxInt32)/factor {
+		return "", false
+	}
+	return strconv.FormatInt(v*factor, 10), true
+}
+
+type deviceConstraintSpec struct {
+	name string
+	kind string
+}
+
+var knownDeviceConstraintAnnotations = []deviceConstraintSpec{
+	{"nvidia.com/use-gputype", "useGpuType"},
+	{"nvidia.com/nouse-gputype", "noUseGpuType"},
+	{"nvidia.com/use-gpuuuid", "useGpuUuid"},
+	{"nvidia.com/nouse-gpuuuid", "noUseGpuUuid"},
+	{"nvidia.com/vgpu-mode", "vgpuMode"},
+	{"nvidia.com/numa-bind", "numaBind"},
+	{"huawei.com/vnpu-mode", "vnpuMode"},
+	{"hygon.com/use-dcutype", "useGpuType"},
+	{"hygon.com/nouse-dcutype", "noUseGpuType"},
+	{"hygon.com/use-gpuuuid", "useGpuUuid"},
+	{"hygon.com/nouse-gpuuuid", "noUseGpuUuid"},
+	{"cambricon.com/use-mlutype", "useGpuType"},
+	{"cambricon.com/nouse-mlutype", "noUseGpuType"},
+	{"cambricon.com/use-gpuuuid", "useGpuUuid"},
+	{"cambricon.com/nouse-gpuuuid", "noUseGpuUuid"},
+	{"amd.com/use-gputype", "useGpuType"},
+	{"amd.com/nouse-gputype", "noUseGpuType"},
+	{"amd.com/use-gpu-uuid", "useGpuUuid"},
+	{"amd.com/nouse-gpu-uuid", "noUseGpuUuid"},
+	{"amd.com/link-bind", "linkBind"},
+	{"metax-tech.com/use-gpuuuid", "useGpuUuid"},
+	{"metax-tech.com/nouse-gpuuuid", "noUseGpuUuid"},
+	{"metax-tech.com/sgpu-qos-policy", "sgpuQosPolicy"},
+	{"metax-tech.com/sgpu-app-class", "sgpuAppClass"},
+	{"mthreads.ai/use-gpuuuid", "useGpuUuid"},
+	{"mthreads.ai/nouse-gpuuuid", "noUseGpuUuid"},
+	{"baidu.com/use-gpuuuid", "useGpuUuid"},
+	{"baidu.com/nouse-gpuuuid", "noUseGpuUuid"},
+	{"birentech.com/use-biren", "useGpuType"},
+	{"birentech.com/nouse-biren", "noUseGpuType"},
+	{"birentech.com/use-gpuuuid", "useGpuUuid"},
+	{"birentech.com/nouse-gpuuuid", "noUseGpuUuid"},
+	{"vastaitech.com/use-va", "useGpuType"},
+	{"vastaitech.com/nouse-va", "noUseGpuType"},
+	{"vastaitech.com/use-gpuuuid", "useGpuUuid"},
+	{"vastaitech.com/nouse-gpuuuid", "noUseGpuUuid"},
+	{"enflame.com/use-gpuuuid", "useGpuUuid"},
+	{"enflame.com/nouse-gpuuuid", "noUseGpuUuid"},
+	{"aws.amazon.com/use-neuron-uuid", "useGpuUuid"},
+	{"aws.amazon.com/nouse-neuron-uuid", "noUseGpuUuid"},
+	{"hami.io/node-scheduler-policy", "nodePolicy"},
+	{"hami.io/gpu-scheduler-policy", "gpuPolicy"},
+	{"hami.io/numa-alignment", "numaAlignment"},
+}
+
+func dynamicHAMiUUIDConstraintKind(key string) string {
+	if !strings.HasSuffix(key, "-uuid") {
+		return ""
+	}
+	if strings.HasPrefix(key, "hami.io/use-") && len(key) > len("hami.io/use--uuid") {
+		return "useGpuUuid"
+	}
+	if strings.HasPrefix(key, "hami.io/no-use-") && len(key) > len("hami.io/no-use--uuid") {
+		return "noUseGpuUuid"
+	}
+	return ""
 }
 
 func schedulingConstraints(pod *corev1.Pod) []biz.SchedulingConstraint {
@@ -482,9 +693,22 @@ func schedulingConstraints(pod *corev1.Pod) []biz.SchedulingConstraint {
 	for key, value := range pod.Spec.NodeSelector {
 		result = append(result, biz.SchedulingConstraint{Name: "nodeSelector." + key, Value: value})
 	}
-	for _, key := range []string{"nvidia.com/use-gputype", "nvidia.com/nouse-gputype", "nvidia.com/use-gpuuuid", "nvidia.com/nouse-gpuuuid", "hami.io/node-scheduler-policy", "hami.io/gpu-scheduler-policy", "nvidia.com/numa-bind", "amd.com/link-bind"} {
-		if value := pod.Annotations[key]; value != "" {
-			result = append(result, biz.SchedulingConstraint{Name: key, Value: value})
+	seenAnno := make(map[string]struct{}, len(knownDeviceConstraintAnnotations))
+	for _, spec := range knownDeviceConstraintAnnotations {
+		seenAnno[spec.name] = struct{}{}
+		if value := pod.Annotations[spec.name]; value != "" {
+			result = append(result, biz.SchedulingConstraint{Name: spec.name, Value: value, Kind: spec.kind})
+		}
+	}
+	for key, value := range pod.Annotations {
+		if value == "" {
+			continue
+		}
+		if _, dup := seenAnno[key]; dup {
+			continue
+		}
+		if kind := dynamicHAMiUUIDConstraintKind(key); kind != "" {
+			result = append(result, biz.SchedulingConstraint{Name: key, Value: value, Kind: kind})
 		}
 	}
 	appendJSON := func(name string, value interface{}) {
@@ -508,84 +732,412 @@ func schedulingConstraints(pod *corev1.Pod) []biz.SchedulingConstraint {
 	return result
 }
 
-var hamiSchedulingReasons = []string{
-	"CardInsufficientMemory", "CardInsufficientCore", "CardComputeUnitsExhausted", "CardTimeSlicingExhausted",
-	"NodeInsufficientDevice", "AllocatedCardsInsufficientRequest", "CardTypeMismatch", "CardUuidMismatch",
-	"CardNotHealth", "CardCordoned", "ExclusiveDeviceAllocateConflict", "NumaNotFit", "CardMigTopologyInfeasible", "ResourceQuotaNotFit",
-	"CardNotFoundCustomFilterRule", "ModeNotFit", "GPULinkNotFit",
+func isTrustedFailedSchedulingSource(pod *biz.SchedulingPod, src string) bool {
+	if pod == nil || src == "" {
+		return false
+	}
+	sched := strings.TrimSpace(pod.SchedulerName)
+	if sched == "" {
+		sched = corev1.DefaultSchedulerName
+	}
+	if src == sched {
+		return true
+	}
+	return sched == corev1.DefaultSchedulerName && src == "kube-scheduler"
 }
 
-var schedulingToken = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]*`)
-
-var insufficientResource = regexp.MustCompile(`(?i)\binsufficient\s+([a-z0-9][a-z0-9_./-]*)`)
-var missingPVC = regexp.MustCompile(`(?i)\bpersistentvolumeclaims?\s+["'][^"'\r\n]+["']\s+not\s+found\b`)
-
-func schedulingReasons(message string, resourceNames map[corev1.ResourceName]struct{}) ([]string, string) {
-	if strings.TrimSpace(message) == "" {
-		return nil, "unknown"
+// isTrustedHAMiExtenderSource verifies a HAMi-specific event (FilteringFailed / BindingFailed).
+// HAMi records its configurable --scheduler-name as EventSource.Component, which may differ
+// from Pod.spec.schedulerName when deployed as an extender behind default-scheduler or a custom
+// scheduler profile. Allow non-matching sources only when corroborated by HAMi Pod state or a
+// trusted FailedScheduling event from Pod.spec.schedulerName (never on an unwatched NoFeedback Pod).
+func isTrustedHAMiExtenderSource(pod *biz.SchedulingPod, src string, hasTrustedFailedScheduling bool) bool {
+	if pod == nil || src == "" {
+		return false
 	}
-	tokens := make(map[string]bool)
-	for _, token := range schedulingToken.FindAllString(insufficientResource.ReplaceAllString(message, ""), -1) {
-		tokens[token] = true
+	sched := strings.TrimSpace(pod.SchedulerName)
+	if sched == "" {
+		sched = corev1.DefaultSchedulerName
 	}
-	result := make([]string, 0)
-	hami, kube := false, false
-	for _, code := range hamiSchedulingReasons {
-		if tokens[code] {
-			result = append(result, code)
-			hami = true
+	if src == sched {
+		return true
+	}
+	if (sched == corev1.DefaultSchedulerName || sched == "hami-scheduler") && (src == "hami-scheduler" || src == "HAMi") {
+		return true
+	}
+	return hasTrustedFailedScheduling || pod.PreallocatedNode != "" || pod.BindPhase != "" || pod.ReasonSource == "hami" || pod.ReasonSource == "mixed"
+}
+
+var bindMessageNodePattern = regexp.MustCompile(`(?i)\b(?:node\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)\s+(?:has been locked|is locked|lock\b|to be unlocked)|node=([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?))`)
+
+func extractBindMessageNode(message string) (string, bool) {
+	match := bindMessageNodePattern.FindStringSubmatch(message)
+	if match == nil {
+		return "", false
+	}
+	if match[1] != "" {
+		return match[1], true
+	}
+	if match[2] != "" {
+		return match[2], true
+	}
+	return "", false
+}
+
+func bindMessagesCorrespond(a, b string) bool {
+	sa := strings.TrimSpace(a)
+	sb := strings.TrimSpace(b)
+	if sa == "" || sb == "" {
+		return false
+	}
+	return sa == sb || strings.Contains(sa, sb) || strings.Contains(sb, sa)
+}
+
+func isBindFailureConditionMessage(message string) bool {
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if biz.HasBindNodeLockEvidence(lower) {
+		return true
+	}
+	if strings.Contains(lower, "binding rejected") ||
+		strings.Contains(lower, "failed to bind") ||
+		strings.Contains(lower, "error binding") {
+		return true
+	}
+	return isBindEndpointTransportError(trimmed)
+}
+
+func parseHAMiAssignedTime(rawPod *corev1.Pod) (time.Time, bool) {
+	if rawPod == nil {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(rawPod.Annotations[util.AssignedTimeAnnotations])
+	if raw == "" {
+		return time.Time{}, false
+	}
+	sec, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(sec, 0).UTC(), true
+}
+
+func bindFailureMatchesCurrentReservation(rawPod *corev1.Pod, pod *biz.SchedulingPod, latestBindFail *biz.SchedulingEvent) bool {
+	if pod == nil || latestBindFail == nil {
+		return false
+	}
+	if pod.PreallocatedNode == "" {
+		return true
+	}
+	if eventNode, ok := extractBindMessageNode(latestBindFail.Message); ok && eventNode != pod.PreallocatedNode {
+		return false
+	}
+	assignedAt, hasAssignedAt := parseHAMiAssignedTime(rawPod)
+	if hasAssignedAt {
+		if latestBindFail.LastObservedAt.Before(assignedAt) {
+			return false
+		}
+		if latestBindFail.LastObservedAt.After(assignedAt) {
+			return true
 		}
 	}
-	insufficient := make(map[string]bool)
-	for _, match := range insufficientResource.FindAllStringSubmatch(message, -1) {
-		name := strings.TrimRight(match[1], ".")
-		switch strings.ToLower(name) {
-		case "cpu":
-			insufficient["InsufficientCPU"] = true
-		case "memory":
-			insufficient["InsufficientHostMemory"] = true
-		default:
-			if _, configured := resourceNames[corev1.ResourceName(name)]; configured {
-				insufficient["ExtendedResourceUnavailable"] = true
+	// Same-second reservation or missing hami.io/vgpu-time: require current bind-failure
+	// condition corroboration for the same failure rather than attributing an unrelated event.
+	condMsg := strings.TrimSpace(pod.BindFailureMessage)
+	if condMsg == "" {
+		return false
+	}
+	if bindMessagesCorrespond(condMsg, latestBindFail.Message) {
+		return true
+	}
+	evNode, evHasNode := extractBindMessageNode(latestBindFail.Message)
+	condNode, condHasNode := extractBindMessageNode(condMsg)
+	return evHasNode && condHasNode && evNode == pod.PreallocatedNode && condNode == pod.PreallocatedNode
+}
+
+func preferBindFailureEvent(pod *biz.SchedulingPod, current, candidate *biz.SchedulingEvent) bool {
+	if candidate == nil {
+		return false
+	}
+	if current == nil || candidate.LastObservedAt.After(current.LastObservedAt) {
+		return true
+	}
+	if !candidate.LastObservedAt.Equal(current.LastObservedAt) {
+		return false
+	}
+	return bindMessagesCorrespond(pod.BindFailureMessage, candidate.Message) &&
+		!bindMessagesCorrespond(pod.BindFailureMessage, current.Message)
+}
+
+func enrichSchedulingPodFromEvents(pod *biz.SchedulingPod, rawPod *corev1.Pod, events biz.SchedulingEvents) {
+	if pod == nil || events.Status != "available" || len(events.Items) == 0 {
+		return
+	}
+	var (
+		latestFeedback             time.Time
+		latestBindFail             *biz.SchedulingEvent
+		latestBindSucceedAt        time.Time
+		latestRefitFail            *biz.SchedulingEvent
+		latestAdmissionFail        *biz.SchedulingEvent
+		latestFilterAt             time.Time
+		latestFilterSucceedAt      time.Time
+		hasTrustedFailedScheduling bool
+	)
+	// Pass 1: trusted FailedScheduling strictly from Pod.spec.schedulerName.
+	for i := range events.Items {
+		ev := &events.Items[i]
+		if ev.Reason != "FailedScheduling" {
+			continue
+		}
+		if !isTrustedFailedSchedulingSource(pod, strings.TrimSpace(ev.Source)) {
+			continue
+		}
+		hasTrustedFailedScheduling = true
+		if ev.LastObservedAt.After(latestFeedback) {
+			latestFeedback = ev.LastObservedAt
+		}
+	}
+	// Pass 2: HAMi-specific FilteringFailed, FilteringSucceed, BindingFailed, BindingSucceed,
+	// NumaRefitFailed, and kubelet UnexpectedAdmissionError events.
+	for i := range events.Items {
+		ev := &events.Items[i]
+		src := strings.TrimSpace(ev.Source)
+		switch ev.Reason {
+		case "FilteringFailed":
+			if !isTrustedHAMiExtenderSource(pod, src, hasTrustedFailedScheduling) {
+				continue
+			}
+			if ev.LastObservedAt.After(latestFeedback) {
+				latestFeedback = ev.LastObservedAt
+			}
+			if ev.LastObservedAt.After(latestFilterAt) {
+				latestFilterAt = ev.LastObservedAt
+			}
+		case "FilteringSucceed":
+			if !isTrustedHAMiExtenderSource(pod, src, hasTrustedFailedScheduling) {
+				continue
+			}
+			if ev.LastObservedAt.After(latestFilterSucceedAt) {
+				latestFilterSucceedAt = ev.LastObservedAt
+			}
+		case "BindingFailed":
+			if !isTrustedHAMiExtenderSource(pod, src, hasTrustedFailedScheduling) {
+				continue
+			}
+			if pod.PreallocatedNode != "" {
+				if eventNode, ok := extractBindMessageNode(ev.Message); ok && eventNode != pod.PreallocatedNode {
+					continue
+				}
+			}
+			if preferBindFailureEvent(pod, latestBindFail, ev) {
+				latestBindFail = ev
+			}
+		case "BindingSucceed":
+			if !isTrustedHAMiExtenderSource(pod, src, hasTrustedFailedScheduling) {
+				continue
+			}
+			if ev.LastObservedAt.After(latestBindSucceedAt) {
+				latestBindSucceedAt = ev.LastObservedAt
+			}
+		case "NumaRefitFailed":
+			if !isTrustedHAMiExtenderSource(pod, src, hasTrustedFailedScheduling) {
+				continue
+			}
+			if latestRefitFail == nil || ev.LastObservedAt.After(latestRefitFail.LastObservedAt) {
+				latestRefitFail = ev
+			}
+		case "UnexpectedAdmissionError":
+			if src == "kubelet" || strings.HasPrefix(src, "kubelet") {
+				if latestAdmissionFail == nil || ev.LastObservedAt.After(latestAdmissionFail.LastObservedAt) {
+					latestAdmissionFail = ev
+				}
 			}
 		}
 	}
-	for _, code := range []string{"InsufficientCPU", "InsufficientHostMemory", "ExtendedResourceUnavailable"} {
-		if insufficient[code] {
-			result = append(result, code)
-			kube = true
+	if !latestFeedback.IsZero() {
+		pod.LastFeedbackAt = latestFeedback
+	}
+	// Historical BindingFailed never overrides a bound Pod or a later allocation failure on another node.
+	// Allocation-stage failures only consume post-bind evidence (UnexpectedAdmissionError / NumaRefitFailed).
+	if pod.Stage == "allocation_failed" || (pod.NodeName != "" && pod.BindPhase == "failed") {
+		var chosen *biz.SchedulingEvent
+		for _, candidate := range []*biz.SchedulingEvent{latestAdmissionFail, latestRefitFail} {
+			if candidate == nil {
+				continue
+			}
+			if !latestBindSucceedAt.IsZero() && candidate.LastObservedAt.Before(latestBindSucceedAt) {
+				continue
+			}
+			if chosen == nil || candidate.LastObservedAt.After(chosen.LastObservedAt) {
+				chosen = candidate
+			}
+		}
+		if chosen != nil {
+			if chosen.LastObservedAt.After(pod.BindFailureAt) {
+				pod.BindFailureAt = chosen.LastObservedAt
+			}
+			if pod.BindFailureMessage == "" && strings.TrimSpace(chosen.Message) != "" {
+				pod.BindFailureMessage = chosen.Message
+			}
+		}
+	} else if pod.NodeName == "" && pod.Stage == "waiting" && latestBindFail != nil {
+		if !latestBindSucceedAt.After(latestBindFail.LastObservedAt) &&
+			!latestFilterAt.After(latestBindFail.LastObservedAt) &&
+			!latestFilterSucceedAt.After(latestBindFail.LastObservedAt) &&
+			bindFailureMatchesCurrentReservation(rawPod, pod, latestBindFail) {
+			pod.BindFailureAt = latestBindFail.LastObservedAt
+			pod.BindFailureMessage = latestBindFail.Message
+		} else if pod.PreallocatedNode != "" && bindMessagesCorrespond(pod.BindFailureMessage, latestBindFail.Message) {
+			// A stale BindingFailed from a previous attempt matches the lingering condition message;
+			// clear it so the new reservation is not misdiagnosed as bind_failed.
+			assignedAt, hasAssignedAt := parseHAMiAssignedTime(rawPod)
+			if (hasAssignedAt && latestBindFail.LastObservedAt.Before(assignedAt)) ||
+				latestFilterSucceedAt.After(latestBindFail.LastObservedAt) {
+				pod.BindFailureMessage = ""
+			}
 		}
 	}
-	if missingPVC.MatchString(message) {
-		result = append(result, "PVCNotFound")
-		kube = true
+}
+
+// observeTargetNodeEvidence looks up the Pod's verifiable target node (spec.nodeName
+// or hami.io/vgpu-node preallocation annotation) in the existing Node Informer cache
+// and validates node-instance generation via podfacts.NodeAssignment before exposing
+// a target node UID or live hami.io/mutex.lock annotation.
+// It never infers node identity from historical event text and never attributes a
+// lock written before a recreated same-name Pod existed to that new Pod.
+func (r *podRepo) observeTargetNodeEvidence(rawPod *corev1.Pod, pod *biz.SchedulingPod) (string, *biz.SchedulingNodeLock) {
+	if r == nil || r.nodeLister == nil || rawPod == nil || pod == nil {
+		return "", nil
 	}
-	lower := strings.ToLower(message)
-	matched := make(map[string]bool)
-	for _, item := range []struct{ phrase, code string }{
-		{"untolerated taint", "UntoleratedTaint"}, {"didn't match pod's node affinity/selector", "NodeAffinity"},
-		{"unbound immediate persistentvolumeclaims", "UnboundPVC"}, {"volume node affinity conflict", "VolumeNodeAffinity"},
-		{"were unschedulable", "NodeUnschedulable"},
-		{"didn't match pod affinity rules", "PodAffinity"}, {"didn't match pod anti-affinity rules", "PodAffinity"},
-		{"didn't satisfy existing pods anti-affinity rules", "PodAffinity"},
-		{"too many pods", "TooManyPods"}, {"didn't have free ports", "HostPortConflict"},
-	} {
-		if strings.Contains(lower, item.phrase) && !matched[item.code] {
-			matched[item.code] = true
-			result = append(result, item.code)
-			kube = true
+	targetNode := ""
+	var allocations []podfacts.AllocationSnapshot
+	switch {
+	case rawPod.Spec.NodeName != "":
+		targetNode = rawPod.Spec.NodeName
+	case pod.PreallocatedNode != "":
+		targetNode = pod.PreallocatedNode
+		allocations = []podfacts.AllocationSnapshot{{HasAllocationEvidence: true}}
+	default:
+		return "", nil
+	}
+	node, err := r.nodeLister.Get(targetNode)
+	if err != nil || node == nil || node.UID == "" {
+		return "", nil
+	}
+	var prior podfacts.NodeAssignment
+	if r.facts != nil && rawPod.UID != "" {
+		prior = r.facts.NodeAssignment(rawPod.UID)
+	}
+	observed, conflict := prior.Observe(rawPod, node, allocations)
+	if conflict || observed.UID == "" || observed.UID != node.UID {
+		return "", nil
+	}
+	if !hasStrictSecondNodeProof(rawPod, node) {
+		return "", nil
+	}
+	targetUID := string(observed.UID)
+	inBindOrAlloc := pod.Stage == "allocation_failed" ||
+		pod.BindPhase == "allocating" ||
+		pod.BindPhase == "failed" ||
+		!pod.BindFailureAt.IsZero() ||
+		(pod.PreallocatedNode != "" && rawPod.Spec.NodeName == "")
+	if !inBindOrAlloc {
+		return targetUID, nil
+	}
+	raw := strings.TrimSpace(node.Annotations[hamiNodeLockAnnotation])
+	if raw == "" {
+		return targetUID, nil
+	}
+	lock := &biz.SchedulingNodeLock{
+		NodeName: node.Name,
+		NodeUID:  targetUID,
+		RawValue: raw,
+	}
+	if !strings.Contains(raw, ",") {
+		if ts, parseErr := time.Parse(time.RFC3339, raw); parseErr == nil {
+			lock.LockedAt = ts
+		}
+		return targetUID, lock
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) == 3 {
+		if ts, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(parts[0])); parseErr == nil {
+			lock.LockedAt = ts
+		}
+		lock.HolderNamespace = strings.TrimSpace(parts[1])
+		lock.HolderPodName = strings.TrimSpace(parts[2])
+		if lock.HolderNamespace != "" && lock.HolderPodName != "" {
+			if r.podLister == nil {
+				lock.HolderStatus = "unreadable"
+			} else if holderPod, getErr := r.podLister.Pods(lock.HolderNamespace).Get(lock.HolderPodName); getErr == nil && holderPod != nil {
+				if lock.LockedAt.IsZero() {
+					// Without a valid lock timestamp we cannot prove the current same-name Pod wrote this lock.
+					lock.HolderStatus = "unreadable"
+				} else if !holderPod.CreationTimestamp.IsZero() {
+					holderSec := holderPod.CreationTimestamp.Truncate(time.Second)
+					lockSec := lock.LockedAt.Truncate(time.Second)
+					switch {
+					case holderSec.After(lockSec):
+						lock.HolderStatus = "replaced"
+					case holderSec.Equal(lockSec):
+						// Both Kubernetes CreationTimestamp and HAMi lock timestamps use 1-second RFC3339
+						// precision, so same-second creation vs lock cannot prove instance order.
+						lock.HolderStatus = "unreadable"
+					default:
+						lock.HolderStatus = "present"
+						lock.IsSelfPod = rawPod.UID != "" && holderPod.UID == rawPod.UID
+					}
+				} else {
+					lock.HolderStatus = "present"
+					lock.IsSelfPod = rawPod.UID != "" && holderPod.UID == rawPod.UID
+				}
+			} else if apierrors.IsNotFound(getErr) {
+				lock.HolderStatus = "not_found"
+			} else {
+				lock.HolderStatus = "unreadable"
+			}
 		}
 	}
-	if hami && kube {
-		return result, "mixed"
+	return targetUID, lock
+}
+
+// hasStrictSecondNodeProof guards against 1-second RFC3339 truncation ambiguity when
+// a node is deleted and recreated within the same wall-clock second as a Pod binding,
+// preallocation, or creation. It deliberately does not bypass on cached facts.NodeAssignment,
+// because an initial cold-LIST sync can record the replacement node UID before diagnosis runs.
+func hasStrictSecondNodeProof(rawPod *corev1.Pod, node *corev1.Node) bool {
+	if node == nil || node.CreationTimestamp.IsZero() {
+		return true
 	}
-	if hami {
-		return result, "hami"
+	nodeSec := node.CreationTimestamp.Truncate(time.Second)
+	if rawPod.Spec.NodeName != "" {
+		if boundAt := schedulingPodBindingTime(rawPod); !boundAt.IsZero() {
+			return boundAt.Truncate(time.Second).After(nodeSec)
+		}
+		return !rawPod.CreationTimestamp.IsZero() && rawPod.CreationTimestamp.Truncate(time.Second).After(nodeSec)
 	}
-	if kube {
-		return result, "kubernetes"
+	if !rawPod.CreationTimestamp.IsZero() && rawPod.CreationTimestamp.Truncate(time.Second).After(nodeSec) {
+		return true
 	}
-	return []string{"UnknownSchedulingReason"}, "unknown"
+	if sec, err := strconv.ParseInt(strings.TrimSpace(rawPod.Annotations["hami.io/vgpu-time"]), 10, 64); err == nil && sec > 0 {
+		return sec > nodeSec.Unix()
+	}
+	return false
+}
+
+func schedulingPodBindingTime(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue && !c.LastTransitionTime.IsZero() {
+			return c.LastTransitionTime.Time
+		}
+	}
+	if pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
+		return pod.Status.StartTime.Time
+	}
+	return time.Time{}
 }
 
 func boundedSchedulingText(value string, maxBytes int) (string, bool) {

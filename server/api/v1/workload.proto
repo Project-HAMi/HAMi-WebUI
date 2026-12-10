@@ -186,7 +186,7 @@ message WorkloadGroupSummary {
   WorkloadOwner source = 15;
   // Root owner creation timestamp (RFC3339) only when directly observed; empty otherwise.
   string create_time = 16;
-  // Scheduling snapshot of the representative pending Pod when explain.pending is true.
+  // Scheduling snapshot of the representative pending Pod when pending_pods > 0.
   SchedulingPod scheduling = 17;
 }
 
@@ -215,6 +215,9 @@ message WorkloadGroupsReply {
   repeated WorkloadNamespaceAllocation namespace_allocations = 7;
   // Cluster-wide allocatable capacity when complete across all configured cards.
   WorkloadClusterCapacity cluster_capacity = 8;
+  // Total groups matched by status=pending (including mixed abnormal groups with pending_pods > 0),
+  // while status_counts retains mutually exclusive primary buckets (all == sum(buckets)).
+  int32 pending_matching_groups = 9;
 }
 
 message GetWorkloadGroupRequest {

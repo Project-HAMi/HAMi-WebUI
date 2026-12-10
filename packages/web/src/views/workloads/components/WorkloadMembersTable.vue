@@ -56,7 +56,7 @@ const columns = computed(() => [
     title: t('task.group.columnMembers'),
     cell: (_h, { row }) => {
       const label = <EllipsisText text={row.name} mode="middle" tooltip="overflow" />;
-      if (row.pending && row.scheduling) {
+      if ((row.pending || row.scheduling?.stage === 'allocation_failed' || row.scheduling?.bindPhase === 'failed') && row.scheduling) {
         return <button type="button" class="vgpu-resource-link member-name-button" onClick={() => emit('open-scheduling', row)}>{label}</button>;
       }
       const to = row.detailContainer ? buildWorkloadDetailLocation({ podUid: row.uid, name: row.detailContainer.name }) : null;
