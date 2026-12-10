@@ -9,6 +9,10 @@ const RELEASE_VERSION = /^v?\d+\.\d+\.\d+$/;
 const COMMIT = /^[0-9a-f]{7,40}$/;
 const HAMI_STATES = ['ok', 'missing', 'unavailable'];
 const HAMI_SUPPORT = ['supported', 'unsupported', 'development'];
+const METRICS_BACKENDS = {
+  prometheus: { kind: 'prometheus', icon: 'prometheus', label: 'Prometheus', issueLabel: 'Prometheus' },
+  victoriametrics: { kind: 'victoriametrics', icon: 'victoriametrics', label: 'VictoriaMetrics', issueLabel: 'VictoriaMetrics' },
+};
 export const HAMI_COMPONENTS = ['hami-scheduler', 'hami-device-plugin'];
 const MAX_NAMES = 3;
 
@@ -164,6 +168,26 @@ export const refreshAge = (refreshedAt, checkedAt) => {
   return { unit: 'days', count: Math.floor(seconds / 86400) };
 };
 
+export const describeMetricsBackend = (prometheus) => {
+  const kind = text(prometheus?.backendKind).toLowerCase();
+  const known = Object.hasOwn(METRICS_BACKENDS, kind) ? METRICS_BACKENDS[kind] : null;
+  if (known) {
+    return {
+      ...known,
+      labelKey: '',
+      version: prometheus?.reachable === true ? displayVersion(prometheus?.version) : '',
+    };
+  }
+  return {
+    kind: 'unknown',
+    icon: 'metrics-backend',
+    label: '',
+    labelKey: 'about.metricsBackend',
+    issueLabel: 'Metrics backend',
+    version: '',
+  };
+};
+
 // Counts only: CONTRIBUTING asks reporters to keep private cluster data out of issues.
 export const issueEnvironmentSummary = (about) => {
   if (!about) return '';
@@ -174,9 +198,13 @@ export const issueEnvironmentSummary = (about) => {
     .join(', ');
   const kubernetes = [displayVersion(about?.kubernetesVersion) || 'unknown', kubelets && `kubelet ${kubelets}`]
     .filter(Boolean).join('; ');
-  let prometheus = 'unknown';
-  if (about?.prometheus?.reachable) prometheus = [displayVersion(about.prometheus.version), 'reachable'].filter(Boolean).join(', ');
-  else if (about?.prometheus) prometheus = 'unreachable';
+  const metricsBackend = describeMetricsBackend(about?.prometheus);
+  let metricsStatus = 'unknown';
+  if (about?.prometheus?.reachable) {
+    metricsStatus = [metricsBackend.version, 'reachable'].filter(Boolean).join(', ');
+  } else if (about?.prometheus) {
+    metricsStatus = 'unreachable';
+  }
   const units = { pods: ['Pod', 'Pods'], targets: ['scrape target', 'scrape targets'] };
   const versionCounts = (versions) => versions
     .map((item) => `${item.detailLabel} (${item.count} ${units[item.unit][item.count === 1 ? 0 : 1]})`)
@@ -189,7 +217,7 @@ export const issueEnvironmentSummary = (about) => {
   return [
     `- HAMi-WebUI: ${build.label || 'unknown'}`,
     `- Kubernetes: ${kubernetes}`,
-    `- Prometheus: ${prometheus}`,
+    `- ${metricsBackend.issueLabel}: ${metricsStatus}`,
     `- HAMi scheduler: ${component('hami-scheduler')}`,
     `- HAMi device plugin: ${component('hami-device-plugin')}`,
     ...(hami.unattributed.length ? [`- HAMi, unattributed: ${versionCounts(hami.unattributed)}`] : []),

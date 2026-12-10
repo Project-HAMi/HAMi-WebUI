@@ -301,6 +301,7 @@ export default {
     kubeletMixed: '{versions} kubelet versions on {count} accelerator nodes',
     noNodes: 'Node versions unavailable',
     versionUnknown: 'Version unknown',
+    metricsBackend: 'Metrics backend',
     reachable: 'Connected',
     unreachable: 'Cannot connect',
     refreshed: 'WebUI metrics refreshed {age}',

@@ -70,10 +70,12 @@ message PrometheusStatus {
   bool reachable = 1;
   // Last fully successful refresh of the WebUI metrics that Prometheus holds; empty when absent.
   string metrics_refreshed_at = 2;
-  // From /api/v1/status/buildinfo; empty when the server does not report it.
+  // Reported version for an identified metrics backend; empty when unknown or unavailable.
   string version = 3;
   // The refresh-time query failed, as opposed to finding no WebUI metrics.
   bool refresh_query_failed = 4;
+  // Identified metrics backend: "prometheus", "victoriametrics", or omitted when unconfirmed.
+  optional string backend_kind = 5;
 }
 
 

@@ -23,3 +23,11 @@ preserving their original artwork and transparency.
 
 - [Cambricon site icon](https://www.cambricon.com/favicon.ico)
 - [Hygon site icon](https://www.hygon.cn/favicon.png)
+
+## Metrics backends
+
+`svg/victoriametrics.svg` is derived from VictoriaMetrics' official VMUI favicon:
+
+- Source: [`VictoriaMetrics/VictoriaMetrics` v1.155.0](https://github.com/VictoriaMetrics/VictoriaMetrics/blob/v1.155.0/app/vmui/packages/vmui/assets/favicon.svg).
+- License: Apache License, Version 2.0.
+- Local changes: preserved the original `#020202` fill and path geometry, adding an explicit `viewBox="0 0 48 48"` for SVG sprite scaling.

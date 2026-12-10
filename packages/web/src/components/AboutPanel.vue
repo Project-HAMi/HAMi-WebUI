@@ -148,9 +148,9 @@
           </article>
           <article class="map-service">
             <div class="map-service__head">
-              <svg-icon icon="prometheus" aria-hidden="true" />
-              <strong>Prometheus</strong>
-              <VersionTag v-if="prometheusVersion" class="map-version" :version="prometheusVersion" />
+              <svg-icon :icon="metricsBackend.icon" aria-hidden="true" />
+              <strong>{{ metricsBackendLabel }}</strong>
+              <VersionTag v-if="metricsBackend.version" class="map-version" :version="metricsBackend.version" />
             </div>
             <div class="map-service__note">
               <span>{{ t('about.sources.connection') }}</span>
@@ -227,6 +227,7 @@ import { componentCatalog } from './about-catalog.mjs';
 import ReportIssueForm from './ReportIssueForm.vue';
 import useAbout from '@/hooks/useAbout';
 import {
+  describeMetricsBackend,
   describeWebUIBuild,
   displayVersion,
   docsURL,
@@ -293,7 +294,10 @@ const kubeletTitle = computed(() =>
   ).join('\n') || t('about.noNodes'),
 );
 const reachable = computed(() => about.value?.prometheus?.reachable === true);
-const prometheusVersion = computed(() => reachable.value ? displayVersion(about.value.prometheus.version) : '');
+const metricsBackend = computed(() => describeMetricsBackend(about.value?.prometheus));
+const metricsBackendLabel = computed(() =>
+  metricsBackend.value.labelKey ? t(metricsBackend.value.labelKey) : metricsBackend.value.label,
+);
 const checkedTime = computed(() =>
   about.value?.checkedAt ? dayjs(about.value.checkedAt).format('HH:mm:ss') : '',
 );

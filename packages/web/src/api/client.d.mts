@@ -606,6 +606,7 @@ export interface PrometheusStatus {
   metricsRefreshedAt: string;
   version: string;
   refreshQueryFailed: boolean;
+  backendKind?: string;
 }
 
 export interface DevicePlugin {
