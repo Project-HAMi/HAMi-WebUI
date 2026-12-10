@@ -20,6 +20,7 @@ export async function getPhysicalCardList(signal) {
       physicalKey: physicalDeviceKey(device),
       uuid: device.deviceId,
       nodeName: device.node,
+      nodeUid: byNode.get(device.node),
       vendor: device.provider,
       type: device.model,
       health: device.healthy,

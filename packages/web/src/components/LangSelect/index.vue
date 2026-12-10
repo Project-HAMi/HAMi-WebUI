@@ -1,5 +1,8 @@
 <template>
-  <div v-if="sidebar && !collapsed" class="lang-select--sidebar lang-segment-row">
+  <div
+    v-if="(sidebar && !collapsed) || segmented"
+    :class="sidebar ? 'lang-select--sidebar lang-segment-row' : 'lang-select--segmented lang-segment-row'"
+  >
     <span class="lang-icon-wrap"><LanguageToggleIcon class="lang-icon" :english="language === 'en'" /></span>
     <SegmentedControl
       class="lang-segments"
@@ -85,6 +88,7 @@ import SegmentedControl from '@/components/SegmentedControl/index.vue';
 defineProps({
   sidebar: { type: Boolean, default: false },
   collapsed: { type: Boolean, default: false },
+  segmented: { type: Boolean, default: false },
 });
 
 const i18n = useI18n();
@@ -299,12 +303,31 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocumentPoin
 }
 
 .lang-segment-row {
+  display: inline-flex;
   align-items: center;
   gap: 10px;
   height: 44px;
   padding: 0 12px;
   color: #526477;
   box-sizing: border-box;
+}
+
+.lang-select--segmented {
+  height: auto;
+  padding: 0;
+  gap: 8px;
+
+  .lang-icon-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+  }
+
+  .lang-icon {
+    font-size: 18px;
+  }
 }
 
 .lang-segments {

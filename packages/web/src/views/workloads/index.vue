@@ -1160,13 +1160,13 @@ watch(() => route.query, (query) => {
 }
 
 .workload-filters > .workload-search {
-  flex: 1 1 150px;
-  min-width: 150px;
+  flex: 1 1 130px;
+  min-width: 130px;
   max-width: 240px;
 }
 
-.workload-status-filter :deep(.segmented-control-option) {
-  padding-inline: 10px;
+.workload-status-filter :deep(.segmented-control__option) {
+  padding-inline: 8px;
 }
 
 .workload-view-switch {

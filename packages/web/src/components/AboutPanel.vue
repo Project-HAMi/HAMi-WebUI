@@ -55,9 +55,11 @@
       <details v-if="about && versionNotice && !reportOpen" class="env-alert">
         <summary>
           <ErrorCircleIcon aria-hidden="true" /><span>{{ versionNotice }}</span
-          ><span class="env-alert__action">{{
-            t('about.topology.viewReason')
-          }}</span>
+          ><span class="env-alert__action">
+            <span class="env-alert__action-closed">{{ t('about.topology.viewReason') }}</span>
+            <span class="env-alert__action-open">{{ t('about.topology.hideReason') }}</span>
+            <ChevronDownIcon class="env-alert__chevron" aria-hidden="true" />
+          </span>
         </summary>
         <p v-if="notices.warnings">{{ notices.warnings }}</p>
         <p v-if="notices.info">{{ notices.info }}</p>
@@ -111,7 +113,26 @@
           <article class="map-service">
             <div class="map-service__head">
               <svg-icon icon="kubernetes" aria-hidden="true" />
-              <strong :title="kubeletTitle">Kubernetes</strong>
+              <t-tooltip
+                :visible="kubeletTipOpen"
+                trigger="hover"
+                placement="top"
+                attach=".t-dialog__ctx:has(.about-dialog)"
+                :overlay-inner-style="ABOUT_TOOLTIP_STYLE"
+                @update:visible="(open) => { if (open || !kubeletButton?.matches(':focus')) kubeletTipOpen = open; }"
+                @vue:before-unmount="kubeletTipOpen = false"
+              >
+                <template #content><span :id="kubeletTipId" role="tooltip">{{ kubeletTitle }}</span></template>
+                <button
+                  ref="kubeletButton"
+                  type="button"
+                  class="map-service__tip-target map-service__tip-heading"
+                  :aria-describedby="kubeletTipOpen ? kubeletTipId : undefined"
+                  @focus="kubeletTipOpen = true"
+                  @blur="kubeletTipOpen = false"
+                  @click="kubeletTipOpen = true"
+                >Kubernetes</button>
+              </t-tooltip>
               <VersionTag v-if="kubernetesVersion" class="map-version" :version="kubernetesVersion" />
             </div>
             <div class="map-service__note">
@@ -133,8 +154,31 @@
             </div>
             <div class="map-service__note">
               <span>{{ t('about.sources.connection') }}</span>
-              <span class="map-state" :title="reachable ? refreshText : undefined" :class="reachable ? 'is-ready' : 'is-warning'">
-                {{ t(reachable ? 'about.reachable' : 'about.unreachable') }}
+              <t-tooltip
+                v-if="reachable"
+                :visible="prometheusTipOpen"
+                trigger="hover"
+                placement="top"
+                attach=".t-dialog__ctx:has(.about-dialog)"
+                :overlay-inner-style="ABOUT_TOOLTIP_STYLE"
+                @update:visible="(open) => { if (open || !prometheusButton?.matches(':focus')) prometheusTipOpen = open; }"
+                @vue:before-unmount="prometheusTipOpen = false"
+              >
+                <template #content><span :id="prometheusTipId" role="tooltip">{{ refreshText }}</span></template>
+                <button
+                  ref="prometheusButton"
+                  type="button"
+                  class="map-state is-ready map-service__tip-target"
+                  :aria-describedby="prometheusTipOpen ? prometheusTipId : undefined"
+                  @focus="prometheusTipOpen = true"
+                  @blur="prometheusTipOpen = false"
+                  @click="prometheusTipOpen = true"
+                >
+                  {{ t('about.reachable') }}
+                </button>
+              </t-tooltip>
+              <span v-else class="map-state is-warning">
+                {{ t('about.unreachable') }}
               </span>
             </div>
           </article>
@@ -164,16 +208,18 @@
   </t-dialog>
 </template>
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, useId, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import dayjs from 'dayjs';
 import {
   BookIcon,
+  ChevronDownIcon,
   CloseIcon,
   ErrorCircleIcon,
   LogoGithubIcon,
   RefreshIcon,
 } from 'tdesign-icons-vue-next';
+import { LONG_TEXT_TOOLTIP_STYLE } from './tooltip-policy.mjs';
 import hamiMark from '@brand/hami-mark.svg?raw';
 import VersionTag from './VersionTag.vue';
 import EnvironmentSources from './EnvironmentSources.vue';
@@ -199,6 +245,7 @@ const COMPONENT_KEY = {
   'hami-scheduler': 'scheduler',
   'hami-device-plugin': 'devicePlugin',
 };
+const ABOUT_TOOLTIP_STYLE = { ...LONG_TEXT_TOOLTIP_STYLE, whiteSpace: 'pre-line' };
 const WARNINGS = ['mixed', 'unsupported', 'unavailable'];
 const skeletonRows = [
   { width: '45%', height: '16px' },
@@ -210,6 +257,27 @@ const { t, locale } = useI18n();
 const { state, load } = useAbout();
 const content = ref(null);
 const renderContent = ref(props.visible);
+const kubeletButton = ref(null);
+const prometheusButton = ref(null);
+const kubeletTipOpen = ref(false);
+const prometheusTipOpen = ref(false);
+const kubeletTipId = useId();
+const prometheusTipId = useId();
+const anyTipOpen = computed(() => kubeletTipOpen.value || prometheusTipOpen.value);
+const closeTips = () => {
+  kubeletTipOpen.value = false;
+  prometheusTipOpen.value = false;
+};
+watch(anyTipOpen, (open, _prev, onCleanup) => {
+  if (!open) return;
+  const onEscape = (event) => {
+    if (event.key !== 'Escape') return;
+    event.stopPropagation();
+    closeTips();
+  };
+  document.addEventListener('keydown', onEscape, true);
+  onCleanup(() => document.removeEventListener('keydown', onEscape, true));
+});
 
 const about = computed(() => state.data);
 const busy = computed(() => state.status === 'loading' || state.refreshing);
@@ -325,6 +393,7 @@ watch(
 
 function afterClose() {
   if (props.visible) return;
+  closeTips();
   renderContent.value = false;
   reportOpen.value = false;
   activeVendor.value = 'cluster';
@@ -544,6 +613,20 @@ const versionNotice = computed(() => {
 .map-state.is-ready::before { background: #3b9464; }
 .map-state.is-warning { color: #99641c; }
 .map-state.is-warning::before { background: #bc852b; }
+.map-service__tip-target {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline dotted #c5d1dd;
+  text-underline-offset: 3px;
+  cursor: help;
+}
+.map-service__tip-heading {
+  font-size: 14px;
+  font-weight: 600;
+}
 @media(max-width: 600px) {
   .env-map { padding: 12px; }
   .map-services { gap: 8px; }
@@ -553,7 +636,7 @@ const versionNotice = computed(() => {
   .map-root { padding: 8px 12px; }
 }
 @media(max-width: 480px) {
-  .map-service__head strong { font-size: 12px; }
+  .map-service__head strong, .map-service__tip-heading { font-size: 12px; }
   .map-service__head :deep(.svg-icon) { height: 16px; width: 16px; }
   .about-dialog .about-links .about-build { flex-basis: 100%; margin-left: 0; }
 }
@@ -582,7 +665,28 @@ const versionNotice = computed(() => {
 }
 .env-alert__action {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
   font-size: 11px;
+  white-space: nowrap;
+}
+.env-alert__action-open {
+  display: none;
+}
+.env-alert[open] .env-alert__action-closed {
+  display: none;
+}
+.env-alert[open] .env-alert__action-open {
+  display: inline;
+}
+.env-alert__chevron {
+  width: 13px;
+  height: 13px;
+  transition: transform 160ms ease;
+}
+.env-alert[open] .env-alert__chevron {
+  transform: rotate(180deg);
 }
 .env-alert p {
   margin-top: 8px;
@@ -671,6 +775,9 @@ const versionNotice = computed(() => {
 @media (prefers-reduced-motion: reduce) {
   .about-refresh .is-refreshing {
     animation: none;
+  }
+  .env-alert__chevron {
+    transition: none;
   }
 }
 </style>

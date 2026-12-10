@@ -162,7 +162,7 @@
 
   @container homepage (width > 900px) {
     .home-bottom-trend-filter .trend-time-filter {
-      grid-template-columns: minmax(min(420px, 55%), 2fr) minmax(0, 3fr);
+      grid-template-columns: minmax(min(440px, 55%), 2fr) minmax(0, 3fr);
       column-gap: var(--inventory-gap);
 
       .trend-time-filter-presets { flex: 1 1 auto; min-width: 0; }
@@ -171,7 +171,7 @@
     }
   }
 
-  @container homepage (min-width: 1024px) {
+  @container homepage (min-width: 940px) {
     .home-bottom-trend-filter .trend-time-filter-custom-group {
       max-width: calc(100% - 44px);
     }

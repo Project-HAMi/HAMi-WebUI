@@ -31,15 +31,22 @@
         v-model="summary"
         :aria-label="t('issueDraft.edit')"
         :placeholder="t('issueDraft.noInfo')"
-        rows="4"
+        rows="7"
         maxlength="1000"
       />
     </div>
     <div v-if="selected" class="report-actions">
-      <a v-if="repository" :href="issueHref" target="_blank" rel="noopener noreferrer">
+      <a v-if="repository" class="report-action-primary" :href="issueHref" target="_blank" rel="noopener noreferrer">
         {{ t('issueDraft.open') }}<JumpIcon aria-hidden="true" />
       </a>
-      <button v-else type="button" @click="copy">{{ t('issueDraft.copy') }}</button>
+      <button
+        v-if="includeSummary || !repository"
+        type="button"
+        :class="repository ? 'report-action-secondary' : 'report-action-primary'"
+        @click="copy"
+      >
+        {{ t('issueDraft.copy') }}
+      </button>
       <span role="status">{{ feedback }}</span>
     </div>
   </section>
@@ -133,14 +140,16 @@ async function copy() {
 .report-field, .report-summary { display: grid; gap: 8px; font-weight: 500; }
 .report-field label { display: grid; gap: 8px; }
 .report-summary textarea { box-sizing: border-box; width: 100%; border: 1px solid #cbd5df; border-radius: 6px; background: white; color: inherit; padding: 8px 10px; font: inherit; }
-.report-summary textarea { resize: vertical; min-height: 76px; line-height: 1.5; font-weight: 400; }
+.report-summary textarea { resize: vertical; min-height: 148px; line-height: 1.5; font-weight: 400; }
 .report-repo { display: flex; align-items: center; gap: 10px; }
 .report-repo small { display: block; font-size: 12px; color: var(--env-muted); }
 .report-repo span { overflow-wrap: anywhere; }
 .report-summary label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .report-summary input { margin: 0; accent-color: var(--td-brand-color); }
-.report-actions { display: flex; align-items: center; gap: 10px; }
-.report-actions a, .report-actions button { background: var(--td-brand-color); color: white; border-radius: 6px; padding: 0 12px; text-decoration: none; }
-.report-actions a:hover, .report-actions button:hover { background: var(--td-brand-color-hover); }
+.report-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.report-actions .report-action-primary { background: var(--td-brand-color); color: white; border-radius: 6px; padding: 0 12px; text-decoration: none; }
+.report-actions .report-action-primary:hover { background: var(--td-brand-color-hover); }
+.report-actions .report-action-secondary { background: #fff; color: var(--env-ink); border: 1px solid #cbd5df; border-radius: 6px; padding: 0 12px; }
+.report-actions .report-action-secondary:hover { background: #f5f7fa; border-color: #9fb0c2; }
 .report-actions span, .report-hint { color: var(--env-muted); }
 </style>

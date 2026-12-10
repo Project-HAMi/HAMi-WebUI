@@ -139,18 +139,34 @@ const issueDetailsOpen = ref(false);
 const usageDetailsOpen = ref(false);
 const legacyRows = shallowRef([]);
 const detailsOpen = computed(() => issueDetailsOpen.value || usageDetailsOpen.value);
+let legacyLoadedForInventory = null;
 watch([detailsOpen, () => inventoryState.value.data], async ([open, inventory], _previous, onCleanup) => {
-  if (!open || !inventory) {
+  if (!inventory) {
+    legacyLoadedForInventory = null;
     legacyRows.value = [];
     return;
   }
+  if (!open) {
+    if (legacyLoadedForInventory !== inventory) {
+      legacyLoadedForInventory = null;
+      legacyRows.value = [];
+    }
+    return;
+  }
+  if (legacyLoadedForInventory === inventory) return;
   const controller = new AbortController();
   onCleanup(() => controller.abort());
   try {
     const reply = await resourcesApi.listDevices({}, { signal: controller.signal });
-    if (!controller.signal.aborted) legacyRows.value = Array.isArray(reply?.list) ? reply.list : [];
+    if (!controller.signal.aborted) {
+      legacyRows.value = Array.isArray(reply?.list) ? reply.list : [];
+      legacyLoadedForInventory = inventory;
+    }
   } catch {
-    if (!controller.signal.aborted) legacyRows.value = [];
+    if (!controller.signal.aborted) {
+      legacyLoadedForInventory = null;
+      legacyRows.value = [];
+    }
   }
 });
 const deviceInsights = computed(() => inventoryState.value.data

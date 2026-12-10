@@ -281,6 +281,7 @@ export default {
     sources: { vendor: '按设备厂商筛选', scrollPrev: '向左滚动厂商标签', scrollNext: '向右滚动厂商标签', all: '全部厂商', plugins: '设备插件', exporters: '指标采集器', ready: '{ready}/{pods} Pod 就绪', up: '{ready}/{pods} 目标可采集', unidentifiedTargets: '无法确认这些目标对应的采集器', noMatch: '未发现匹配组件', unavailable: '未取得组件清单', connection: '连接状态', collapse: '收起', more: '再看 {count} 个', ascend: '昇腾', metax: '沐曦', hygon: '海光', mlu: '寒武纪' },
     topology: {
       viewReason: '查看原因',
+      hideReason: '收起',
       versionNotice: { unavailable: '未能读取 HAMi 版本', missing: '尚未发现 HAMi 版本', mixed: 'HAMi 版本不一致', unsupported: 'HAMi 版本不在支持范围内', unattributed: '部分 HAMi 版本来源未确认' },
       release: '发布版本', resourceRecords: '节点 / Pod', podReadiness: '发现 {pods}，就绪 {ready}', noPodRecords: '未取得 Pod 记录', mixedVersions: '多个版本',
       resources: '资源信息', metrics: '指标', scheduling: '调度分配', registration: '设备注册', usage: '用量采集',
@@ -372,7 +373,7 @@ export default {
     },
     deviceUsageDistribution: 'GPU 使用分布',
     deviceUsageHelpLabel: 'GPU 使用分布读图说明',
-    deviceUsageHelp: '横轴表示每张卡最近一次上报的使用率。点表示一个读数，同值的卡合在一点。读数密集或超过 {limit} 张卡有读数时，柱高表示每 10 个百分点内的卡数。\n点击点或柱可查看每张卡的数值。',
+    deviceUsageHelp: '横轴表示每张卡最近一次上报的使用率。点表示一个读数，同值的卡合在一点。读数密集或超过 {limit} 张卡有读数时，柱高表示每 10 个百分点内占本型号有读数卡的比例。\n点击点或柱可查看每张卡的数值。',
     nodeDeviceIssues: '异常节点与设备',
     modelCount: '{count} 种型号',
     vendorCount: '{count} 家厂商',
@@ -595,7 +596,7 @@ export default {
     }
   },
   card: {
-    title: 'GPU 管理',
+    title: '算力管理',
     id: 'GPU ID',
     uuid: 'GPU UUID',
     searchKeyword: '搜索设备 ID、型号或节点',
@@ -830,7 +831,7 @@ export default {
       },
     },
     detail: {
-      detailInfo: '基础信息',
+      detailInfo: '基本信息',
       resourceOverview: '资源概览',
       containerInfo: '容器信息',
       podName: 'Pod 名称',
