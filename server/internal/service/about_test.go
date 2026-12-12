@@ -14,15 +14,20 @@ import (
 	"testing"
 	"time"
 
+	obsv1 "vgpu/api/observability/v1"
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 	"vgpu/internal/buildinfo"
 	"vgpu/internal/data/prom"
+	"vgpu/internal/resourceview"
 
 	"github.com/go-kratos/kratos/v2/log"
 	kratoshttp "github.com/go-kratos/kratos/v2/transport/http"
 	"github.com/prometheus/common/model"
 	"google.golang.org/protobuf/encoding/protojson"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func TestHAMiSupport(t *testing.T) {
@@ -466,7 +471,28 @@ func newAboutService(t *testing.T, address string, nodes []*biz.Node) *AboutServ
 			{UID: "uid-b", Name: "hami-device-plugin-b", Namespace: "kube-system", IPs: []string{"10.0.0.9"}},
 		}},
 	}}
-	service := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{nodes: nodes}, log.DefaultLogger), cluster, log.NewStdLogger(io.Discard))
+	capOne := resource.MustParse("1")
+	known := &obsv1.FieldState{State: resourceview.Known}
+	snapNodes := make([]resourceview.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		snapNodes = append(snapNodes, resourceview.Node{
+			UID:        types.UID("uid-" + n.Name),
+			Name:       n.Name,
+			SystemInfo: corev1.NodeSystemInfo{KubeletVersion: n.KubeletVersion},
+			Resources: []resourceview.NodeResource{
+				{Resource: "nvidia.com/gpu", Capacity: resourceview.Quantity{Value: &capOne, State: known}},
+			},
+		})
+	}
+	service := NewAboutService(
+		client,
+		resourceview.WithObservations(aboutTestSnapshotSource{snapshot: resourceview.Snapshot{Nodes: snapNodes}}, nil),
+		cluster,
+		log.NewStdLogger(io.Discard),
+	)
 	service.now = func() time.Time { return time.Date(2026, 10, 25, 23, 9, 0, 0, time.FixedZone("CST", 8*3600)) }
 	return service
 }
@@ -701,7 +727,7 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 				t.Fatal(err)
 			}
 			now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
-			svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+			svc := NewAboutService(client, nil, &aboutTestCluster{}, log.NewStdLogger(io.Discard))
 			svc.now = func() time.Time { return now }
 
 			reply := getAbout(t, svc)
@@ -755,7 +781,7 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+		svc := NewAboutService(client, nil, &aboutTestCluster{}, log.NewStdLogger(io.Discard))
 		reply := getAbout(t, svc)
 		if targetHits.Load() != 0 {
 			t.Fatalf("/api/v1/targets hit %d times in header-only shared mode, want 0", targetHits.Load())
@@ -811,7 +837,7 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 			t.Fatal(err)
 		}
 		now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
-		svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+		svc := NewAboutService(client, nil, &aboutTestCluster{}, log.NewStdLogger(io.Discard))
 		svc.now = func() time.Time { return now }
 
 		replyA := getAbout(t, svc)
@@ -858,7 +884,7 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 		now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 		svc := NewAboutService(
 			client,
-			biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger),
+			nil,
 			&aboutTestCluster{},
 			log.NewStdLogger(io.Discard),
 		)
@@ -931,7 +957,7 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 			t.Fatal(err)
 		}
 		now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
-		svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+		svc := NewAboutService(client, nil, &aboutTestCluster{}, log.NewStdLogger(io.Discard))
 		svc.now = func() time.Time { return now }
 
 		if got := getAbout(t, svc).GetPrometheus().GetScopeStatus(); got != aboutScopeIndeterminate {
@@ -986,7 +1012,7 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 				}
 				svc := NewAboutService(
 					client,
-					biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger),
+					nil,
 					&aboutTestCluster{components: []*biz.HAMiComponent{
 						{Name: "hami-scheduler", Namespace: "hami-system", Pods: 1, Ready: 1},
 					}},
@@ -1008,4 +1034,77 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 			})
 		}
 	})
+}
+
+type aboutTestSnapshotSource struct {
+	snapshot resourceview.Snapshot
+	err      error
+}
+
+func (s aboutTestSnapshotSource) Snapshot(context.Context) (resourceview.Snapshot, error) {
+	return s.snapshot, s.err
+}
+
+func TestAboutUsesResourceInventoryAcceleratorNodesForKubelets(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{}, log.NewStdLogger(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	capOne := resource.MustParse("1")
+	known := &obsv1.FieldState{State: resourceview.Known}
+	svc := NewAboutService(
+		client,
+		resourceview.WithObservations(aboutTestSnapshotSource{
+			snapshot: resourceview.Snapshot{
+				Nodes: []resourceview.Node{
+					{
+						UID:        "n-1",
+						Name:       "nvidia-0",
+						SystemInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.31.0"},
+						Resources: []resourceview.NodeResource{
+							{Resource: "nvidia.com/gpu", Capacity: resourceview.Quantity{Value: &capOne, State: known}},
+						},
+					},
+					{
+						UID:        "n-2",
+						Name:       "mthreads-0",
+						SystemInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.31.0"},
+						Resources: []resourceview.NodeResource{
+							{Resource: "mthreads.com/vgpu", Capacity: resourceview.Quantity{Value: &capOne, State: known}},
+						},
+					},
+					{
+						UID:        "n-3",
+						Name:       "mthreads-1",
+						SystemInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.32.1"},
+						Resources: []resourceview.NodeResource{
+							{Resource: "mthreads.com/vgpu", Capacity: resourceview.Quantity{Value: &capOne, State: known}},
+						},
+					},
+					{
+						UID:        "n-4",
+						Name:       "probe-no-gpu",
+						SystemInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.30.0"},
+					},
+				},
+			},
+		}, nil),
+		&aboutTestCluster{},
+		log.NewStdLogger(io.Discard),
+	)
+
+	reply := getAbout(t, svc)
+	if len(reply.GetKubelets()) != 2 {
+		t.Fatalf("kubelets = %+v, want 2 version buckets from accelerator inventory", reply.GetKubelets())
+	}
+	if reply.GetKubelets()[0].GetVersion() != "v1.31.0" || reply.GetKubelets()[0].GetNodes() != 2 ||
+		reply.GetKubelets()[1].GetVersion() != "v1.32.1" || reply.GetKubelets()[1].GetNodes() != 1 {
+		t.Fatalf("unexpected kubelets = %+v", reply.GetKubelets())
+	}
 }

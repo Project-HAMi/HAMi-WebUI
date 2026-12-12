@@ -368,7 +368,7 @@ func TestWorkloadsHTTPEndToEndContract(t *testing.T) {
 		service.NewDeviceConfigService(devicecatalog.Static{Current: &devicecatalog.Snapshot{State: devicecatalog.StateLoaded}}),
 		service.NewOverviewService(snapSource),
 		service.NewTelemetryServiceWithReader(telemetry.NewHistoricalObservationReaderWithQuerier(goldenRangeQuerier{})),
-		service.NewAboutService(nil, nodeUC, goldenClusterRepo{}, logger),
+		service.NewAboutService(nil, snapSource, goldenClusterRepo{}, logger),
 	)
 
 	get := func(path string, wantCode int) []byte {

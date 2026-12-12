@@ -392,7 +392,7 @@ func newGoldenHTTPHandler(empty bool) (nethttp.Handler, func()) {
 		promServer.Close()
 		panic(err)
 	}
-	aboutSvc := service.NewAboutService(promClient, nodeUC, goldenClusterRepo{}, logger)
+	aboutSvc := service.NewAboutService(promClient, snapSource, goldenClusterRepo{}, logger)
 
 	telemetrySvc := service.NewTelemetryServiceWithReader(
 		telemetry.NewHistoricalObservationReaderWithQuerier(goldenRangeQuerier{at: at, circuitOpen: empty}),
@@ -685,7 +685,7 @@ func newWorkloadGoldenHTTPHandler() nethttp.Handler {
 		service.NewDeviceConfigService(devicecatalog.Static{Current: &devicecatalog.Snapshot{State: devicecatalog.StateLoaded}}),
 		service.NewOverviewService(snapSource),
 		service.NewTelemetryServiceWithReader(telemetry.NewHistoricalObservationReaderWithQuerier(goldenRangeQuerier{at: at})),
-		service.NewAboutService(nil, nodeUC, goldenClusterRepo{}, logger),
+		service.NewAboutService(nil, snapSource, goldenClusterRepo{}, logger),
 	)
 }
 
