@@ -39,15 +39,14 @@ export const memoryAllocationPercent = card =>
   card.isExternal || card.unconfigured || card.nodeAllocationComplete === false
     ? undefined : getAllocationPercent(card.memoryUsed, card.memoryTotal);
 
-export const getRemainingTotalText = ({ total, used, unit = '', divisor = 1, digits = 1 }) => {
-  const totalNum = Number(total || 0);
-  if (!totalNum) return null;
-  const usedNum = Number(used || 0);
+export const getAllocatedTotalText = ({ total, used, unit = '', divisor = 1, digits = 1 }) => {
+  const totalNum = Number(total);
+  const usedNum = Number(used ?? 0);
+  if (!Number.isFinite(totalNum) || totalNum <= 0 || !Number.isFinite(usedNum) || usedNum < 0) return null;
   const normalizedDivisor = Number(divisor) > 0 ? Number(divisor) : 1;
-  const remaining = Math.max(0, totalNum - usedNum);
   const unitText = unit ? ` ${unit}` : '';
   return {
-    remaining: roundToDecimal(remaining / normalizedDivisor, digits),
+    used: roundToDecimal(usedNum / normalizedDivisor, digits),
     total: roundToDecimal(totalNum / normalizedDivisor, digits),
     unitText,
   };

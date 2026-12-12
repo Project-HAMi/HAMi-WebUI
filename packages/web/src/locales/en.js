@@ -637,10 +637,6 @@ export default {
     }
   },
   card: {
-    typeLabel: 'GPU Model: ',
-    computeRemainingTotal: 'Compute Remaining/Total',
-    memoryRemainingTotal: 'Memory Remaining/Total',
-    allocatableTotal: 'Allocatable / Total',
     title: 'Accelerators',
     id: 'GPU ID',
     uuid: 'GPU UUID',

@@ -632,10 +632,6 @@ export default {
     }
   },
   card: {
-    typeLabel: 'GPU 型号：',
-    computeRemainingTotal: '算力余/总量',
-    memoryRemainingTotal: '显存余/总量',
-    allocatableTotal: '可分配 / 总量',
     title: '算力管理',
     id: 'GPU ID',
     uuid: 'GPU UUID',

@@ -313,7 +313,7 @@ test('node device allocation adapts between desktop two-column and narrow single
       } else {
         assert.ok(geometry.cards[1].y >= geometry.cards[0].bottom, 'A narrow allocation section must use a single column')
         const mode = section.locator('.device-split__mode').first().locator('[title]')
-        assert.equal(await mode.getAttribute('title'), 'HAMi-core mode', 'Truncated mode tag must retain complete title')
+        assert.equal(await mode.getAttribute('title'), 'HAMi-core', 'Truncated mode tag must retain complete title')
       }
     }
   })
@@ -528,7 +528,7 @@ test('node rankings open the same node UID as the current table after a node is 
     await row.waitFor()
     assert.equal(await row.getAttribute('href'), `${basePath}nodes/${uid}?nodeName=${name}`)
     const rows = page.locator('.node-table tbody tr')
-    assert.equal(await rows.filter({ has: page.getByRole('link', { name, exact: true }) }).getByText('--', { exact: true }).count(), 2)
+    assert.equal(await rows.filter({ has: page.getByRole('link', { name, exact: true }) }).getByText('--', { exact: true }).count(), 3)
     const registered = rows.filter({ has: page.getByRole('link', { name: 'registered', exact: true }) })
     await registered.getByText('0%', { exact: true }).waitFor()
     assert.equal(await registered.getByText('--', { exact: true }).count(), 1, 'An unknown numerator must not become zero')

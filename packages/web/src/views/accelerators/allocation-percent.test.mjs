@@ -3,8 +3,8 @@ import test from 'node:test';
 
 import {
   computeAllocationPercent,
+  getAllocatedTotalText,
   getAllocationPercent,
-  getRemainingTotalText,
   memoryAllocationPercent,
 } from './allocation-percent.mjs';
 
@@ -64,18 +64,19 @@ test('unconfigured, external, and unknown-core accelerators omit allocation rate
   });
 });
 
-test('getRemainingTotalText preserves fractional compute precision and clamps overcommit', () => {
+test('getAllocatedTotalText formats used and total shares without clamping overcommit', () => {
   assert.deepEqual(
-    getRemainingTotalText({ total: 100, used: 25, divisor: 100, digits: 2 }),
-    { remaining: 0.75, total: 1, unitText: '' },
+    getAllocatedTotalText({ total: 100, used: 25, divisor: 100, digits: 2 }),
+    { used: 0.25, total: 1, unitText: '' },
   );
   assert.deepEqual(
-    getRemainingTotalText({ total: 80, used: 12.25, unit: 'GiB', digits: 1 }),
-    { remaining: 67.8, total: 80, unitText: ' GiB' },
+    getAllocatedTotalText({ total: 80, used: 12.25, unit: 'GiB', digits: 1 }),
+    { used: 12.3, total: 80, unitText: ' GiB' },
   );
   assert.deepEqual(
-    getRemainingTotalText({ total: 100, used: 140, divisor: 100, digits: 2 }),
-    { remaining: 0, total: 1, unitText: '' },
+    getAllocatedTotalText({ total: 100, used: 140, divisor: 100, digits: 2 }),
+    { used: 1.4, total: 1, unitText: '' },
   );
-  assert.equal(getRemainingTotalText({ total: 0, used: 0 }), null);
+  assert.equal(getAllocatedTotalText({ total: 0, used: 0 }), null);
+  assert.equal(getAllocatedTotalText({ total: 100, used: -1 }), null);
 });
