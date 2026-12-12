@@ -28,7 +28,9 @@ import (
 	"vgpu/internal/provider/ascend"
 	"vgpu/internal/provider/hygon"
 	"vgpu/internal/provider/metax"
+	"vgpu/internal/provider/mlu"
 	"vgpu/internal/provider/nvidia"
+	"vgpu/internal/provider/registry"
 	"vgpu/internal/resourceview"
 )
 
@@ -43,13 +45,11 @@ func TestEveryExporterQueryEnforcesExternalLabelMatchersOnAllLeaves(t *testing.T
 	wantMatchers := []string{`env="prod"`, `k8s_cluster="sh-01"`}
 
 	// 1. Physical telemetry dialects (value + timestamp selectors) and up batches.
-	dialects := []provider.TelemetryDialect{
-		nvidia.NewTelemetryDialect(),
-		ascend.NewTelemetryDialect(),
-		hygon.NewHCUTelemetryDialect(),
-		hygon.NewDCUTelemetryDialect(),
-		metax.NewTelemetryDialect(),
+	dialects := registry.DefaultTelemetryDialects()
+	if len(dialects) < 7 {
+		t.Fatalf("expected all built-in telemetry dialects including MLU and native MetaX, got %d", len(dialects))
 	}
+	_ = []provider.TelemetryDialect{nvidia.NewTelemetryDialect(), ascend.NewTelemetryDialect(), hygon.NewHCUTelemetryDialect(), metax.NewNativeTelemetryDialect(), mlu.NewTelemetryDialect()}
 	for _, dialect := range dialects {
 		families, matchers := dialect.QuerySpec([]string{"dev-0", "dev-1"})
 		exprs := splitFamilyQueries(families, matchers, scope, telemetryMaxQueryBytes)

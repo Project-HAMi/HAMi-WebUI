@@ -506,9 +506,10 @@ The manually managed scrape configuration must collect all of these targets:
   and `mx_*` for MetaX. See the [Hygon DCU/HCU contract](../../providers/hygon.md)
   for HCU HAMi-mode registration and exporter label requirements.
 
-For MetaX C500, the overview reads physical cards registered by the sGPU plugin
-in `metax-tech.com/node-gpu-devices`. A native deployment that only advertises
-a `metax-tech.com/gpu` count does not supply individual card UUIDs.
+For MetaX C500, WebUI reads sGPU physical cards registered in
+`metax-tech.com/node-gpu-devices` as well as native MetaX deployments that
+advertise `metax-tech.com/gpu` node capacity (pairing native cards with
+`mxExporter` board telemetry when available).
 
 Preserve mxExporter's native `Hostname`, `uuid`, `deviceId`, `modelName` and
 `die_id` labels on `mx_gpu_state`, `mx_gpu_usage` and the `type="vram"` samples

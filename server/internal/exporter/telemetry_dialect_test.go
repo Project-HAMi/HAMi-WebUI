@@ -371,13 +371,14 @@ func TestObservationLookupRequiresMatchingNodeUID(t *testing.T) {
 	}
 }
 
-func TestLegacyPhysicalFallbackScopedToUnobservedNativeMetaxAndNumericDCU(t *testing.T) {
+func TestLegacyPhysicalFallbackScopedToNumericDCU(t *testing.T) {
 	const (
 		nodeName = "mixed-legacy-node"
 		nodeUID  = "mixed-legacy-uid"
 	)
 	devices := []*biz.DeviceInfo{
-		{Id: "mx-native-0", AliasId: nodeName + "-metax-0", Devmem: 65536, Devcore: 100, Count: 1, Type: "C500", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.MetaxGPUDevice},
+		{Id: nodeName + "-metax-0", AliasId: nodeName + "-metax-0", Devmem: 0, Devcore: 100, Count: 1, Type: "", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.MetaxGPUDevice},
+		{Id: nodeName + "-cambricon-mlu-0", AliasId: nodeName + "-cambricon-mlu-0", Devmem: 24576, Devcore: 100, Count: 100, Type: "", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.CambriconGPUDevice},
 		{Id: "legacy-serial", AliasId: nodeName + "-dcu-3", Devmem: 32768, Devcore: 100, Count: 4, Type: "DCU", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.HygonGPUDevice},
 		{Id: "DCU-board-3", AliasId: nodeName + "-dcu-4", Devmem: 32768, Devcore: 100, Count: 4, Type: "DCU", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.HygonGPUDevice},
 		{Id: "", AliasId: nodeName + "-dcu-5", Devmem: 32768, Devcore: 100, Count: 4, Type: "DCU", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.HygonGPUDevice},
@@ -391,12 +392,6 @@ func TestLegacyPhysicalFallbackScopedToUnobservedNativeMetaxAndNumericDCU(t *tes
 			t.Fatalf("unexpected blank DCU device_id query: %s", q)
 		}
 		switch q {
-		case `avg(mx_memory_used{uuid="mx-native-0",type="vram"})`:
-			return instantValue(2048 * bytesPerKiB), nil
-		case `avg(mx_memory_total{uuid="mx-native-0",type="vram"})`:
-			return instantValue(65536 * bytesPerKiB), nil
-		case `avg(mx_gpu_usage{uuid="mx-native-0"})`:
-			return instantValue(40), nil
 		case `avg(dcu_usedmemory_bytes{device_id="legacy-serial"})`:
 			return instantValue(4096 * bytesPerMiB), nil
 		case `avg(dcu_memorycap_bytes{device_id="legacy-serial"})`:
@@ -410,7 +405,7 @@ func TestLegacyPhysicalFallbackScopedToUnobservedNativeMetaxAndNumericDCU(t *tes
 		case `avg(dcu_utilizationrate{device_id="DCU-board-3"})`:
 			return instantValue(45), nil
 		}
-		for _, id := range []string{"mx-sgpu-0", "DCU-board-1", "910C-module-0"} {
+		for _, id := range []string{nodeName + "-metax-0", nodeName + "-cambricon-mlu-0", "mx-sgpu-0", "DCU-board-1", "910C-module-0"} {
 			if strings.Contains(q, id) && (strings.Contains(q, "memory") || strings.Contains(q, "utilization") || strings.Contains(q, "usage") || strings.Contains(q, "mem_")) {
 				if !strings.Contains(q, "power") && !strings.Contains(q, "temp") {
 					t.Fatalf("unexpected legacy physical query for single-flow device %s: %s", id, q)
@@ -429,11 +424,6 @@ func TestLegacyPhysicalFallbackScopedToUnobservedNativeMetaxAndNumericDCU(t *tes
 	if err := g.GenerateDeviceMetrics(context.Background()); err != nil {
 		t.Fatalf("GenerateDeviceMetrics() error = %v", err)
 	}
-	metaxLabels := []string{nodeName, biz.MetaxGPUDevice, "C500", "mx-native-0", "", ""}
-	assertTrackedGaugeValue(t, g, HamiMemoryUsed, metaxLabels, 2048)
-	assertTrackedGaugeValue(t, g, HamiMemorySize, metaxLabels, 65536)
-	assertTrackedGaugeValue(t, g, HamiCoreUtil, metaxLabels, 40)
-
 	dcuLabels := []string{nodeName, biz.HygonGPUDevice, "DCU", "legacy-serial", "", ""}
 	assertTrackedGaugeValue(t, g, HamiMemoryUsed, dcuLabels, 4096)
 	assertTrackedGaugeValue(t, g, HamiMemorySize, dcuLabels, 32768)
@@ -449,6 +439,8 @@ func TestLegacyPhysicalFallbackScopedToUnobservedNativeMetaxAndNumericDCU(t *tes
 	assertGaugeTracked(t, g, HamiCoreUtil, blankDCULabels, false)
 
 	for _, id := range []struct{ id, provider, model string }{
+		{nodeName + "-metax-0", biz.MetaxGPUDevice, ""},
+		{nodeName + "-cambricon-mlu-0", biz.CambriconGPUDevice, ""},
 		{"mx-sgpu-0", biz.MetaxGPUDevice, "C500"},
 		{"DCU-board-1", biz.HygonGPUDevice, "DCU"},
 		{"910C-module-0", biz.AscendGPUDevice, "Ascend910C"},

@@ -16,12 +16,7 @@ limitations under the License.
 
 package util
 
-import (
-	"encoding/json"
-	"errors"
-)
-
-var ErrTelemetryUnavailable = errors.New("telemetry unavailable")
+import "encoding/json"
 
 const (
 	AssignedNodeAnnotations = "hami.io/vgpu-node"
@@ -114,10 +109,6 @@ type DeviceInfo struct {
 	MigProfiles []MigProfile
 	// Registered by a device plugin but absent from HAMi's device configuration.
 	Unconfigured bool
-	// MemoryUnavailable marks a device whose current-cycle memory query failed or
-	// was incomplete; node refresh may carry forward a verified prior capacity for
-	// the same node, provider, mode, and identity, or omit the device.
-	MemoryUnavailable bool
 }
 
 // Field types follow HAMi's registration (pkg/device/devices.go).

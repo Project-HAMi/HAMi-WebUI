@@ -176,10 +176,108 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 			t.Fatalf("device query missing optional node_uid filter: %s", q)
 		}
 	}
-	wantTemp := `avg((hami_device_temperature{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"}) and on () ((count(hami_device_temperature{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})) == (1)))`
-	wantPower := `avg((hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"}) and on () ((count(hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})) == (1)))`
+	wantTemp := fmt.Sprintf(
+		`(avg((hami_webui_device_temperature_celsius{device_kind="physical",device_id=%q,node_uid="node-uid-2"}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_temperature_celsius{device_kind="physical",device_id=%q,node_uid="node-uid-2"})) == (1)))) or (avg((hami_device_temperature{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"}) and on () ((count(hami_device_temperature{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})) == (1))))`,
+		opaqueID, opaqueID,
+	)
+	wantPower := fmt.Sprintf(
+		`(avg((hami_webui_device_power_watts{device_kind="physical",device_id=%q,node_uid="node-uid-2"}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_power_watts{device_kind="physical",device_id=%q,node_uid="node-uid-2"})) == (1)))) or (avg((hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"}) and on () ((count(hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})) == (1))))`,
+		opaqueID, opaqueID,
+	)
 	if seenQueries[4] != wantTemp || seenQueries[5] != wantPower {
 		t.Fatalf("device sensor queries = %v", seenQueries[4:])
+	}
+
+	assertSchema2SlotQueries := func(label, reqID, canonicalID, nodeUID, leakedRawID string) {
+		t.Helper()
+		seenQueries = nil
+		if _, err := reader.Trends(context.Background(), &obsv1.TrendsRequest{
+			Scope:    "device",
+			DeviceId: reqID,
+			NodeUid:  nodeUID,
+		}); err != nil {
+			t.Fatalf("%s device trends failed: %v", label, err)
+		}
+		wantTemp := fmt.Sprintf(
+			`avg((hami_webui_device_temperature_celsius{device_kind="physical",device_id=%q,node_uid=%q}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_temperature_celsius{device_kind="physical",device_id=%q,node_uid=%q})) == (1)))`,
+			canonicalID, nodeUID, canonicalID, nodeUID,
+		)
+		wantPower := fmt.Sprintf(
+			`avg((hami_webui_device_power_watts{device_kind="physical",device_id=%q,node_uid=%q}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_power_watts{device_kind="physical",device_id=%q,node_uid=%q})) == (1)))`,
+			canonicalID, nodeUID, canonicalID, nodeUID,
+		)
+		if len(seenQueries) != 6 || seenQueries[4] != wantTemp || seenQueries[5] != wantPower {
+			t.Fatalf("%s sensor queries must stay node_uid-scoped on schema-2 metrics without legacy bleed: %v", label, seenQueries)
+		}
+		for i, q := range seenQueries {
+			if !strings.Contains(q, fmt.Sprintf(`device_id=%q`, canonicalID)) || !strings.Contains(q, fmt.Sprintf(`node_uid=%q`, nodeUID)) {
+				t.Fatalf("%s query[%d] missing canonical device_id or node_uid: %s", label, i, q)
+			}
+			if leakedRawID != "" && strings.Contains(q, fmt.Sprintf(`device_id=%q`, leakedRawID)) {
+				t.Fatalf("%s query[%d] leaked unencoded slot ID: %s", label, i, q)
+			}
+		}
+	}
+
+	mluID, err := resourceview.DeviceID("MLU", "mlu-node", "mlu-node-cambricon-mlu-0")
+	if err != nil {
+		t.Fatalf("DeviceID(MLU) error = %v", err)
+	}
+	assertSchema2SlotQueries("MLU", mluID, mluID, "mlu-uid-2", "")
+
+	nativeMetaXID, err := resourceview.DeviceID("Metax", "mx-node", "mx-node-metax-0")
+	if err != nil {
+		t.Fatalf("DeviceID(native MetaX) error = %v", err)
+	}
+	assertSchema2SlotQueries("native MetaX", nativeMetaXID, nativeMetaXID, "mx-uid-2", "")
+
+	// Raw (unencoded) native MetaX and MLU slot IDs must normalize once before
+	// building both physical and sensor queries, sharing cache entries with
+	// pre-encoded IDs and preserving node_uid scoping on every query.
+	seenQueries = nil
+	if _, err := reader.Trends(context.Background(), &obsv1.TrendsRequest{
+		Scope:    "device",
+		DeviceId: "mx-node-metax-0",
+		NodeUid:  "mx-uid-2",
+	}); err != nil {
+		t.Fatalf("raw native MetaX device trends failed: %v", err)
+	}
+	if len(seenQueries) != 0 {
+		t.Fatalf("raw native MetaX slot ID should hit the same cache entry as canonical ID, got %d queries", len(seenQueries))
+	}
+	assertSchema2SlotQueries("raw native MetaX", "mx-node-metax-0", nativeMetaXID, "mx-uid-3", "mx-node-metax-0")
+	assertSchema2SlotQueries("raw MLU", "mlu-node-cambricon-mlu-0", mluID, "mlu-uid-3", "mlu-node-cambricon-mlu-0")
+
+	// Non-canonical leading-zero slot suffixes must not be normalized into card 0.
+	seenQueries = nil
+	if _, err := reader.Trends(context.Background(), &obsv1.TrendsRequest{
+		Scope:    "device",
+		DeviceId: "mx-node-metax-00",
+		NodeUid:  "mx-uid-3",
+	}); err != nil {
+		t.Fatalf("leading-zero slot-like device trends failed: %v", err)
+	}
+	if len(seenQueries) != 6 || !strings.Contains(seenQueries[0], `device_id="mx-node-metax-00"`) || strings.Contains(seenQueries[0], nativeMetaXID) {
+		t.Fatalf("leading-zero slot-like ID must stay on raw path, got: %v", seenQueries)
+	}
+	if !strings.Contains(seenQueries[4], `device_uuid="mx-node-metax-00"`) {
+		t.Fatalf("leading-zero slot-like sensor query = %s", seenQueries[4])
+	}
+
+	seenQueries = nil
+	sgpuMetaXID, err := resourceview.DeviceID("Metax", "mx-node", "GPU-MX-HW-0")
+	if err != nil {
+		t.Fatalf("DeviceID(sGPU MetaX) error = %v", err)
+	}
+	if _, err := reader.Trends(context.Background(), &obsv1.TrendsRequest{
+		Scope:    "device",
+		DeviceId: sgpuMetaXID,
+		NodeUid:  "mx-uid-2",
+	}); err != nil {
+		t.Fatalf("sGPU MetaX device trends failed: %v", err)
+	}
+	if len(seenQueries) != 6 || !strings.Contains(seenQueries[4], "or (avg((hami_device_temperature{") || !strings.Contains(seenQueries[5], "or (avg((hami_device_power{") {
+		t.Fatalf("sGPU MetaX hardware UUID should preserve legacy sensor fallback: %v", seenQueries[4:])
 	}
 
 	seenQueries = nil
@@ -208,8 +306,14 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("HCU device trends failed: %v", err)
 	}
-	wantHCUTemp := `avg((hami_device_temperature{node="worker-1",provider="HCU",device_uuid="serial-01"}) and on () ((count(hami_device_temperature{node="worker-1",provider="HCU",device_uuid="serial-01"})) == (1)))`
-	wantHCUPower := `avg((hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"}) and on () ((count(hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"})) == (1)))`
+	wantHCUTemp := fmt.Sprintf(
+		`(avg((hami_webui_device_temperature_celsius{device_kind="physical",device_id=%q}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_temperature_celsius{device_kind="physical",device_id=%q})) == (1)))) or (avg((hami_device_temperature{node="worker-1",provider="HCU",device_uuid="serial-01"}) and on () ((count(hami_device_temperature{node="worker-1",provider="HCU",device_uuid="serial-01"})) == (1))))`,
+		hcuID, hcuID,
+	)
+	wantHCUPower := fmt.Sprintf(
+		`(avg((hami_webui_device_power_watts{device_kind="physical",device_id=%q}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_power_watts{device_kind="physical",device_id=%q})) == (1)))) or (avg((hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"}) and on () ((count(hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"})) == (1))))`,
+		hcuID, hcuID,
+	)
 	if len(seenQueries) != 6 ||
 		seenQueries[4] != wantHCUTemp ||
 		seenQueries[5] != wantHCUPower {

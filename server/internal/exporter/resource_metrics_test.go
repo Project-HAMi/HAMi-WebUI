@@ -56,7 +56,6 @@ func TestAllocationRequiresCompleteEvidencePerDimension(t *testing.T) {
 		card.EffectiveOccupancies = rows
 		card.AllocationCoverage = completeCoverage("occupancy", "hami", len(rows))
 		s.resourceSnapshot = &resourceview.Snapshot{At: at, Nodes: []resourceview.Node{{Name: id.Node, UID: id.NodeUID}}, Devices: []resourceview.Device{card}}
-		s.physicalGroups = resourceview.GroupPhysicalDevices(*s.resourceSnapshot).Groups
 	}
 	expect := func(metric string, value float64, present bool) {
 		t.Helper()
@@ -231,7 +230,7 @@ func TestMetricIdentitiesMatchPhysicalInventoryWhenProvidersShareAnUUID(t *testi
 	second.Identity.DeviceID = "second"
 	second.Model = "model B"
 	snapshot := resourceview.Snapshot{At: at, Nodes: []resourceview.Node{{Name: "host", UID: "uid"}}, Devices: []resourceview.Device{second, first}}
-	g := &MetricsGenerator{physicalGroups: resourceview.GroupPhysicalDevices(snapshot).Groups, resourceSnapshot: &snapshot, observations: resourceview.DeviceObservations{}, now: func() time.Time { return at }}
+	g := &MetricsGenerator{resourceSnapshot: &snapshot, observations: resourceview.DeviceObservations{}, now: func() time.Time { return at }}
 	known := func(v float64, source string) resourceview.Quantity {
 		return observationQuantity(provider.TelemetryReading{Selection: provider.TelemetrySelection{Value: v, SampleAt: at, Source: provider.TelemetryTarget{Job: "exporter", Instance: "node"}}}, 1, "ratio", source, resourceview.Quantity{}, at)
 	}
@@ -300,7 +299,7 @@ func scrapePhysicalLabels(t *testing.T, cards ...resourceview.Device) map[string
 	snapshot := resourceview.Snapshot{At: at, Nodes: []resourceview.Node{{Name: id.Node, UID: id.NodeUID}}, Devices: cards}
 	busy := observationQuantity(provider.TelemetryReading{Selection: provider.TelemetrySelection{Value: .83, SampleAt: at,
 		Source: provider.TelemetryTarget{Job: "exporter", Instance: "worker"}}}, 1, "ratio", "exporter", resourceview.Quantity{}, at)
-	g := &MetricsGenerator{now: func() time.Time { return at }, resourceSnapshot: &snapshot, physicalGroups: resourceview.GroupPhysicalDevices(snapshot).Groups,
+	g := &MetricsGenerator{now: func() time.Time { return at }, resourceSnapshot: &snapshot,
 		observations: resourceview.DeviceObservations{id: {UtilizationRatio: busy}}}
 	reg := prometheus.NewPedanticRegistry()
 	reg.MustRegister(newResourceMetricCollector(g))

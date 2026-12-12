@@ -33,7 +33,7 @@ func TestRegisteredVendorIdentityUnitsAndAllocationAssociation(t *testing.T) {
 	}{
 		{"HCU", hygon.HCURegisterAnnos, "HCU-serial,8,32768,150,HCU-K100,0,true:", "HCU-serial", "HCU-serial", "HCU", "DCU", "hygon.com/hcunum", hygon.ModeNativeSharing, true},
 		{"DCU", hygon.RegisterAnnos, "DCU-0,8,32768,150,DCU-Z100,0,true:", "DCU-0", "node-a-dcu-0", "DCU", "DCU", "hygon.com/dcunum", hygon.ModeNativeSharing, true},
-		{"Metax", metax.MetaxSDeviceAnno, `[{"uuid":"metax-uuid","model":"C500","totalDevCount":8,"totalVRam":32768,"totalCompute":150,"healthy":true}]`, "metax-uuid", "metax-uuid", "Metax-SGPU", "Metax-SGPU", "metax-tech.com/sgpu", "", false},
+		{"Metax", metax.MetaxSDeviceAnno, `[{"uuid":"metax-uuid","model":"C500","totalDevCount":8,"totalVRam":32768,"totalCompute":150,"healthy":true}]`, "metax-uuid", "metax-uuid", "Metax-SGPU", "Metax-SGPU", "metax-tech.com/sgpu", metax.ModeSGPU, true},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			n := testNode()

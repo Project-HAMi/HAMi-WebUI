@@ -357,6 +357,11 @@ func bizPodDevices(gpus nvidia.Allocations, devices util.PodDevices) biz.PodDevi
 					allocated.ComputeUnlimited = gpu.Mode == nvidia.ModeHamiCore &&
 						gpus.RegisteredMode(device.UUID) == nvidia.ModeHamiCore &&
 						device.Usedcores == 0
+				} else if deviceType == util.MetaxGPUDevice {
+					// Native MetaX allocates whole cards and writes a hardcoded 65536 MiB placeholder;
+					// isolate that placeholder so workloads never report fabricated VRAM reservations.
+					allocated.Shape = biz.SplitShapeWhole
+					allocated.Usedmem = 0
 				}
 				converted[i][j] = allocated
 			}

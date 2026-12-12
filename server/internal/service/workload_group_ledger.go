@@ -23,17 +23,18 @@ const (
 )
 
 type podCardAlloc struct {
-	podUID    string
-	nodeUID   string
-	nodeName  string
-	deviceID  string
-	vendor    string
-	model     string
-	vgpuCount int32
-	memMiB    int64
-	cores     int32
-	coresRat  *big.Rat
-	known     bool
+	podUID     string
+	nodeUID    string
+	nodeName   string
+	deviceID   string
+	vendor     string
+	model      string
+	vgpuCount  int32
+	memMiB     int64
+	memUnknown bool
+	cores      int32
+	coresRat   *big.Rat
+	known      bool
 }
 
 type containerFallback struct {
@@ -565,6 +566,7 @@ func effectivePodCardAllocations(
 		appMem     int64
 		appCoreRat *big.Rat
 		known      bool
+		memUnknown bool
 	}
 	byCard := map[string]*cardAccum{}
 	order := []string{}
@@ -596,6 +598,9 @@ func effectivePodCardAllocations(
 			}
 			cur.vgpuCount++
 			cur.memMiB += int64(cd.AllocatedMem)
+			if cd.AllocationShape == biz.SplitShapeWhole && cd.AllocatedMem == 0 {
+				cur.memUnknown = true
+			}
 			if cd.AllocatedCoresKnown == nil || *cd.AllocatedCoresKnown {
 				var devRat *big.Rat
 				if idx < len(fb.deviceCoreRats) && fb.deviceCoreRats[idx] != nil {
@@ -618,6 +623,7 @@ func effectivePodCardAllocations(
 				order = append(order, ck)
 			}
 			acc.known = acc.known && cur.known
+			acc.memUnknown = acc.memUnknown || cur.memUnknown
 			switch c.Kind {
 			case "init", "sidecar":
 				acc.inits = append(acc.inits, initEntry{
@@ -678,6 +684,7 @@ func effectivePodCardAllocations(
 		res.coresRat = peakCoreRat
 		res.cores = biz.RoundRatHalfUpInt32(peakCoreRat)
 		res.known = acc.known
+		res.memUnknown = acc.memUnknown
 		out = append(out, res)
 	}
 	return out
@@ -814,6 +821,7 @@ func buildWorkloadCards(target *workloadGroupAccum, groups []*workloadGroupAccum
 		otherGroupsByNS      map[string]map[string]struct{}
 		unresolvedExternalNS map[string]struct{}
 		allocIncomplete      bool
+		memUnknown           bool
 		ownerIncomplete      bool
 	}
 	catalogIncomplete := devIndex != nil && devIndex.loadErr
@@ -876,6 +884,9 @@ func buildWorkloadCards(target *workloadGroupAccum, groups []*workloadGroupAccum
 					continue
 				}
 				acc.summary.CardMemoryMib += a.memMiB
+				if a.memUnknown {
+					acc.memUnknown = true
+				}
 				if g.key == target.key {
 					continue
 				}
@@ -903,7 +914,7 @@ func buildWorkloadCards(target *workloadGroupAccum, groups []*workloadGroupAccum
 	out := make([]*pb.WorkloadCardSummary, 0, len(byKey))
 	for _, acc := range byKey {
 		acc.summary.PodUids = slices.Sorted(maps.Keys(acc.pods))
-		acc.summary.CardMemoryComplete = proto.Bool(!acc.allocIncomplete)
+		acc.summary.CardMemoryComplete = proto.Bool(!acc.allocIncomplete && !acc.memUnknown)
 		if acc.summary.DeviceId != "" && (acc.summary.NodeUid != "" || acc.summary.NodeName != "") {
 			otherCount := 0
 			for _, groupSet := range acc.otherGroupsByNS {

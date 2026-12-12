@@ -18,8 +18,15 @@ import (
 
 	obsv1 "vgpu/api/observability/v1"
 	"vgpu/internal/data/prom"
+	"vgpu/internal/provider/metax"
+	"vgpu/internal/provider/mlu"
 	"vgpu/internal/resourceview"
 )
+
+var syntheticSlotMarkers = []resourceview.SlotMarker{
+	{Provider: mlu.CambriconMLUDevice, Marker: mlu.SlotMarker},
+	{Provider: "Metax", Marker: metax.SlotMarker},
+}
 
 const (
 	defaultQueryTimeout         = 15 * time.Second
@@ -593,6 +600,13 @@ func parseTrendsQuery(req *obsv1.TrendsRequest, now time.Time) (parsedTrendsQuer
 		if deviceID == "" || node != "" || namespace != "" || pod != "" || container != "" || podUID != "" {
 			return parsedTrendsQuery{}, fmt.Errorf("%w: device scope requires device_id", ErrInvalidTrendsQuery)
 		}
+		if _, err := resourceview.ParseDeviceID(deviceID); err != nil {
+			if slotProvider, slotNode, _, isSlot := resourceview.ParseSlotDeviceID(deviceID, syntheticSlotMarkers); isSlot {
+				if encoded, encErr := resourceview.DeviceID(slotProvider, slotNode, deviceID); encErr == nil {
+					deviceID = encoded
+				}
+			}
+		}
 		entityScope = "device"
 	case "container":
 		if namespace == "" || pod == "" || container == "" || podUID == "" || node != "" || nodeUID != "" || deviceID != "" {
@@ -705,7 +719,7 @@ func buildTrendSpecs(q parsedTrendsQuery) []namedTrendSpec {
 	}
 	specs := buildPhysicalTrendSpecs(extraMatchers)
 	if q.scope == "device" {
-		specs = append(specs, buildDeviceSensorTrendSpecs(q.deviceID)...)
+		specs = append(specs, buildDeviceSensorTrendSpecs(q.deviceID, q.nodeUID)...)
 	}
 	return specs
 }
@@ -722,29 +736,55 @@ func uniqueBy(series prom.Expr, groupLabels []string) prom.Expr {
 	)
 }
 
-func buildDeviceSensorTrendSpecs(deviceID string) []namedTrendSpec {
-	matchers := []prom.Matcher{prom.Eq("device_uuid", deviceID)}
-	if parts, err := resourceview.ParseDeviceID(deviceID); err == nil {
+func buildDeviceSensorTrendSpecs(deviceID, nodeUID string) []namedTrendSpec {
+	groupLabels := []string{"provider", "node_uid", "device_id"}
+	legacyMatchers := []prom.Matcher{prom.Eq("device_uuid", deviceID)}
+	parts, canonical := resourceview.ParseDeviceID(deviceID)
+	isCanonical := canonical == nil
+	slotOnly := false
+	if isCanonical {
 		rawUUID := parts[2]
 		if parts[0] == "HCU" {
 			rawUUID = strings.TrimPrefix(rawUUID, "HCU-")
 		}
-		matchers = []prom.Matcher{
+		legacyMatchers = []prom.Matcher{
 			prom.Eq("node", parts[1]),
 			prom.Eq("provider", parts[0]),
 			prom.Eq("device_uuid", rawUUID),
 		}
+		_, isNativeMetaXSlot := resourceview.ParseSlotIndex(parts[1], metax.SlotMarker, parts[2])
+		slotOnly = parts[0] == mlu.CambriconMLUDevice || (parts[0] == "Metax" && isNativeMetaXSlot)
+	}
+	sensorQuery := func(stableMetric, legacyMetric string) prom.Expr {
+		legacy := prom.Avg(uniqueBy(prom.Series(legacyMetric, legacyMatchers...), nil))
+		if !isCanonical {
+			return legacy
+		}
+		primaryMatchers := []prom.Matcher{
+			prom.Eq("device_kind", "physical"),
+			prom.Eq("device_id", deviceID),
+		}
+		if nodeUID != "" {
+			primaryMatchers = append(primaryMatchers, prom.Eq("node_uid", nodeUID))
+		}
+		primary := prom.Avg(uniqueBy(prom.Series(stableMetric, primaryMatchers...), groupLabels))
+		// Slot-based MLU and native MetaX physical inventories use node-scoped IDs
+		// that repeat across node recreations; never fall back to node_uid-less legacy series.
+		if slotOnly {
+			return primary
+		}
+		return prom.Or(primary, legacy)
 	}
 	return []namedTrendSpec{
 		{
 			metric: "temperature_celsius",
 			unit:   "celsius",
-			query:  prom.Avg(uniqueBy(prom.Series("hami_device_temperature", matchers...), nil)),
+			query:  sensorQuery("hami_webui_device_temperature_celsius", "hami_device_temperature"),
 		},
 		{
 			metric: "power_watts",
 			unit:   "watts",
-			query:  prom.Avg(uniqueBy(prom.Series("hami_device_power", matchers...), nil)),
+			query:  sensorQuery("hami_webui_device_power_watts", "hami_device_power"),
 		},
 	}
 }

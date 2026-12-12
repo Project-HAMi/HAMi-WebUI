@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -178,4 +179,75 @@ func observationQuantity(reading provider.TelemetryReading, scale float64, unit,
 		return unknownObservation(unit, source, "invalid_sample")
 	}
 	return resourceview.Quantity{Value: &quantity, Unit: unit, State: &viewv1.FieldState{State: resourceview.Known, Source: source, Scope: "device", ObservedAt: timestamppb.New(reading.Selection.SampleAt), Params: map[string]string{"job": reading.Selection.Source.Job, "instance": reading.Selection.Source.Instance, "rawName": reading.Selection.RawName}}}
+}
+
+func fieldStateForError(err error, source string) *viewv1.FieldState {
+	state := &viewv1.FieldState{State: resourceview.Unknown, Reason: "sample_missing", Source: source, Scope: "device"}
+	switch {
+	case errors.Is(err, errTelemetryQuery):
+		state.Reason = "query_failed"
+	case errors.Is(err, provider.ErrTelemetryTargetDown):
+		state.Reason = "target_down"
+	case errors.Is(err, provider.ErrTelemetryStale):
+		state.Reason = "sample_expired"
+	case errors.Is(err, provider.ErrTelemetryInvalid):
+		state.Reason = "invalid_sample"
+	case errors.Is(err, provider.ErrTelemetryAmbiguous):
+		state.State, state.Reason = resourceview.Conflict, "ambiguous_source_or_identity"
+	}
+	return state
+}
+
+func observationHealth(reading provider.TelemetryReading, source string, prevVal *bool, prevState *viewv1.FieldState, now time.Time) (*bool, *viewv1.FieldState) {
+	if reading.Err != nil {
+		if errors.Is(reading.Err, errTelemetryQuery) && prevVal != nil && prevState != nil && prevState.ObservedAt != nil {
+			at := prevState.ObservedAt.AsTime()
+			if !at.After(now) && now.Sub(at) <= provider.TelemetryMaxSampleAge {
+				stale := proto.Clone(prevState).(*viewv1.FieldState)
+				stale.State, stale.Reason = resourceview.Stale, "query_failed"
+				v := *prevVal
+				return &v, stale
+			}
+		}
+		return nil, fieldStateForError(reading.Err, source)
+	}
+	if reading.Selection.SampleAt.IsZero() || (reading.Selection.Value != 0 && reading.Selection.Value != 1) {
+		return nil, &viewv1.FieldState{State: resourceview.Unknown, Reason: "invalid_sample", Source: source, Scope: "device"}
+	}
+	healthy := reading.Selection.Value == 1
+	return &healthy, &viewv1.FieldState{
+		State:      resourceview.Known,
+		Source:     source,
+		Scope:      "device",
+		ObservedAt: timestamppb.New(reading.Selection.SampleAt),
+		Params: map[string]string{
+			"job":      reading.Selection.Source.Job,
+			"instance": reading.Selection.Source.Instance,
+			"rawName":  reading.Selection.RawName,
+		},
+	}
+}
+
+func observationText(value, source string, sampleAt time.Time) (string, *viewv1.FieldState) {
+	if value == "" || sampleAt.IsZero() {
+		return "", nil
+	}
+	return value, &viewv1.FieldState{
+		State:      resourceview.Known,
+		Source:     source,
+		Scope:      "device",
+		ObservedAt: timestamppb.New(sampleAt),
+	}
+}
+
+func staleObservationText(prevVal string, prevState *viewv1.FieldState, err error, source string, now time.Time) (string, *viewv1.FieldState) {
+	if errors.Is(err, errTelemetryQuery) && prevVal != "" && prevState != nil && prevState.ObservedAt != nil {
+		at := prevState.ObservedAt.AsTime()
+		if !at.After(now) && now.Sub(at) <= provider.TelemetryMaxSampleAge {
+			stale := proto.Clone(prevState).(*viewv1.FieldState)
+			stale.State, stale.Reason = resourceview.Stale, "query_failed"
+			return prevVal, stale
+		}
+	}
+	return "", fieldStateForError(err, source)
 }

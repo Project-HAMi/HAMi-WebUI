@@ -2,28 +2,22 @@
 package metax
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
-	"time"
 
 	"github.com/go-kratos/kratos/v2/log"
-	"github.com/prometheus/common/model"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 
 	"vgpu/internal/biz"
-	"vgpu/internal/data/prom"
+	"vgpu/internal/devicecatalog"
 	"vgpu/internal/provider/util"
 )
 
 type Metax struct {
-	prom *prom.Client
-	log  *log.Helper
-
+	log           *log.Helper
 	labelSelector string
+	catalog       devicecatalog.Source
 }
 
 type sDeviceInfo struct {
@@ -37,18 +31,11 @@ type sDeviceInfo struct {
 	Healthy       bool   `json:"healthy"`
 }
 
-type deviceLabels struct {
-	deviceId  uint
-	driver    string
-	modelName string
-	status    int
-}
-
-func NewMetax(prom *prom.Client, log *log.Helper, labelSelector string) *Metax {
+func NewMetax(log *log.Helper, labelSelector string, catalog devicecatalog.Source) *Metax {
 	return &Metax{
-		prom:          prom,
 		log:           log,
 		labelSelector: labelSelector,
+		catalog:       catalog,
 	}
 }
 
@@ -61,79 +48,51 @@ func (m *Metax) GetProvider() string {
 }
 
 func (m *Metax) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
-	return m.FetchDevicesContext(context.Background(), node)
-}
-
-func (m *Metax) FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*util.DeviceInfo, error) {
-	deviceCnt, _ := node.Status.Capacity.Name(corev1.ResourceName(MeteaxDevice), resource.DecimalSI).AsInt64()
-	if deviceCnt == 0 {
-		// sGPU registrations identify each card before mx-exporter is scraped.
-		sdeviceListEncode, ok := node.Annotations[MetaxSDeviceAnno]
-		if !ok {
-			m.log.Warnf("%s node missing %s annotation", node.Name, MetaxSDeviceAnno)
-			return nil, nil
-		}
-
+	// sGPU registrations identify each card directly and take precedence when present.
+	if sdeviceListEncode, ok := node.Annotations[MetaxSDeviceAnno]; ok {
 		var sDeviceList []sDeviceInfo
-		err := json.Unmarshal([]byte(sdeviceListEncode), &sDeviceList)
-		if err != nil {
+		if err := json.Unmarshal([]byte(sdeviceListEncode), &sDeviceList); err != nil {
 			m.log.Warnf("%s node unmarshal sdevice info with %s failed", node.Name, MetaxSDeviceAnno)
 			return nil, err
 		}
-
-		labelsByUUID, _ := m.getDeviceLabelsFromPrometheus(ctx, node)
-		return m.convertSDevice2Device(sDeviceList, labelsByUUID), nil
+		return convertSDevice2Device(sDeviceList), nil
 	}
 
-	labelsByUUID, err := m.getDeviceLabelsFromPrometheus(ctx, node)
-	if err != nil {
-		return nil, err
+	var catalog *devicecatalog.Snapshot
+	if m.catalog != nil {
+		catalog = m.catalog.Snapshot()
 	}
-	var deviceInfos []*util.DeviceInfo
-	for uuid, deviceLabels := range labelsByUUID {
-		memKB, err := m.getDeviceMemoryFromPrometheus(ctx, node, uuid)
-		info := &util.DeviceInfo{
-			ID:      uuid,
-			AliasId: node.Name + "-metax-" + fmt.Sprint(deviceLabels.deviceId),
-			Index:   deviceLabels.deviceId,
-			Count:   1, // if sgpu is disabled, vgpu is gpu
-			Devcore: 100,
-			Type:    deviceLabels.modelName,
-			Health:  deviceLabels.status == DeviceAvaliable,
-			Driver:  deviceLabels.driver,
-		}
-		if err != nil {
-			info.MemoryUnavailable = true
-		} else {
-			info.Devmem = memKB / 1024 // KB -> MB
-		}
-		deviceInfos = append(deviceInfos, info)
+	plan, found := resolveNativeMetaXCapacity(node, catalog)
+	if !found {
+		return nil, nil
 	}
-
+	if plan.invalid {
+		return nil, fmt.Errorf("node %s has invalid native MetaX capacity for %s", node.Name, plan.countKey)
+	}
+	unconfigured := catalog != nil && catalog.Loaded() && !plan.configured
+	deviceInfos := make([]*util.DeviceInfo, 0, plan.count)
+	for i := int64(0); i < plan.count; i++ {
+		slotID := fmt.Sprintf("%s-metax-%d", node.Name, i)
+		deviceInfos = append(deviceInfos, &util.DeviceInfo{
+			ID:           slotID,
+			AliasId:      slotID,
+			Index:        uint(i),
+			Count:        1, // whole-card native MetaX mode
+			Devmem:       0, // isolate HAMi's 65536 MiB placeholder; physical VRAM comes from verified telemetry
+			Devcore:      100,
+			Mode:         ModeWhole,
+			Unconfigured: unconfigured,
+		})
+	}
 	return deviceInfos, nil
 }
 
-func (m *Metax) CanReusePreviousDevices(node *corev1.Node, prev []*util.DeviceInfo) bool {
-	deviceCnt, _ := node.Status.Capacity.Name(corev1.ResourceName(MeteaxDevice), resource.DecimalSI).AsInt64()
-	if deviceCnt <= 0 || len(prev) == 0 {
-		return false
-	}
-	for _, d := range prev {
-		if d.Count != 1 || d.AliasId != node.Name+"-metax-"+fmt.Sprint(d.Index) {
-			return false
-		}
-	}
-	return true
-}
-
-func (m *Metax) convertSDevice2Device(sDeviceList []sDeviceInfo, labelsByUUID map[string]*deviceLabels) []*util.DeviceInfo {
-	var deviceInfos []*util.DeviceInfo
-
+func convertSDevice2Device(sDeviceList []sDeviceInfo) []*util.DeviceInfo {
+	deviceInfos := make([]*util.DeviceInfo, 0, len(sDeviceList))
 	for _, sDevice := range sDeviceList {
 		if sDevice.Uuid == "" {
 			continue
 		}
-
 		deviceInfo := &util.DeviceInfo{
 			ID:      sDevice.Uuid,
 			AliasId: sDevice.Uuid,
@@ -142,107 +101,14 @@ func (m *Metax) convertSDevice2Device(sDeviceList []sDeviceInfo, labelsByUUID ma
 			Devcore: sDevice.TotalCompute,
 			Numa:    sDevice.Numa,
 			Health:  sDevice.Healthy,
+			Mode:    ModeSGPU,
 		}
-
-		// Some plugin versions register the sharing mode in the model field.
-		if sDevice.Model != "sgpu" && sDevice.Model != "native" {
+		// Some plugin versions register the sharing mode in the model field;
+		// leave Type empty so verified telemetry observations populate the hardware model.
+		if !isPlaceholderSGPUMode(sDevice.Model) {
 			deviceInfo.Type = sDevice.Model
 		}
-
-		if sample, ok := labelsByUUID[sDevice.Uuid]; ok {
-			deviceInfo.Index = sample.deviceId
-			deviceInfo.Driver = sample.driver
-			if sample.modelName != "" {
-				deviceInfo.Type = sample.modelName
-			}
-		}
-
 		deviceInfos = append(deviceInfos, deviceInfo)
 	}
-
 	return deviceInfos
-}
-
-func (m *Metax) getDeviceMemoryFromPrometheus(ctx context.Context, node *corev1.Node, deviceUUID string) (int32, error) {
-	if m.prom == nil {
-		return 0, fmt.Errorf("%w: prometheus client is nil", util.ErrTelemetryUnavailable)
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
-	}
-
-	expr := prom.Series("mx_memory_total", prom.Eq("Hostname", node.Name), prom.Eq("uuid", deviceUUID), prom.Eq("type", "vram"))
-	res, err := m.prom.Instant(ctx, expr, time.Now())
-	if err != nil {
-		m.log.Warnf("Failed to query mx_memory_total for node %s device %s: %v", node.Name, deviceUUID, err)
-		return 0, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
-	}
-	if res.Incomplete() {
-		m.log.Warnf("Incomplete mx_memory_total response for node %s device %s", node.Name, deviceUUID)
-		return 0, fmt.Errorf("%w: incomplete prometheus response", util.ErrTelemetryUnavailable)
-	}
-
-	resVec, ok := res.Value.(model.Vector)
-	if !ok {
-		m.log.Warnf("Unexpect result type: %v", res.Value)
-		return 0, fmt.Errorf("%w: unexpected prometheus result type %T", util.ErrTelemetryUnavailable, res.Value)
-	}
-
-	if len(resVec) > 0 {
-		return int32(resVec[0].Value), nil
-	}
-
-	return 0, nil
-}
-
-func (m *Metax) getDeviceLabelsFromPrometheus(ctx context.Context, node *corev1.Node) (map[string]*deviceLabels, error) {
-	labelsMap := make(map[string]*deviceLabels)
-	if m.prom == nil {
-		return nil, fmt.Errorf("%w: prometheus client is nil", util.ErrTelemetryUnavailable)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
-	}
-
-	expr := prom.Series("mx_gpu_state", prom.Eq("Hostname", node.Name))
-	res, err := m.prom.Instant(ctx, expr, time.Now())
-	if err != nil {
-		m.log.Warnf("Failed to query mx_gpu_state for node %s: %v", node.Name, err)
-		return nil, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
-	}
-	if res.Incomplete() {
-		m.log.Warnf("Incomplete mx_gpu_state response for node %s", node.Name)
-		return nil, fmt.Errorf("%w: incomplete prometheus response", util.ErrTelemetryUnavailable)
-	}
-
-	resVec, ok := res.Value.(model.Vector)
-	if !ok {
-		m.log.Warnf("Unexpect result type: %v", res.Value)
-		return nil, fmt.Errorf("%w: unexpected prometheus result type %T", util.ErrTelemetryUnavailable, res.Value)
-	}
-
-	for _, sample := range resVec {
-		uuid := string(sample.Metric["uuid"])
-		if uuid == "" {
-			continue
-		}
-
-		deviceIdStr := string(sample.Metric["deviceId"])
-		deviceId, err := strconv.ParseUint(deviceIdStr, 10, strconv.IntSize)
-		if err != nil {
-			m.log.Warnf("Convert deviceId string %s to integer failed", deviceIdStr)
-			continue
-		}
-
-		deviceStatus, _ := strconv.Atoi(sample.Value.String())
-
-		labelsMap[uuid] = &deviceLabels{
-			deviceId:  uint(deviceId),
-			driver:    string(sample.Metric["driver_version"]),
-			modelName: string(sample.Metric["modelName"]),
-			status:    deviceStatus,
-		}
-	}
-
-	return labelsMap, nil
 }

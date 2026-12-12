@@ -78,6 +78,10 @@ type PhysicalReadings struct {
 	Power             TelemetryReading
 	FanSpeedPercent   TelemetryReading
 	LastErrorCode     TelemetryReading
+	Health            TelemetryReading
+	ObservedModel     string
+	ObservedUUID      string
+	ObservedMetaAt    time.Time
 	DriverVersion     string
 	DeviceNo          string
 }

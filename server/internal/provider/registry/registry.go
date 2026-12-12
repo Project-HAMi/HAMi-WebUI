@@ -101,5 +101,7 @@ func DefaultTelemetryDialects() []provider.TelemetryDialect {
 		hygon.NewHCUTelemetryDialect(),
 		hygon.NewDCUTelemetryDialect(),
 		metax.NewTelemetryDialect(),
+		metax.NewNativeTelemetryDialect(),
+		mlu.NewTelemetryDialect(),
 	}
 }
