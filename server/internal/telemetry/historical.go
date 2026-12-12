@@ -347,7 +347,7 @@ func (r *HistoricalObservationReader) fetchTrends(ctx context.Context, q parsedT
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, reason, grid))
 			continue
 		}
-		if len(res.Warnings) > 0 {
+		if res.Incomplete() {
 			cacheable = false
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, "partial_response", grid))
 			continue

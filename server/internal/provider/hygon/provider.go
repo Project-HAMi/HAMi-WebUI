@@ -69,6 +69,10 @@ func (h *Hygon) getDevicesFromPrometheusContext(ctx context.Context, node *corev
 		h.log.Warnf("Failed to query dcu_temp for node %s: %v", node.Name, err)
 		return deviceMap
 	}
+	if res.Incomplete() {
+		h.log.Warnf("Incomplete dcu_temp response for node %s", node.Name)
+		return deviceMap
+	}
 
 	vector, ok := res.Value.(model.Vector)
 	if !ok {

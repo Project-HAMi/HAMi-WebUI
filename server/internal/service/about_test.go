@@ -897,4 +897,56 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 			t.Fatalf("ScopeStatus = %q after recovery, want %q", recovered.GetPrometheus().GetScopeStatus(), aboutScopeMatched)
 		}
 	})
+
+	t.Run("isPartial global probe zero is indeterminate and positive proves mismatch without caching", func(t *testing.T) {
+		var globalVal atomic.Value
+		globalVal.Store("0")
+		var globalHits atomic.Int32
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			q := r.FormValue("query")
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/status/buildinfo") {
+				_, _ = io.WriteString(w, `{"status":"success","data":{"version":"1.106.0"}}`)
+				return
+			}
+			if q == wantGlobalUp {
+				globalHits.Add(1)
+				_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"`+globalVal.Load().(string)+`"]}]}}`)
+				return
+			}
+			if q == wantScopedUp || q == wantScopedDevice {
+				_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"0"]}]}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+			ExternalLabelMatchers: map[string]string{"env": "prod", "k8s_cluster": "east"},
+		}, log.NewStdLogger(io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+		svc.now = func() time.Time { return now }
+
+		if got := getAbout(t, svc).GetPrometheus().GetScopeStatus(); got != aboutScopeIndeterminate {
+			t.Fatalf("isPartial zero global probe ScopeStatus = %q, want %q", got, aboutScopeIndeterminate)
+		}
+		globalVal.Store("5")
+		if got := getAbout(t, svc).GetPrometheus().GetScopeStatus(); got != aboutScopeMismatch {
+			t.Fatalf("isPartial positive global probe ScopeStatus = %q, want %q", got, aboutScopeMismatch)
+		}
+		// Incomplete positive result must not be cached.
+		if got := getAbout(t, svc).GetPrometheus().GetScopeStatus(); got != aboutScopeMismatch {
+			t.Fatalf("second isPartial positive global probe ScopeStatus = %q, want %q", got, aboutScopeMismatch)
+		}
+		if globalHits.Load() != 3 {
+			t.Fatalf("global probe hits = %d, want 3 (incomplete responses must not cache)", globalHits.Load())
+		}
+	})
 }

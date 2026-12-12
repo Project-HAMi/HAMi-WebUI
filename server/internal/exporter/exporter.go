@@ -1124,6 +1124,12 @@ func (s *MetricsGenerator) queryInstantVector(ctx context.Context, expr prom.Exp
 		s.recordTelemetryError(ctx, fmt.Errorf("prometheus query %q: %w", rendered, err))
 		return nil, err
 	}
+	if res.Incomplete() {
+		rendered, _ := expr.Render(q.Scope())
+		err := fmt.Errorf("prometheus query %q: incomplete upstream response", rendered)
+		s.recordTelemetryError(ctx, err)
+		return nil, err
+	}
 	rows, ok := res.Value.(model.Vector)
 	if !ok {
 		rendered, _ := expr.Render(q.Scope())

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -123,10 +124,19 @@ type BasicAuthConfig struct {
 	PasswordFile string
 }
 
-// Result captures a typed PromQL evaluation value alongside any upstream warnings.
+// Result captures a typed PromQL evaluation value alongside upstream warnings
+// and explicit partial-response flags (such as VictoriaMetrics isPartial).
 type Result struct {
 	Value    model.Value
 	Warnings v1.Warnings
+	Partial  bool
+}
+
+// Incomplete reports whether the upstream monitoring backend signaled warnings
+// or an explicit partial response, meaning the result cannot prove completeness
+// or source uniqueness.
+func (r Result) Incomplete() bool {
+	return r.Partial || len(r.Warnings) > 0
 }
 
 type HTTPConfig struct {
@@ -805,39 +815,76 @@ func (c *Client) Range(ctx context.Context, expr Expr, r v1.Range) (Result, erro
 
 // ProbeGlobalUpCount evaluates the fixed scalar diagnostic query
 // "count(up) or vector(0)" using this client's configured transport and tenant
-// credentials. It exposes only the scalar count and upstream warnings (never
-// arbitrary unscoped PromQL or target labels) so About can distinguish a
-// misconfigured externalLabelMatchers filter from an empty backend.
-func (c *Client) ProbeGlobalUpCount(ctx context.Context) (float64, v1.Warnings, error) {
+// credentials. It exposes only the scalar count and whether the upstream
+// response was incomplete (warnings or isPartial), never arbitrary unscoped
+// PromQL or target labels.
+func (c *Client) ProbeGlobalUpCount(ctx context.Context) (float64, bool, error) {
 	res, err := c.instantRaw(ctx, "count(up) or vector(0)", time.Now())
 	if err != nil {
-		return 0, res.Warnings, err
+		return 0, res.Incomplete(), err
 	}
 	vec, ok := res.Value.(model.Vector)
 	if !ok || len(vec) != 1 || vec[0] == nil {
-		return 0, res.Warnings, errors.New("unexpected response shape from global up count probe")
+		return 0, res.Incomplete(), errors.New("unexpected response shape from global up count probe")
 	}
 	val := float64(vec[0].Value)
 	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
-		return 0, res.Warnings, errors.New("non-finite or negative global up count")
+		return 0, res.Incomplete(), errors.New("non-finite or negative global up count")
 	}
-	return val, res.Warnings, nil
+	return val, res.Incomplete(), nil
+}
+
+// partialInspectAPIClient wraps one PromQL request to detect top-level
+// VictoriaMetrics-style "isPartial" flags inside the existing response size
+// limit while handing the original bytes unmodified to client_golang.
+type partialInspectAPIClient struct {
+	base    api.Client
+	partial bool
+}
+
+func (p *partialInspectAPIClient) URL(ep string, args map[string]string) *url.URL {
+	return p.base.URL(ep, args)
+}
+
+func (p *partialInspectAPIClient) Do(ctx context.Context, req *http.Request) (*http.Response, []byte, error) {
+	resp, body, err := p.base.Do(ctx, req)
+	if err != nil || resp == nil || resp.StatusCode/100 != 2 || len(body) == 0 {
+		return resp, body, err
+	}
+	var envelope struct {
+		Status    string          `json:"status"`
+		IsPartial json.RawMessage `json:"isPartial"`
+	}
+	if json.Unmarshal(body, &envelope) == nil && envelope.Status == "success" && len(envelope.IsPartial) > 0 {
+		trimmed := strings.TrimSpace(string(envelope.IsPartial))
+		if trimmed != "" && trimmed != "null" {
+			var isPartial bool
+			if err := json.Unmarshal(envelope.IsPartial, &isPartial); err != nil {
+				return nil, nil, fmt.Errorf("invalid Prometheus response isPartial field: %w", err)
+			}
+			p.partial = isPartial
+		}
+	}
+	return resp, body, nil
 }
 
 func (c *Client) instantRaw(ctx context.Context, query string, at time.Time) (Result, error) {
 	var res Result
 	err := c.runBounded(ctx, func() error {
+		inspector := &partialInspectAPIClient{base: c.queryClient}
 		var err error
-		res.Value, res.Warnings, err = v1.NewAPI(c.queryClient).Query(ctx, query, at, v1.WithTimeout(c.timeout))
+		res.Value, res.Warnings, err = v1.NewAPI(inspector).Query(ctx, query, at, v1.WithTimeout(c.timeout))
+		res.Partial = inspector.partial
 		return err
 	})
 	if err != nil {
 		return res, fmt.Errorf("query Prometheus: %w", err)
 	}
-	if len(res.Warnings) > 0 && c.log != nil {
+	if res.Incomplete() && c.log != nil {
 		c.log.WithContext(ctx).Warnw(
-			"msg", "Prometheus query completed with warnings",
+			"msg", "Prometheus query returned incomplete response",
 			"operation", "instant",
+			"partial", res.Partial,
 			"warning_count", len(res.Warnings),
 			"warnings", []string(res.Warnings),
 		)
@@ -848,17 +895,20 @@ func (c *Client) instantRaw(ctx context.Context, query string, at time.Time) (Re
 func (c *Client) rangeRaw(ctx context.Context, query string, r v1.Range) (Result, error) {
 	var res Result
 	err := c.runBounded(ctx, func() error {
+		inspector := &partialInspectAPIClient{base: c.queryClient}
 		var err error
-		res.Value, res.Warnings, err = v1.NewAPI(c.queryClient).QueryRange(ctx, query, r, v1.WithTimeout(c.timeout))
+		res.Value, res.Warnings, err = v1.NewAPI(inspector).QueryRange(ctx, query, r, v1.WithTimeout(c.timeout))
+		res.Partial = inspector.partial
 		return err
 	})
 	if err != nil {
 		return res, fmt.Errorf("query Prometheus range: %w", err)
 	}
-	if len(res.Warnings) > 0 && c.log != nil {
+	if res.Incomplete() && c.log != nil {
 		c.log.WithContext(ctx).Warnw(
-			"msg", "Prometheus query completed with warnings",
+			"msg", "Prometheus query returned incomplete response",
 			"operation", "range",
+			"partial", res.Partial,
 			"warning_count", len(res.Warnings),
 			"warnings", []string(res.Warnings),
 		)

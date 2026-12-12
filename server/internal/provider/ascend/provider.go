@@ -59,6 +59,8 @@ func (a *Ascend) getDevicesFromPrometheusContext(ctx context.Context, node *core
 	res, err := a.prom.Instant(ctx, expr, time.Now())
 	if err != nil {
 		a.log.Warnf("query npu_chip_info_health_status for node %s failed: %v", node.Name, err)
+	} else if res.Incomplete() {
+		a.log.Warnf("query npu_chip_info_health_status for node %s returned incomplete response", node.Name)
 	} else {
 		ds, ok := res.Value.(model.Vector)
 		if !ok {

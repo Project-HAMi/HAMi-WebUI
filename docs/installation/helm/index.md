@@ -410,6 +410,16 @@ ingestion). HAMi-WebUI intentionally does not guess replica deduplication in
 PromQL and drops ambiguous duplicate producer series rather than double-counting
 them.
 
+For integrity-sensitive telemetry and uniqueness checks, HAMi-WebUI also
+conservatively degrades readings when the upstream backend signals an
+incomplete response (non-empty `warnings` from Prometheus/Thanos or top-level
+`"isPartial": true` from VictoriaMetrics Cluster), without tripping the
+availability circuit breaker or emitting false zeroes. Standard Prometheus
+`"infos"` annotations do not trigger degradation. On VictoriaMetrics Cluster or
+Thanos Querier, prefer disabling partial responses on the query frontend when
+strict completeness is required (for example VictoriaMetrics
+`-search.denyPartialResponse` or Thanos `partial_response=false`).
+
 After installation, open the About dialog in HAMi-WebUI to verify the query
 scope:
 

@@ -148,15 +148,15 @@ func TestIsSharedModeAndProbeGlobalUpCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	count, warnings, err := scopedClient.ProbeGlobalUpCount(context.Background())
+	count, incomplete, err := scopedClient.ProbeGlobalUpCount(context.Background())
 	if err != nil {
 		t.Fatalf("ProbeGlobalUpCount failed: %v", err)
 	}
 	if count != 7 {
 		t.Fatalf("ProbeGlobalUpCount = %v, want 7", count)
 	}
-	if len(warnings) != 1 || warnings[0] != "partial store" {
-		t.Fatalf("ProbeGlobalUpCount warnings = %v", warnings)
+	if !incomplete {
+		t.Fatal("ProbeGlobalUpCount incomplete = false, want true when upstream returned warnings")
 	}
 	if q := <-gotQuery; q != "count(up) or vector(0)" {
 		t.Fatalf("ProbeGlobalUpCount query = %q, want %q", q, "count(up) or vector(0)")
@@ -515,4 +515,89 @@ func writeSelfSignedTestCert(t *testing.T, dir string) (caFile, certFile, keyFil
 		}
 	}
 	return caFile, certFile, keyFile
+}
+
+func TestClientDetectsIsPartialAndSeparatesInfosFromWarnings(t *testing.T) {
+	cases := []struct {
+		name           string
+		extraField     string
+		wantPartial    bool
+		wantIncomplete bool
+		wantErr        bool
+	}{
+		{
+			name:           "infos only stays complete",
+			extraField:     `,"infos":["promql info note"]`,
+			wantPartial:    false,
+			wantIncomplete: false,
+		},
+		{
+			name:           "warnings marks incomplete",
+			extraField:     `,"warnings":["partial response"]`,
+			wantPartial:    false,
+			wantIncomplete: true,
+		},
+		{
+			name:           "victoriametrics isPartial true marks incomplete",
+			extraField:     `,"isPartial":true`,
+			wantPartial:    true,
+			wantIncomplete: true,
+		},
+		{
+			name:           "victoriametrics isPartial false stays complete",
+			extraField:     `,"isPartial":false`,
+			wantPartial:    false,
+			wantIncomplete: false,
+		},
+		{
+			name:       "invalid isPartial type fails closed",
+			extraField: `,"isPartial":"yes"`,
+			wantErr:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/query_range") {
+					_, _ = fmt.Fprintf(w, `{"status":"success"%s,"data":{"resultType":"matrix","result":[{"metric":{"job":"x"},"values":[[1700000000,"1"]]}]}}`, tc.extraField)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"status":"success"%s,"data":{"resultType":"vector","result":[{"metric":{"job":"x"},"value":[1700000000,"1"]}]}}`, tc.extraField)
+			}))
+			t.Cleanup(server.Close)
+
+			client, err := NewClient(server.URL, time.Second, HTTPConfig{}, log.DefaultLogger)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := client.Instant(context.Background(), Series("up"), time.Unix(1700000000, 0))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("Instant unexpectedly succeeded for malformed isPartial")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Instant failed: %v", err)
+			}
+			if res.Partial != tc.wantPartial || res.Incomplete() != tc.wantIncomplete {
+				t.Fatalf("Instant partial=%v incomplete=%v, want partial=%v incomplete=%v", res.Partial, res.Incomplete(), tc.wantPartial, tc.wantIncomplete)
+			}
+
+			rangeRes, err := client.Range(context.Background(), Series("up"), v1.Range{
+				Start: time.Unix(1700000000, 0),
+				End:   time.Unix(1700000060, 0),
+				Step:  time.Minute,
+			})
+			if err != nil {
+				t.Fatalf("Range failed: %v", err)
+			}
+			if rangeRes.Partial != tc.wantPartial || rangeRes.Incomplete() != tc.wantIncomplete {
+				t.Fatalf("Range partial=%v incomplete=%v, want partial=%v incomplete=%v", rangeRes.Partial, rangeRes.Incomplete(), tc.wantPartial, tc.wantIncomplete)
+			}
+		})
+	}
 }

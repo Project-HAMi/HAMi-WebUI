@@ -825,3 +825,58 @@ func TestSplitFamilyQueriesSplitsSingleOversizedFamilyPair(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryFamiliesRejectsIncompleteResponsesAndRecoversCleanly(t *testing.T) {
+	at := time.Unix(1760000000, 0).UTC()
+	tsSec := float64(at.Add(-5*time.Second).UnixMilli()) / 1000
+	baseVec := model.Vector{
+		&model.Sample{
+			Metric: model.Metric{
+				"__name__":      "DCGM_FI_DEV_GPU_UTIL_RATIO",
+				sampleRoleLabel: sampleValuePrefix + "DCGM_FI_DEV_GPU_UTIL_RATIO",
+				"UUID":          "GPU-0",
+				"instance":      "10.0.0.1:9400",
+			},
+			Value:     0.5,
+			Timestamp: model.TimeFromUnixNano(at.UnixNano()),
+		},
+		&model.Sample{
+			Metric: model.Metric{
+				sampleRoleLabel: sampleTimePrefix + "DCGM_FI_DEV_GPU_UTIL_RATIO",
+				"UUID":          "GPU-0",
+				"instance":      "10.0.0.1:9400",
+			},
+			Value:     model.SampleValue(tsSec),
+			Timestamp: model.TimeFromUnixNano(at.UnixNano()),
+		},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		result  prom.Result
+		wantErr bool
+	}{
+		{name: "clean vector accepted", result: prom.Result{Value: baseVec}, wantErr: false},
+		{name: "warnings rejected", result: prom.Result{Value: baseVec, Warnings: []string{"partial"}}, wantErr: true},
+		{name: "isPartial rejected", result: prom.Result{Value: baseVec, Partial: true}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := func(context.Context, prom.Expr, time.Time) (prom.Result, error) {
+				return tc.result, nil
+			}
+			got, err := queryFamilies(context.Background(), query, prom.Scope{}, []string{"DCGM_FI_DEV_GPU_UTIL_RATIO"}, []prom.Matcher{prom.Eq("UUID", "GPU-0")}, at)
+			if tc.wantErr {
+				if !errors.Is(err, errTelemetryQuery) {
+					t.Fatalf("err = %v, want errTelemetryQuery", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("queryFamilies unexpected error: %v", err)
+			}
+			if len(got["DCGM_FI_DEV_GPU_UTIL_RATIO"]) != 1 {
+				t.Fatalf("rows = %d, want 1", len(got["DCGM_FI_DEV_GPU_UTIL_RATIO"]))
+			}
+		})
+	}
+}

@@ -858,30 +858,9 @@ func TestHistoricalTrendsTenantHeaderRotationAndPinning(t *testing.T) {
 	}
 }
 
-func TestHistoricalTrendsRejectsPartialWarningResponseWithoutCaching(t *testing.T) {
+func TestHistoricalTrendsRejectsPartialResponsesWithoutCaching(t *testing.T) {
 	baseNow := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	ts := float64(baseNow.Unix())
-	var partial atomic.Bool
-	partial.Store(true)
-	var hits atomic.Int32
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		if partial.Load() {
-			writeMatrixJSON(w, ts, "20", map[string]any{"warnings": []string{"partial response: store timeout"}})
-			return
-		}
-		writeMatrixJSON(w, ts, "50", nil)
-	}))
-	t.Cleanup(server.Close)
-
-	client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{}, log.NewStdLogger(io.Discard))
-	if err != nil {
-		t.Fatal(err)
-	}
-	reader := NewHistoricalObservationReader(client)
-	reader.now = func() time.Time { return baseNow }
-
 	req := &obsv1.TrendsRequest{
 		Scope: "cluster",
 		Start: baseNow.Add(-time.Minute).Format(time.RFC3339),
@@ -889,26 +868,71 @@ func TestHistoricalTrendsRejectsPartialWarningResponseWithoutCaching(t *testing.
 		Step:  "60s",
 	}
 
-	partialReply, err := reader.Trends(context.Background(), req)
-	if err != nil {
-		t.Fatalf("partial Trends() failed: %v", err)
-	}
-	for _, s := range partialReply.Series {
-		if s.State.GetState() != resourceview.Unknown || s.State.GetReason() != "partial_response" {
-			t.Fatalf("partial series %s state = %+v, want unknown/partial_response", s.Metric, s.State)
-		}
-	}
+	for _, tc := range []struct {
+		name         string
+		partialExtra map[string]any
+		cleanExtra   map[string]any
+		cleanVal     string
+		wantVal      float64
+	}{
+		{
+			name:         "warnings",
+			partialExtra: map[string]any{"warnings": []string{"partial response: store timeout"}},
+			cleanVal:     "50",
+			wantVal:      50,
+		},
+		{
+			name:         "isPartial",
+			partialExtra: map[string]any{"isPartial": true},
+			cleanExtra:   map[string]any{"isPartial": false},
+			cleanVal:     "42",
+			wantVal:      42,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var partial atomic.Bool
+			partial.Store(true)
+			var hits atomic.Int32
 
-	partial.Store(false)
-	hitsBefore := hits.Load()
-	recovered, err := reader.Trends(context.Background(), req)
-	if err != nil {
-		t.Fatalf("recovered Trends() failed: %v", err)
-	}
-	if hits.Load() <= hitsBefore {
-		t.Fatal("partial response was cached instead of re-querying upstream")
-	}
-	if recovered.Series[0].State.GetState() != resourceview.Known || recovered.Series[0].Points[1].GetValue() != 50 {
-		t.Fatalf("recovered series = state:%v val:%v, want known 50", recovered.Series[0].State, recovered.Series[0].Points[1].GetValue())
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if partial.Load() {
+					writeMatrixJSON(w, ts, "20", tc.partialExtra)
+					return
+				}
+				writeMatrixJSON(w, ts, tc.cleanVal, tc.cleanExtra)
+			}))
+			t.Cleanup(server.Close)
+
+			client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{}, log.NewStdLogger(io.Discard))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := NewHistoricalObservationReader(client)
+			reader.now = func() time.Time { return baseNow }
+
+			partialReply, err := reader.Trends(context.Background(), req)
+			if err != nil {
+				t.Fatalf("partial Trends() failed: %v", err)
+			}
+			for _, s := range partialReply.Series {
+				if s.State.GetState() != resourceview.Unknown || s.State.GetReason() != "partial_response" {
+					t.Fatalf("partial series %s state = %+v, want unknown/partial_response", s.Metric, s.State)
+				}
+			}
+
+			partial.Store(false)
+			hitsBefore := hits.Load()
+			recovered, err := reader.Trends(context.Background(), req)
+			if err != nil {
+				t.Fatalf("recovered Trends() failed: %v", err)
+			}
+			if hits.Load() <= hitsBefore {
+				t.Fatal("partial response was cached instead of re-querying upstream")
+			}
+			if recovered.Series[0].State.GetState() != resourceview.Known || recovered.Series[0].Points[1].GetValue() != tc.wantVal {
+				t.Fatalf("recovered series = state:%v val:%v, want known %v", recovered.Series[0].State, recovered.Series[0].Points[1].GetValue(), tc.wantVal)
+			}
+		})
 	}
 }

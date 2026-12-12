@@ -92,6 +92,9 @@ func queryFamilies(ctx context.Context, query queryAtFunc, scope prom.Scope, fam
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", errTelemetryQuery, err)
 		}
+		if res.Incomplete() {
+			return nil, fmt.Errorf("%w: incomplete upstream Prometheus response", errTelemetryQuery)
+		}
 		rows, ok := res.Value.(model.Vector)
 		if !ok {
 			return nil, fmt.Errorf("%w: expected an instant vector", errTelemetryQuery)

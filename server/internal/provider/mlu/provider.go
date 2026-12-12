@@ -55,6 +55,8 @@ func (c *Cambricon) getDevicesFromPrometheusContext(ctx context.Context, node *c
 	res, err := c.prom.Instant(ctx, expr, time.Now())
 	if err != nil {
 		c.log.Warnf("query mlu_health for node %s failed: %v", node.Name, err)
+	} else if res.Incomplete() {
+		c.log.Warnf("query mlu_health for node %s returned incomplete response", node.Name)
 	} else {
 		ds, ok := res.Value.(model.Vector)
 		if !ok {

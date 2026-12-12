@@ -156,6 +156,10 @@ func (m *Metax) getDeviceMemoryFromPrometheus(ctx context.Context, node *corev1.
 		m.log.Warnf("Failed to query mx_memory_total for node %s device %s: %v", node.Name, deviceUUID, err)
 		return totalMem
 	}
+	if res.Incomplete() {
+		m.log.Warnf("Incomplete mx_memory_total response for node %s device %s", node.Name, deviceUUID)
+		return totalMem
+	}
 
 	resVec, ok := res.Value.(model.Vector)
 	if !ok {
@@ -184,6 +188,10 @@ func (m *Metax) getDeviceLabelsFromPrometheus(ctx context.Context, node *corev1.
 	if err != nil {
 		m.log.Warnf("Failed to query mx_gpu_state for node %s: %v", node.Name, err)
 		return nil, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
+	}
+	if res.Incomplete() {
+		m.log.Warnf("Incomplete mx_gpu_state response for node %s", node.Name)
+		return nil, fmt.Errorf("%w: incomplete prometheus response", util.ErrTelemetryUnavailable)
 	}
 
 	resVec, ok := res.Value.(model.Vector)

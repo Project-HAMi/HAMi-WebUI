@@ -272,8 +272,8 @@ func (s *AboutService) evaluateScopeStatus(
 	if (buildErr == nil && len(buildVec) > 0) || refreshedTime != "" {
 		return aboutScopeMetricsWithoutUp
 	}
-	// If either scoped query failed or returned warnings, avoid a false mismatch claim.
-	if buildErr != nil || refreshErr != nil || len(buildRes.Warnings) > 0 || len(refreshRes.Warnings) > 0 {
+	// If either scoped query failed or returned an incomplete response, avoid a false mismatch claim.
+	if buildErr != nil || refreshErr != nil || buildRes.Incomplete() || refreshRes.Incomplete() {
 		return aboutScopeIndeterminate
 	}
 	deviceRes, deviceErr := s.promClient.Instant(ctx, scopedDeviceExpr, now)
@@ -305,12 +305,12 @@ func (s *AboutService) probeGlobalUpCount(ctx context.Context, now time.Time, he
 
 	probeCtx, cancel := context.WithTimeout(ctx, aboutGlobalProbeTimeout)
 	defer cancel()
-	count, warnings, err := s.promClient.ProbeGlobalUpCount(probeCtx)
+	count, incomplete, err := s.promClient.ProbeGlobalUpCount(probeCtx)
 	if err != nil {
 		s.log.WithContext(ctx).Warnf("probe global up count: %v", err)
 		return 0, false
 	}
-	if len(warnings) > 0 {
+	if incomplete {
 		if count == 0 {
 			return 0, false
 		}
@@ -339,9 +339,9 @@ func scalarVectorCount(res prom.Result, err error) (float64, bool) {
 	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
 		return 0, false
 	}
-	// Partial-response warnings can omit matching series but cannot fabricate
-	// positive matches, so only a zero count with warnings is indeterminate.
-	if len(res.Warnings) > 0 && val == 0 {
+	// Partial responses can omit matching series but cannot fabricate positive
+	// matches, so only a zero count on an incomplete response is indeterminate.
+	if res.Incomplete() && val == 0 {
 		return 0, false
 	}
 	return val, true
