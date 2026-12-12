@@ -5,7 +5,7 @@ export const GROUP_POD_LIMIT = 4;
 export const COMPACT_POD_THRESHOLD = 40;
 
 const ABNORMAL = new Set(['error', 'failed', 'not_ready', 'unknown', 'abnormal']);
-const KNOWN_SHAPES = new Set(['whole', 'soft', 'mig', 'template']);
+const KNOWN_SHAPES = new Set(['whole', 'soft', 'enpu', 'mig', 'template']);
 
 export const cardKeyOf = (nodeUid, nodeName, deviceId) => `${nodeUid || nodeName || ''}|${deviceId}`;
 
@@ -91,6 +91,8 @@ export function formatCardShapePhrase(shapeInfo, cardMode, t) {
       return t('task.group.cardShape.whole');
     case 'soft':
       return t(cardMode === 'hami-core' ? 'task.group.cardShape.softHamiCore' : 'task.group.cardShape.soft');
+    case 'enpu':
+      return t('task.group.cardShape.enpu');
     case 'mig': {
       const profiles = shapeInfo.profiles || [];
       if (profiles.length === 1 && !shapeInfo.someMissing) {

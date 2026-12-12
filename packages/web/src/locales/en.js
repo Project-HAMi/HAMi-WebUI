@@ -709,6 +709,7 @@ export default {
     splitMode: {
       label: 'Split',
       'hami-core': 'HAMi-core',
+      enpu: 'ENPU',
       mig: 'MIG',
       template: 'Template split',
       sgpu: 'sGPU',
@@ -883,6 +884,7 @@ export default {
         mig: 'MIG',
         migNamed: 'MIG {template}',
         soft: 'HAMi-core',
+        enpu: 'ENPU',
         unknown: 'Undetermined',
       },
       reason: {
@@ -960,6 +962,7 @@ export default {
       cardShape: {
         whole: 'Whole card',
         softHamiCore: 'HAMi-core',
+        enpu: 'ENPU',
         soft: 'Software slice',
         migNamed: 'MIG {profile}',
         migMultiple: 'Multiple MIG',

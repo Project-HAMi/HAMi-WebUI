@@ -9,6 +9,7 @@ test('registered sharing quotas retain their allocated count across supported ve
   for (const vendor of ['NVIDIA', 'Ascend']) {
     assert.deepEqual(getAllocationSlotDisplay({ ...shared, vendor }), { used: 2, limit: 10, percent: 20 });
   }
+  assert.deepEqual(getAllocationSlotDisplay({ ...shared, vendor: 'Ascend', mode: 'enpu' }), { used: 2, limit: 10, percent: 20 });
   for (const device of [
     { vendor: 'HCU', mode: 'native-sharing', vgpuUsed: 1, vgpuTotal: 4 },
     { vendor: 'DCU', mode: 'native-sharing', vgpuUsed: 1, vgpuTotal: 4 },

@@ -40,6 +40,7 @@ const t = (key, params = {}, count) => {
   if (key === 'task.group.listSeparator') return ', ';
   if (key === 'task.group.cardShape.whole') return 'Whole card';
   if (key === 'task.group.cardShape.softHamiCore') return 'HAMi-core';
+  if (key === 'task.group.cardShape.enpu') return 'ENPU';
   if (key === 'task.group.cardShape.soft') return 'Software slice';
   if (key === 'task.group.cardShape.migNamed') return `MIG ${params.profile}`;
   if (key === 'task.group.cardShape.migMultiple') return 'Multiple MIG';
@@ -231,9 +232,11 @@ test('deriveCardAllocationShape strictly distinguishes uninterpreted empty shape
   // Ascend ModeTemplate + ShapeWhole -> still "Whole card" regardless of card.mode.
   assert.equal(formatCardShapePhrase(deriveCardAllocationShape([{ allocationShape: 'whole' }]), 'template', t), 'Whole card');
 
-  // Soft with hami-core vs other mode.
+  // Soft with hami-core vs other mode, plus ENPU.
   assert.equal(formatCardShapePhrase(deriveCardAllocationShape([{ allocationShape: 'soft' }]), 'hami-core', t), 'HAMi-core');
   assert.equal(formatCardShapePhrase(deriveCardAllocationShape([{ allocationShape: 'soft' }]), '', t), 'Software slice');
+  assert.equal(formatCardShapePhrase(deriveCardAllocationShape([{ allocationShape: 'enpu' }]), 'enpu', t), 'ENPU');
+  assert.equal(formatCardShapePhrase(deriveCardAllocationShape([{ allocationShape: 'enpu' }]), '', t), 'ENPU');
 
   // MIG & vNPU template variants.
   assert.equal(

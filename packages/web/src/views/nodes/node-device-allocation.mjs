@@ -18,6 +18,7 @@ const countOf = (value) => {
 const supportedModes = new Set(SPLIT_MODES);
 const modeShapes = {
   'hami-core': new Set(['soft', 'whole']),
+  enpu: new Set(['enpu', 'soft', 'whole']),
   mig: new Set(['mig']),
   template: new Set(['template', 'whole']),
 };

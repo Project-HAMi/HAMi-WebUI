@@ -28,6 +28,7 @@ test('allocation shapes name the applied template', () => {
   assert.equal(getAllocationShapeCopy({ allocationShape: 'template' }).key, 'task.allocation.shape.template');
   assert.equal(getAllocationShapeCopy({ allocationShape: 'whole' }).key, 'task.allocation.shape.whole');
   assert.equal(getAllocationShapeCopy({ allocationShape: 'soft' }).key, 'task.allocation.shape.soft');
+  assert.equal(getAllocationShapeCopy({ allocationShape: 'enpu' }).key, 'task.allocation.shape.enpu');
   assert.equal(getAllocationShapeCopy({ allocationShape: 'unknown' }).key, 'task.allocation.shape.unknown');
   assert.deepEqual(getAllocationShapeCopy({ allocationShape: 'mig', template: '3g.40gb' }), {
     key: 'task.allocation.shape.migNamed',
@@ -81,7 +82,7 @@ test('only a HAMi-core allocation without a share reads as unreserved', () => {
 
 test('every shape and reason has copy in both languages', () => {
   const keys = [
-    ...['whole', 'template', 'templateNamed', 'soft', 'mig', 'migNamed', 'unknown'].map((shape) => `task.allocation.shape.${shape}`),
+    ...['whole', 'template', 'templateNamed', 'soft', 'enpu', 'mig', 'migNamed', 'unknown'].map((shape) => `task.allocation.shape.${shape}`),
     ...CORES_UNKNOWN_REASONS.map((reason) => `task.allocation.reason.${reason}`),
     ...SHAPE_UNKNOWN_REASONS.map((reason) => `task.allocation.shapeReason.${reason}`),
     'task.allocation.label',

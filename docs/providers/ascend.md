@@ -40,8 +40,9 @@ the Ascend models and templates, and any problems found in the file.
 
 While the configuration cannot be read, the accelerator list and the overview
 carry a note saying why, because compute shares of template splits then read
-`--`. Allocation rates keep counting the allocations they can measure and are
-presented as a lower bound, with the number they leave out.
+`--`. Single-card allocation rates show the counted allocations and disclose
+the uncounted count in a tooltip, while cluster and node overview
+compute allocation rates exclude cards with unknown compute shares.
 
 ## Devices
 
@@ -60,6 +61,7 @@ per container, init containers first) and the applied template names in
 | Shape | How it is recognised | Compute share |
 | --- | --- | --- |
 | HAMi-core mode | `huawei.com/vnpu-mode: hami-core`, or a `hami-vnpu-core` node as below | The requested share. 0 reserves none and shows as not limited: the runtime then shares the NPU by default priority |
+| ENPU mode | Pod sets `huawei.com/vnpu-mode: enpu` (or HAMi v2.11 aliases `ubs-virt`, `vcann-rt`). Separately, a node enables ENPU capability via `hami.io/enpu: "true"` or `vnpus.hamiVnpuMode: enpu` | The requested percentage share (1–100%). On soft-slice nodes, positive `devcore` values <= 100 normalize to 100%, higher values preserve oversell budgets, and non-positive values stay unavailable. ENPU `mem-swap` policy details and `:9395/metrics` runtime metrics are planned for a follow-up release |
 | Whole card | Otherwise, HAMi's entry for the device in `huawei.com/<commonWord>` names no template. Without that entry, memory equals the model's `memoryAllocatable` or the card's registered memory | 100% |
 | Template | Otherwise, by the template name in that entry, or a template of exactly that memory | Template `aiCore` / model `aiCore` |
 
@@ -96,11 +98,17 @@ ascend:
   # annotationlessPodMode: template  # v1.4.0
 ```
 
-HAMi installs with `hamiVnpuCore: false`, where this never applies. A node
-without the annotation follows the configured `hamiVnpuCore`, as HAMi's scheduler
-does. The node's annotation is read when the allocation is decoded, so after a
-node switches modes its existing allocations keep the earlier reading until that
-Pod changes or the hourly resync decodes it again.
+HAMi installs with `hamiVnpuCore: false` (or `hamiVnpuMode: template`) by default, where this only applies
+on nodes that explicitly enable `hami-vnpu-core: "true"`. WebUI
+resolves each node's `hami-vnpu-core` and `hami.io/enpu` capabilities independently, falling back to the
+configured `hamiVnpuMode` (then `hamiVnpuCore`) when an annotation is absent. A node with
+`hami.io/enpu: "true"` and no `hami-vnpu-core` annotation is therefore dual-capability when global
+`hamiVnpuMode: hami-core` (or `hamiVnpuCore: true`) is enabled, and pure ENPU only when `hami-vnpu-core`
+resolves to false. On a pure ENPU node, HAMi requires Pods to set `huawei.com/vnpu-mode: enpu` explicitly,
+so annotation-less Pods stay `unknown` with an empty reason; on a dual-capability node, annotation-less
+Pods follow `ascend.annotationlessPodMode`. The node's annotations are read when the allocation is decoded,
+so after a node switches modes its existing allocations keep the earlier reading until that Pod changes or
+the hourly resync decodes it again.
 
 ## Upgrading from a built-in model table
 

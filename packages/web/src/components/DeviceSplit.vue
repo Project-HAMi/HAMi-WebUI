@@ -302,6 +302,7 @@ const labelOf = (holder) => {
   if (holder.shape === 'template') return holder.name || t('task.allocation.shape.template');
   if (holder.shape === 'whole') return t('task.allocation.shape.whole');
   if (holder.shape === 'soft') return t('task.allocation.shape.soft');
+  if (holder.shape === 'enpu') return t('task.allocation.shape.enpu');
   if (holder.shape === 'unknown') return t('task.allocation.shape.unknown');
   return '--';
 };

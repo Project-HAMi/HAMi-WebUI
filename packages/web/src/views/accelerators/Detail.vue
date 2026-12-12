@@ -276,8 +276,8 @@
           </div>
         </div>
         <p v-if="ascendModel.superPod" class="npu-spec-note npu-spec-super-pod">{{ $t('card.deviceConfig.superPod') }}</p>
-        <!-- HAMi-core allocates what is requested; templates never apply to this card. -->
-        <template v-if="detail.mode !== 'hami-core'">
+        <!-- HAMi-core and ENPU allocate soft shares; hardware templates never apply to this card. -->
+        <template v-if="detail.mode !== 'hami-core' && detail.mode !== 'enpu'">
           <div class="npu-spec-subtitle">
             {{ $t('card.deviceConfig.templates') }}
             <MetricHelp
