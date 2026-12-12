@@ -835,10 +835,12 @@ test('WorkloadTop donut keeps namespace labels legible, passes canvas outer-radi
       }
     })
 
-    // 1. Desktop EN (1280 expanded): center hole fit, wrapping footnote, legible namespace rows.
+    // 1. Desktop EN (1280 expanded): center hole fit, wrapping footnote, legible namespace rows, accessible tooltips without >= symbols.
     await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
     await page.locator('.workload-ns-card .ns-dist__unknown').waitFor()
-    assert.match(await page.locator('.workload-ns-card').ariaSnapshot(), /≥43\.8%/)
+    const nsSnapshot = await page.locator('.workload-ns-card').ariaSnapshot()
+    assert.match(nsSnapshot, /43\.8%/)
+    assert.doesNotMatch(nsSnapshot, /[≥≤]/)
     const desktopMetrics = await measureNsDist()
     assert.equal(desktopMetrics.docOverflowX, false, JSON.stringify(desktopMetrics))
     assert.ok(desktopMetrics.chartWidth >= 136 && desktopMetrics.chartWidth <= 144, JSON.stringify(desktopMetrics))
@@ -848,6 +850,46 @@ test('WorkloadTop donut keeps namespace labels legible, passes canvas outer-radi
     for (const row of desktopMetrics.rows) {
       assert.ok(row.identityWidth >= 90 && !row.nsClipped && row.countStackedBelow, JSON.stringify(row))
     }
+
+    const countVisibleTooltips = () => page.evaluate(() => {
+      const isShown = (el) => {
+        const style = getComputedStyle(el)
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false
+        const rect = el.getBoundingClientRect()
+        return rect.width > 0 && rect.height > 0
+      }
+      const td = Array.from(document.querySelectorAll('.t-popup__content')).filter(isShown).length
+      const chart = Array.from(document.querySelectorAll('.vgpu-donut-tooltip')).filter(isShown).length
+      return { td, chart, total: td + chart }
+    })
+
+    // Center trigger accepts keyboard focus + pointer hover, preserves full numerator/denominator, and dismisses on Esc even when focus sits elsewhere.
+    const centerTrigger = page.locator('.workload-ns-card .ns-dist__center-trigger .inline-tooltip__target')
+    await centerTrigger.focus()
+    const centerPopup = page.locator('.t-popup__content:visible', { hasText: /112\s*\/\s*256 GiB/i }).first()
+    await centerPopup.waitFor()
+    assert.match(await centerPopup.textContent(), /confirmed allocations only/i)
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+
+    // Hover-only center tooltip (focus kept on Memory tab) dismisses on Escape, and row focus + center hover switches cleanly to the center tooltip.
+    await page.locator('.workload-ns-card').getByRole('button', { name: 'Memory', exact: true }).focus()
+    await centerTrigger.hover()
+    await centerPopup.waitFor()
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+    await page.mouse.move(4, 4)
+
+    const partialRowBtn = page.locator('.workload-ns-card .ns-dist__row', { has: page.locator('.ns-dist__value--partial') }).first()
+    await partialRowBtn.focus()
+    await page.locator('.t-popup__content:visible', { hasText: /confirmed allocations only/i }).first().waitFor()
+    await centerTrigger.hover()
+    await centerPopup.waitFor()
+    await waitUntil(async() => (await countVisibleTooltips()).total === 1, 'Previous row tooltip did not close after hovering center trigger')
+    assert.deepEqual(await countVisibleTooltips(), { td: 1, chart: 0, total: 1 })
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+    await page.mouse.move(4, 4)
 
     // 2. DONUT-04 full canvas outer-radius sequence: (a) 1-step jump, (b) leave-to-blank, (c) A->B->blank, (d) active filter A + hover B -> blank.
     const nsCanvas = page.locator('.workload-ns-card .ns-dist__canvas canvas').first()
@@ -914,14 +956,55 @@ test('WorkloadTop donut keeps namespace labels legible, passes canvas outer-radi
     const nsFilterCleared = await measureDonutOuterRadii(nsCanvas, nsColors)
     assert.ok(nsFilterCleared.maxOverall <= nsBaseline.maxOverall + 1, JSON.stringify({ nsBaseline, nsFilterCleared }))
 
-    // 3. F06: Overcommitted namespace allocation highlights donut center in warning red (.is-over).
+    // Clicking or focusing a partial row and then hovering a donut slice must replace the row tooltip with the chart tooltip and dismiss on Escape.
+    await partialRowBtn.focus()
+    await page.locator('.t-popup__content:visible', { hasText: /confirmed allocations only/i }).first().waitFor()
+    await page.mouse.move(greenSlicePoint.x, greenSlicePoint.y, { steps: 1 })
+    const desktopChartTip = page.locator('.vgpu-donut-tooltip:visible', { hasText: 'ml-inference' }).first()
+    await desktopChartTip.waitFor()
+    await waitUntil(async() => (await countVisibleTooltips()).td === 0)
+    assert.deepEqual(await countVisibleTooltips(), { td: 0, chart: 1, total: 1 })
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+
+    // Same-point click after Escape (zero mousemove) toggles filter, re-syncs tooltip policy so Escape clears it,
+    // and a second same-point click + Tab to center replaces the chart tooltip with only the center tooltip.
+    await page.mouse.down()
+    await page.mouse.up()
+    await waitUntil(async() => (await secondNsRow.getAttribute('aria-pressed')) === 'true')
+    await desktopChartTip.waitFor()
+    assert.deepEqual(await countVisibleTooltips(), { td: 0, chart: 1, total: 1 })
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+
+    await page.mouse.down()
+    await page.mouse.up()
+    await waitUntil(async() => (await secondNsRow.getAttribute('aria-pressed')) === 'false')
+    await desktopChartTip.waitFor()
+    assert.deepEqual(await countVisibleTooltips(), { td: 0, chart: 1, total: 1 })
+    await centerTrigger.focus()
+    await centerPopup.waitFor()
+    await waitUntil(async() => (await countVisibleTooltips()).total === 1)
+    assert.deepEqual(await countVisibleTooltips(), { td: 1, chart: 0, total: 1 })
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+
+    // Same-point mousewheel after Escape also re-registers the chart tooltip so Escape dismisses it cleanly.
+    await page.mouse.wheel(0, 10)
+    await desktopChartTip.waitFor()
+    assert.deepEqual(await countVisibleTooltips(), { td: 0, chart: 1, total: 1 })
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+    await page.mouse.move(4, 4, { steps: 1 })
+
+    // 3. Overcommitted namespace allocation highlights donut center in warning red (.is-over).
     payloadMode = 'overcommit'
     await page.getByRole('button', { name: 'Refresh', exact: true }).click()
     const overCenter = page.locator('.workload-ns-card .ns-dist__center-main.is-over')
     await overCenter.waitFor()
-    assert.equal((await overCenter.textContent()).trim(), '≥125%')
+    assert.equal((await overCenter.textContent()).trim(), '125%')
     assert.equal(await overCenter.evaluate((el) => getComputedStyle(el).color), 'rgb(213, 73, 65)')
-    assert.match((await page.locator('.workload-ns-card .ns-dist__foot-label').textContent()).trim(), /Overcommitted by ≥32 GiB/)
+    assert.match((await page.locator('.workload-ns-card .ns-dist__foot-label').textContent()).trim(), /Overcommitted by 32 GiB/)
 
     // 4. DONUT-03 & DONUT-05 at 390px collapsed: large unconfirmed totals fit inner hole and lab-team-a/b stay legible.
     payloadMode = 'fallback-large'
@@ -936,13 +1019,67 @@ test('WorkloadTop donut keeps namespace labels legible, passes canvas outer-radi
     assert.equal(memMetrics.centerMainFitsHole && memMetrics.centerSubFitsHole && !memMetrics.footClipped && !memMetrics.docOverflowX, true, JSON.stringify(memMetrics))
 
     await page.locator('.workload-ns-card').getByRole('button', { name: 'Compute', exact: true }).click()
+    await page.locator('.workload-ns-card .ns-dist__foot-label', { hasText: 'Share of known allocations' }).waitFor()
     const compMetrics = await measureNsDist()
-    assert.equal(compMetrics.centerMainText, '≥46.33')
+    assert.equal(compMetrics.centerMainText, '46.33')
     assert.equal(compMetrics.centerSubText, 'card eq.')
     assert.equal(compMetrics.centerMainFitsHole && compMetrics.centerSubFitsHole && !compMetrics.footClipped && !compMetrics.docOverflowX, true, JSON.stringify(compMetrics))
     assert.ok(compMetrics.listTop >= compMetrics.chartBottom - 1, '390px must stack donut above list')
     assert.equal(compMetrics.rows.find((row) => row.text === 'lab-team-a')?.nsClipped, false, JSON.stringify(compMetrics))
     assert.equal(compMetrics.rows.find((row) => row.text === 'lab-team-b')?.nsClipped, false, JSON.stringify(compMetrics))
+
+    // Two partial rows: focusing row 0 then hovering row 1 must keep at most one visible tooltip and dismiss cleanly on Escape.
+    const partialRows = page.locator('.workload-ns-card .ns-dist__row', { has: page.locator('.ns-dist__value--partial') })
+    await partialRows.nth(0).focus()
+    await page.locator('.t-popup__content:visible', { hasText: /confirmed allocations only/i }).first().waitFor()
+    const row0TipBox = await page.locator('.t-popup__content:visible').first().boundingBox()
+    await partialRows.nth(1).locator('.ns-dist__value--partial').hover()
+    await waitUntil(async() => {
+      const counts = await countVisibleTooltips()
+      if (counts.total !== 1 || counts.td !== 1) return false
+      const box = await page.locator('.t-popup__content:visible').first().boundingBox()
+      return Boolean(box && row0TipBox && Math.abs(box.y - row0TipBox.y) > 8)
+    }, 'Hovering second partial row did not move the single active tooltip')
+    assert.deepEqual(await countVisibleTooltips(), { td: 1, chart: 0, total: 1 })
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+    await page.mouse.move(4, 4, { steps: 1 })
+
+    // Focusing lab-npu row then hovering its donut slice at 390px must dismiss the row tooltip, keep the chart tooltip inside the viewport, and close on Escape.
+    const narrowCanvas = page.locator('.workload-ns-card .ns-dist__canvas canvas').first()
+    await waitForCanvasSettled(narrowCanvas, '390px Workloads donut did not settle')
+    const narrowSlicePoint = await findDonutSlicePoint(narrowCanvas, nsColors.first)
+    assert.ok(narrowSlicePoint, 'Expected painted slice on 390px Workloads donut')
+    await page.locator('.workload-ns-card').getByRole('button', { name: 'Compute', exact: true }).focus()
+    await partialRows.nth(0).focus()
+    await page.locator('.t-popup__content:visible', { hasText: /confirmed allocations only/i }).first().waitFor()
+    await page.mouse.move(narrowSlicePoint.x, narrowSlicePoint.y, { steps: 1 })
+    const narrowChartTip = page.locator('.vgpu-donut-tooltip:visible', { hasText: 'lab-npu' }).first()
+    await narrowChartTip.waitFor()
+    await waitUntil(async() => (await countVisibleTooltips()).td === 0)
+    assert.deepEqual(await countVisibleTooltips(), { td: 0, chart: 1, total: 1 })
+    const narrowBounds = await page.evaluate(() => {
+      const tip = document.querySelector('.vgpu-donut-tooltip')
+      const rect = tip ? tip.getBoundingClientRect() : null
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        left: rect ? Math.round(rect.left) : -1,
+        right: rect ? Math.round(rect.right) : 9999,
+      }
+    })
+    assert.ok(narrowBounds.scrollWidth <= narrowBounds.innerWidth + 1, JSON.stringify(narrowBounds))
+    assert.ok(narrowBounds.left >= 0 && narrowBounds.right <= narrowBounds.innerWidth + 1, JSON.stringify(narrowBounds))
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
+    await page.mouse.move(4, 4, { steps: 1 })
+
+    // Pure slice hover (focus kept on Compute tab) also closes on Escape.
+    await page.locator('.workload-ns-card').getByRole('button', { name: 'Compute', exact: true }).focus()
+    await page.mouse.move(narrowSlicePoint.x, narrowSlicePoint.y, { steps: 1 })
+    await narrowChartTip.waitFor()
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await countVisibleTooltips()).total === 0)
   })
 })
 

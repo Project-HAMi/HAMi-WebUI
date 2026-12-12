@@ -180,7 +180,7 @@ export const readClusterCapacity = (reply) => {
 export const formatPartialMetricAmount = (value, unit, partial) => (
   partial && value === 0
     ? '--'
-    : `${partial ? '≥' : ''}${formatRankingValue(value, unit)}`
+    : formatRankingValue(value, unit)
 );
 
 export const projectNamespaceAllocation = ({
@@ -215,7 +215,8 @@ export const projectNamespaceAllocation = ({
   const hasPartial = isMemory
     ? rawRows.some((row) => !row.memoryKnown)
     : rawRows.some((row) => !row.coresKnown);
-  // Percentages are against cluster allocatable capacity when confirmed, never clamped on overcommit.
+  // Percentages are against cluster allocatable capacity when confirmed, never clamped on overcommit;
+  // when cluster capacity is unconfirmed, percentages reflect shares of known allocations.
   const denominator = hasClusterCapacity ? capacity : allocatedSum;
   const isOvercommitted = hasClusterCapacity && allocatedSum > capacity + 1e-6;
 
@@ -223,14 +224,15 @@ export const projectNamespaceAllocation = ({
     const share = denominator > 0 ? item.value / denominator : 0;
     const partial = isMemory ? !item.memoryKnown : !item.coresKnown;
     const nothingCounted = partial && item.value === 0;
-    const showShare = denominator > 0 && !nothingCounted && (hasClusterCapacity || !hasPartial);
+    const showShare = denominator > 0 && !nothingCounted;
     return {
       ...item,
       color: palette.length ? palette[index % palette.length] : '',
       partial,
+      nothingCounted,
       share,
       valueDisplay: formatPartialMetricAmount(item.value, unit, partial),
-      shareDisplay: showShare ? `${partial ? '≥' : ''}${formatShare(share)}` : '--',
+      shareDisplay: showShare ? formatShare(share) : '--',
     };
   });
 
@@ -243,7 +245,7 @@ export const projectNamespaceAllocation = ({
     ? formatPartialMetricAmount(allocatedSum - capacity, unit, hasPartial)
     : '';
   const summaryPercent = hasClusterCapacity && capacity && !(hasPartial && allocatedSum === 0)
-    ? `${hasPartial ? '≥' : ''}${formatShare(allocatedSum / capacity)}`
+    ? formatShare(allocatedSum / capacity)
     : '';
   const centerPrimary = summaryPercent || formatPartialMetricAmount(allocatedSum, '', hasPartial);
   const centerSecondary = hasClusterCapacity
@@ -251,9 +253,10 @@ export const projectNamespaceAllocation = ({
     : unit;
 
   let footerKind = null;
-  if (unallocatedValue > 0.01) footerKind = 'free';
-  else if (unknownRemainderValue > 0.01) footerKind = 'unknown';
-  else if (isOvercommitted) footerKind = 'over';
+  if (isOvercommitted) footerKind = 'over';
+  else if (hasClusterCapacity && hasPartial) footerKind = 'unknown';
+  else if (unallocatedValue > 0.01) footerKind = 'free';
+  else if (!hasClusterCapacity && hasPartial && allocatedSum === 0) footerKind = 'unknown';
   else if (!hasClusterCapacity) footerKind = 'fallback';
 
   const hasNamespaceEntries = Array.isArray(entries) && entries.some((entry) => entry && entry.namespace);
@@ -464,13 +467,15 @@ export const describePodResourceSummary = (row, t) => {
   if (!row?.hasAllocation) return { kind: 'empty', text: t('task.group.noGpu') };
   const rawCardCount = row.cardCount != null ? row.cardCount : row.vgpu;
   const compute = row.coresKnown !== false && row.cores != null ? Number(row.cores) : null;
+  const rawMemoryMiB = row.memoryMiB != null ? Number(row.memoryMiB) : 0;
+  const memoryMiB = row.memoryComplete === false && rawMemoryMiB === 0 ? null : rawMemoryMiB;
   return {
     kind: 'pill',
     pill: buildResourcePillData({
       requested: false,
       cardCount: Number(rawCardCount || 0) > 0 ? Number(rawCardCount) : null,
       compute,
-      memoryMiB: row.memoryMiB ?? 0,
+      memoryMiB,
     }, t),
   };
 };

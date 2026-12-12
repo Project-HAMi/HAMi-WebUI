@@ -60,3 +60,12 @@ test('a cut text is focusable only where a caller opts in', () => {
   assert.match(ellipsisText, /focusHost\.addEventListener\('focus', handleHostFocus\)/);
   assert.match(readSource('../components/previewBar.vue'), /<EllipsisText :text="name" focusable(?:\s+[^>]*)?\s*\/>/);
 });
+
+test('long node names use end ellipsis with overflow-only tooltips across detail and list views', () => {
+  const deviceFacts = readSource('./accelerators/components/DeviceFacts.vue');
+  const workloadList = readSource('./workloads/index.vue');
+  assert.match(deviceFacts, /<EllipsisText :text="device\.nodeName" mode="end" tooltip="overflow" \/>/);
+  assert.match(taskDetail, /<EllipsisText :text="detail\.nodeName \|\| '--'" mode="end" tooltip="overflow" \/>/);
+  assert.doesNotMatch(taskDetail, /detail\.nodeName.*mode="middle"/);
+  assert.match(workloadList, /<EllipsisText text=\{first\.name\} mode="end" tooltip="overflow" \/>/);
+});

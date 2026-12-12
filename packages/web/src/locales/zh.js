@@ -467,8 +467,6 @@ export default {
     metricNoData: '暂无指标数据',
     metricInvalid: '指标值无效',
     metricNoCapacity: '无可用容量',
-    metricLowerBound: '实际不低于该值：{count} 个分配的算力占比未知，未计入。',
-    metricLowerBoundUnknown: '实际不低于该值：暂时无法确认有多少分配的算力占比未知。',
     metricPartialCounted: '仅统计已计入的分配：另有 {count} 个分配的算力占比未知，未计入。',
     metricPartialUnknown: '仅统计已计入的分配：部分分配的算力占比未知，数量暂不可确认。',
     metricNothingCounted: '{count} 个分配的算力占比未知，已计入部分为 0，暂无法给出分配率。',
@@ -705,7 +703,7 @@ export default {
     },
     splitMode: {
       label: '切分方式',
-      'hami-core': 'HAMi-core 模式',
+      'hami-core': 'HAMi-core',
       mig: 'MIG',
       template: '模板切分',
       sgpu: 'sGPU',

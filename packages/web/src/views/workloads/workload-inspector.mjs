@@ -17,6 +17,7 @@ import {
   formatCardShapePhrase,
   groupTitle,
   isIssueStatus,
+  isOwnCardMemoryComplete,
   mergePodRawRequests,
   requestParts,
   summarizeRequestForPill,
@@ -102,12 +103,14 @@ export const buildPlacementNodes = (summary, graph) => {
     const gpuPodsOnNode = podsOnNode.filter((p) => p.cardKeys.length > 0);
     const sharedByOwnPods = gpuPodsOnNode.length >= 2 && cardsOnNode.some((c) => (c.podUids || []).length >= 2);
     const memMiB = cardsOnNode.reduce((sum, c) => sum + Number(c.memoryMib || 0), 0);
+    const ownMemoryComplete = cardsOnNode.every((c) => isOwnCardMemoryComplete(c));
     return {
       key: node.uid || node.name,
       name: node.name || '--',
       to: buildNodeDetailLocation({ uid: node.uid, nodeName: node.name }),
       cardCount: cardsOnNode.length,
       memMiB,
+      ownMemoryComplete,
       podCount: podsOnNode.length,
       sharedByOwnPods,
     };
@@ -136,24 +139,30 @@ export const buildCoTenancySegments = (cardSummary, t) => {
   }
   if (ct.shared.length) {
     let extra = '';
+    let incompleteCoTenancy = false;
     if (ct.shared.length === 1) {
       const info = ct.shared[0].coTenancy;
       if (info?.state === 'shared' && info.count > 0) {
         extra = t('task.group.coTenancyOtherCount', { count: info.count }, info.count);
       } else if (info?.state === 'shared_at_least' && info.count > 0) {
         extra = t('task.group.coTenancyOtherAtLeast', { count: info.count }, info.count);
+        incompleteCoTenancy = true;
       }
     }
+    const baseTooltip = extra
+      ? `${t('task.group.coTenancyShared')} ${ct.shared.length} ${extra}`
+      : `${t('task.group.coTenancyShared')} ${ct.shared.length}`;
     out.push({
       key: 'shared',
       tone: 'shared',
       label: t('task.group.coTenancyShared'),
       count: ct.shared.length,
       extra,
+      incompleteCoTenancy,
       cardId: ct.shared[0].id,
-      tooltip: extra
-        ? `${t('task.group.coTenancyShared')} ${ct.shared.length} (${extra})`
-        : `${t('task.group.coTenancyShared')} ${ct.shared.length}`,
+      tooltip: incompleteCoTenancy
+        ? [baseTooltip, t('task.group.coTenancyOtherMoreHint')].join(t('task.group.listSeparator'))
+        : baseTooltip,
     });
   }
   if (ct.verify.length) {

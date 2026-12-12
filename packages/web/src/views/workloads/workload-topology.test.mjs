@@ -16,7 +16,9 @@ import {
   formatCardShapePhrase,
   getBarePod,
   groupTitle,
+  hasUnknownWholeMemoryDevice,
   isCardMemoryComplete,
+  isOwnCardMemoryComplete,
   mergePodRawRequests,
   requestParts,
   requestText,
@@ -712,6 +714,65 @@ test('isCardMemoryComplete prioritizes cardMemoryComplete over otherWorkloadCoun
   assert.equal(isCardMemoryComplete({ otherWorkloadCountComplete: false }), false);
   assert.equal(isCardMemoryComplete({ otherWorkloadCountComplete: true }), true);
   assert.equal(isCardMemoryComplete({}), true);
+});
+
+test('own card memory distinguishes whole-card zero placeholder from real soft-quota zero and partial co-tenants', () => {
+  assert.equal(hasUnknownWholeMemoryDevice([{ allocationShape: 'whole', allocatedMem: 0 }]), true);
+  assert.equal(hasUnknownWholeMemoryDevice([{ allocationShape: 'soft', allocatedMem: 0 }]), false);
+  assert.equal(hasUnknownWholeMemoryDevice([{ allocationShape: 'whole', allocatedMem: 8192 }]), false);
+
+  const graph = buildTopologyGraph({
+    summary: { owner: { uid: 'pod-mx', kind: 'Pod', name: 'mx-native' } },
+    groups: [{ key: 'all', kind: 'all', name: '', podUids: ['p-mx', 'p-soft0', 'p-partial-other'] }],
+    pods: [
+      {
+        podUid: 'p-mx',
+        name: 'mx-native',
+        nodeUid: 'n1',
+        nodeName: 'metax-0',
+        ready: true,
+        pending: false,
+        status: 'success',
+        allocated: { hasAllocation: true, cardCount: 1, memoryMib: '0', coresKnown: true, computeCores: 100 },
+        containers: [{ name: 'w', allocationState: 'allocated', devices: [{ id: 'MX-0', allocationShape: 'whole', allocatedMem: 0 }] }],
+      },
+      {
+        podUid: 'p-soft0',
+        name: 'soft-zero',
+        nodeUid: 'n2',
+        nodeName: 'gpu-0',
+        ready: true,
+        pending: false,
+        status: 'success',
+        allocated: { hasAllocation: true, cardCount: 1, memoryMib: '0', coresKnown: true, computeCores: 20 },
+        containers: [{ name: 'w', allocationState: 'allocated', devices: [{ id: 'GPU-0', allocationShape: 'soft', allocatedMem: 0 }] }],
+      },
+      {
+        podUid: 'p-partial-other',
+        name: 'partial-other',
+        nodeUid: 'n3',
+        nodeName: 'gpu-1',
+        ready: true,
+        pending: false,
+        status: 'success',
+        allocated: { hasAllocation: true, cardCount: 1, memoryMib: '8192', coresKnown: true, computeCores: 20 },
+        containers: [{ name: 'w', allocationState: 'allocated', devices: [{ id: 'GPU-1', allocationShape: 'soft', allocatedMem: 8192 }] }],
+      },
+    ],
+    cards: [
+      { deviceId: 'MX-0', nodeUid: 'n1', nodeName: 'metax-0', memoryMib: '0', cardMemoryMib: '0', memoryTotalMib: '65536', cardMemoryComplete: false },
+      { deviceId: 'GPU-0', nodeUid: 'n2', nodeName: 'gpu-0', memoryMib: '0', cardMemoryMib: '0', memoryTotalMib: '65536', cardMemoryComplete: true },
+      { deviceId: 'GPU-1', nodeUid: 'n3', nodeName: 'gpu-1', memoryMib: '8192', cardMemoryMib: '8192', memoryTotalMib: '65536', cardMemoryComplete: false },
+    ],
+  });
+  const byId = Object.fromEntries(graph.cards.map((c) => [c.deviceId, c]));
+  assert.equal(isOwnCardMemoryComplete(byId['MX-0']), false);
+  assert.equal(isOwnCardMemoryComplete(byId['GPU-0']), true);
+  assert.equal(isOwnCardMemoryComplete(byId['GPU-1']), true);
+  assert.equal(summarizeWorkloadCards([byId['MX-0']]).memory.allOwnMemoryComplete, false);
+  assert.equal(summarizeWorkloadCards([byId['GPU-0']]).memory.allOwnMemoryComplete, true);
+  assert.equal(summarizeWorkloadCards([byId['GPU-1']]).memory.allOwnMemoryComplete, true);
+  assert.equal(summarizeWorkloadCards([byId['GPU-1']]).memory.allMemoryComplete, false);
 });
 
 test('collectPods parses Kubernetes resource.Quantity strings in raw requests for phase max and concurrent sum', () => {

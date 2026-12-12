@@ -4,7 +4,6 @@ import { createI18n } from 'vue-i18n';
 
 import en from '../../locales/en.js';
 import zh from '../../locales/zh.js';
-import { resolveAllocatedMemoryMiB } from './allocation-display.mjs';
 import {
   buildOptionListWithCounts,
   buildResourcePillData,
@@ -187,6 +186,42 @@ test('describePodResourceSummary handles pending, unallocated, and allocated pod
       },
     },
   );
+  assert.deepEqual(
+    describePodResourceSummary({ pending: false, hasAllocation: true, cardCount: 1, coresKnown: true, cores: 100, memoryMiB: 0, memoryComplete: false }, t),
+    {
+      kind: 'pill',
+      pill: {
+        requested: false,
+        rawOnly: false,
+        segments: ['1', '1', '--'],
+        title: '1 card, 1 card-equiv compute, memory unknown',
+      },
+    },
+  );
+  assert.deepEqual(
+    describePodResourceSummary({ pending: false, hasAllocation: true, cardCount: 1, coresKnown: true, cores: 0, memoryMiB: 0, memoryComplete: true }, t),
+    {
+      kind: 'pill',
+      pill: {
+        requested: false,
+        rawOnly: false,
+        segments: ['1', '0', '0 GiB'],
+        title: '1 card, 0 card-equiv compute, 0 GiB memory',
+      },
+    },
+  );
+  assert.deepEqual(
+    describePodResourceSummary({ pending: false, hasAllocation: true, cardCount: 2, coresKnown: true, cores: 150, memoryMiB: 16384, memoryComplete: false }, t),
+    {
+      kind: 'pill',
+      pill: {
+        requested: false,
+        rawOnly: false,
+        segments: ['2', '1.5', '16 GiB'],
+        title: '2 cards, 1.5 card-equiv compute, 16 GiB memory',
+      },
+    },
+  );
 });
 
 test('buildResourcePillData and renderResourceSummaryPill handle soft-split, memory%, raw, and ZH tooltips', () => {
@@ -236,23 +271,6 @@ test('buildResourcePillData and renderResourceSummaryPill handle soft-split, mem
   assert.deepEqual(mixedMemPill.segments, ['2', '0.25', '87.89 GiB + 50%']);
   assert.equal(mixedMemPill.title, '申请：2 卡，0.25 卡等效算力，87.89 GiB 显存，50% 显存');
 
-  const wholeUnknownPill = buildResourcePillData({
-    requested: false,
-    cardCount: 1,
-    compute: 100,
-    memoryMiB: resolveAllocatedMemoryMiB({ allocationShape: 'whole', allocatedMem: 0 }),
-  }, tEnReal);
-  assert.deepEqual(wholeUnknownPill.segments, ['1', '1', '--']);
-  assert.equal(wholeUnknownPill.title, '1 card, 1 card-equiv compute, memory unknown');
-
-  const softZeroPill = buildResourcePillData({
-    requested: false,
-    cardCount: 1,
-    compute: 20,
-    memoryMiB: resolveAllocatedMemoryMiB({ allocationShape: 'soft', allocatedMem: 0 }),
-  }, tEnReal);
-  assert.deepEqual(softZeroPill.segments, ['1', '0.2', '0 GiB']);
-
   const partialAllocZh = buildResourcePillData({
     requested: false,
     cardCount: 3,
@@ -291,8 +309,8 @@ test('formatDeviceModeDisplay strips redundant trailing mode suffix while keepin
   assert.equal(formatDeviceModeDisplay(en.card.splitMode.template, en.task.group.deviceModeSuffix), 'Template split');
 
   // Shared card.splitMode.* keys remain untouched for standalone badges.
-  assert.equal(zh.card.splitMode['hami-core'], 'HAMi-core 模式');
-  assert.equal(en.card.splitMode['hami-core'], 'HAMi-core mode');
+  assert.equal(zh.card.splitMode['hami-core'], 'HAMi-core');
+  assert.equal(en.card.splitMode['hami-core'], 'HAMi-core');
 
   // Edge cases: empty input, standalone suffix, case-insensitivity, and word-boundary safety.
   assert.equal(formatDeviceModeDisplay('', zh.task.group.deviceModeSuffix), '');
@@ -370,7 +388,7 @@ test('projectNamespaceAllocation handles unconfirmed memory, unknown compute, mi
   const shareFormat = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 1 });
   const formatShare = (share) => shareFormat.format(share);
 
-  // Unconfirmed memory with cluster capacity keeps unknown remainder instead of free bar.
+  // Unconfirmed memory with cluster capacity keeps unknown remainder without inequality symbols.
   const partialMem = projectNamespaceAllocation({
     entries: [
       { namespace: 'research', workloads: 2, memoryMib: '32768', memoryKnown: false },
@@ -385,10 +403,10 @@ test('projectNamespaceAllocation handles unconfirmed memory, unknown compute, mi
   assert.equal(partialMem.unallocatedValue, 0);
   assert.equal(partialMem.unknownRemainderValue, 96);
   assert.equal(partialMem.footerKind, 'unknown');
-  assert.equal(partialMem.centerPrimary, '≥25%');
-  assert.equal(partialMem.centerSecondary, '≥32 / 128 GiB');
-  assert.equal(partialMem.rows[0].valueDisplay, '≥32 GiB');
-  assert.equal(partialMem.rows[0].shareDisplay, '≥25%');
+  assert.equal(partialMem.centerPrimary, '25%');
+  assert.equal(partialMem.centerSecondary, '32 / 128 GiB');
+  assert.equal(partialMem.rows[0].valueDisplay, '32 GiB');
+  assert.equal(partialMem.rows[0].shareDisplay, '25%');
   assert.equal(partialMem.rows[1].valueDisplay, '--');
   assert.equal(partialMem.rows[1].shareDisplay, '--');
 
@@ -403,24 +421,61 @@ test('projectNamespaceAllocation handles unconfirmed memory, unknown compute, mi
   assert.equal(partialCompute.footerKind, 'unknown');
   assert.equal(partialCompute.unallocatedValue, 0);
   assert.equal(partialCompute.unknownRemainderValue, 3);
-  assert.equal(partialCompute.rows[0].valueDisplay, '≥1 cards');
+  assert.equal(partialCompute.rows[0].valueDisplay, '1 cards');
+  assert.equal(partialCompute.rows[0].shareDisplay, '25%');
 
-  // Missing cluster capacity with partial entries withholds shares and falls back to total-only display.
+  // Partial allocations hitting exact cluster capacity still signal unknown footer without a free slice.
+  const fullPartial = projectNamespaceAllocation({
+    entries: [{ namespace: 'full', workloads: 2, memoryMib: '131072', memoryKnown: false }],
+    metric: 'memory',
+    capacity: 128,
+    unit: 'GiB',
+    formatShare,
+  });
+  assert.equal(fullPartial.footerKind, 'unknown');
+  assert.equal(fullPartial.unknownRemainderValue, 0);
+  assert.equal(fullPartial.centerPrimary, '100%');
+
+  // Missing cluster capacity with partial entries reports shares of known allocations for counted rows.
   const noCapacity = projectNamespaceAllocation({
-    entries: [{ namespace: 'research', workloads: 1, memoryMib: '32768', memoryKnown: false }],
+    entries: [
+      { namespace: 'research', workloads: 2, memoryMib: '32768', memoryKnown: true },
+      { namespace: 'partial-ns', workloads: 1, memoryMib: '16384', memoryKnown: false },
+      { namespace: 'zero-unknown', workloads: 1, memoryMib: '0', memoryKnown: false },
+    ],
     metric: 'memory',
     capacity: null,
     unit: 'GiB',
     formatShare,
   });
   assert.equal(noCapacity.footerKind, 'fallback');
-  assert.equal(noCapacity.rows[0].shareDisplay, '--');
-  assert.equal(noCapacity.centerPrimary, '≥32');
+  assert.equal(noCapacity.hasPartial, true);
+  assert.equal(noCapacity.centerPrimary, '48');
   assert.equal(noCapacity.centerSecondary, 'GiB');
+  assert.equal(noCapacity.rows[0].shareDisplay, '66.7%');
+  assert.equal(noCapacity.rows[1].shareDisplay, '33.3%');
+  assert.equal(noCapacity.rows[2].valueDisplay, '--');
+  assert.equal(noCapacity.rows[2].shareDisplay, '--');
 
-  // Partial overcommit reports >= excess without clamping shares.
+  // Missing cluster capacity where nothing is counted keeps `--` and avoids fallback-share wording.
+  const allUnknown = projectNamespaceAllocation({
+    entries: [{ namespace: 'unknown-only', workloads: 1, computeCores: 0, coresKnown: false }],
+    metric: 'compute',
+    capacity: null,
+    unit: 'cards',
+    formatShare,
+  });
+  assert.equal(allUnknown.footerKind, 'unknown');
+  assert.equal(allUnknown.centerPrimary, '--');
+  assert.equal(allUnknown.rows[0].valueDisplay, '--');
+  assert.equal(allUnknown.rows[0].shareDisplay, '--');
+
+  // Partial overcommit reports clean excess and capacity-based row shares without clamping.
   const overcommitted = projectNamespaceAllocation({
-    entries: [{ namespace: 'burst', workloads: 2, memoryMib: '163840', memoryKnown: false }],
+    entries: [
+      { namespace: 'burst', workloads: 2, memoryMib: '98304', memoryKnown: false },
+      { namespace: 'serve', workloads: 1, memoryMib: '65536', memoryKnown: true },
+    ],
     metric: 'memory',
     capacity: 128,
     unit: 'GiB',
@@ -428,8 +483,10 @@ test('projectNamespaceAllocation handles unconfirmed memory, unknown compute, mi
   });
   assert.equal(overcommitted.isOvercommitted, true);
   assert.equal(overcommitted.footerKind, 'over');
-  assert.equal(overcommitted.overcommitAmountDisplay, '≥32 GiB');
-  assert.equal(overcommitted.centerPrimary, '≥125%');
+  assert.equal(overcommitted.overcommitAmountDisplay, '32 GiB');
+  assert.equal(overcommitted.centerPrimary, '125%');
+  assert.equal(overcommitted.rows[0].shareDisplay, '75%');
+  assert.equal(overcommitted.rows[1].shareDisplay, '50%');
 });
 
 test('projectNamespaceAllocation uses exact fractional MIG compute totals without rounding drift or clamping real overcommit', () => {

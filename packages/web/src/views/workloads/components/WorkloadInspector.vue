@@ -153,7 +153,14 @@
                   class="inspector-meter__total"
                   :class="{ 'is-warning': cardSummary.memory.overAllocated, 'is-muted': !cardSummary.memory.allCapacityKnown }"
                 >
-                  {{ memoryMeterTotalText }}
+                  <InlineTooltip
+                    v-if="memoryMeterPartialTooltip"
+                    :content="memoryMeterPartialTooltip"
+                    :tone="cardSummary.memory.overAllocated ? 'danger' : 'default'"
+                  >
+                    {{ memoryMeterTotalText }}
+                  </InlineTooltip>
+                  <template v-else>{{ memoryMeterTotalText }}</template>
                 </span>
               </div>
               <div v-if="cardSummary.memory.allCapacityKnown" class="inspector-bar" aria-hidden="true">
@@ -172,8 +179,11 @@
                 <span class="inspector-legend__item">
                   <i class="inspector-swatch inspector-swatch--own" aria-hidden="true" />
                   <span class="inspector-legend__label">{{ $t('task.group.thisWorkloadShort') }}</span>
-                  <strong class="inspector-legend__val">{{ formatMemoryGiB(cardSummary.memory.ownMiB) }}</strong>
-                  <span v-if="cardSummary.memory.allCapacityKnown" class="inspector-legend__pct">{{ cardSummary.memory.ownPct }}%</span>
+                  <strong class="inspector-legend__val">
+                    <InlineTooltip v-if="ownMemoryPartialTooltip" :content="ownMemoryPartialTooltip">{{ ownMemoryDisplayText }}</InlineTooltip>
+                    <template v-else>{{ ownMemoryDisplayText }}</template>
+                  </strong>
+                  <span v-if="cardSummary.memory.allCapacityKnown && showOwnMemoryPct" class="inspector-legend__pct">{{ cardSummary.memory.ownPct }}%</span>
                 </span>
                 <span v-if="cardSummary.memory.otherMiB > 0" class="inspector-legend__item">
                   <i class="inspector-swatch inspector-swatch--other" aria-hidden="true" />
@@ -183,7 +193,10 @@
                 <span v-if="cardSummary.memory.allCapacityKnown && cardSummary.memory.freeMiB > 0" class="inspector-legend__item">
                   <i class="inspector-swatch inspector-swatch--free" aria-hidden="true" />
                   <span class="inspector-legend__label">{{ $t('task.group.freeMemoryShort') }}</span>
-                  <strong class="inspector-legend__val">{{ `${cardSummary.memory.allMemoryComplete ? '' : '≤ '}${formatMemoryGiB(cardSummary.memory.freeMiB)}` }}</strong>
+                  <strong class="inspector-legend__val">
+                    <InlineTooltip v-if="!cardSummary.memory.allMemoryComplete" :content="freeMemoryPartialTooltip">--</InlineTooltip>
+                    <template v-else>{{ formatMemoryGiB(cardSummary.memory.freeMiB) }}</template>
+                  </strong>
                 </span>
               </div>
             </div>
@@ -195,23 +208,69 @@
                 <span class="inspector-meter__total">{{ $t('task.group.cardsCount', { count: cardSummary.cardCount }, cardSummary.cardCount) }}</span>
               </div>
               <div class="inspector-bar inspector-bar--segmented">
-                <component
-                  :is="seg.cardId ? 'button' : 'span'"
-                  v-for="seg in coTenancySegments"
-                  :key="seg.key"
-                  :type="seg.cardId ? 'button' : undefined"
-                  class="inspector-bar__seg"
-                  :class="[`inspector-bar__seg--${seg.tone}`, { 'is-interactive': Boolean(seg.cardId) }]"
-                  :style="{ flex: `${seg.count} 0 0` }"
-                  :title="seg.tooltip"
-                  :aria-label="seg.cardId ? seg.tooltip : undefined"
-                  @click="seg.cardId && $emit('select', seg.cardId)"
-                />
+                <template v-for="seg in coTenancySegments" :key="seg.key">
+                  <t-tooltip
+                    v-if="seg.cardId && seg.incompleteCoTenancy"
+                    :content="seg.tooltip"
+                    :visible="isCoTenancyTipVisible(`bar:${seg.key}`)"
+                    :overlay-inner-style="LONG_TEXT_TOOLTIP_STYLE"
+                  >
+                    <button
+                      type="button"
+                      class="inspector-bar__seg is-interactive"
+                      :class="`inspector-bar__seg--${seg.tone}`"
+                      :style="{ flex: `${seg.count} 0 0` }"
+                      :aria-label="seg.tooltip"
+                      @mouseenter="onCoTenancyEnter(`bar:${seg.key}`)"
+                      @mouseleave="onCoTenancyLeave(`bar:${seg.key}`)"
+                      @focus="onCoTenancyFocus(`bar:${seg.key}`)"
+                      @blur="onCoTenancyBlur(`bar:${seg.key}`)"
+                      @keydown.esc="dismissCoTenancyTip"
+                      @click="$emit('select', seg.cardId)"
+                    />
+                  </t-tooltip>
+                  <component
+                    :is="seg.cardId ? 'button' : 'span'"
+                    v-else
+                    :type="seg.cardId ? 'button' : undefined"
+                    class="inspector-bar__seg"
+                    :class="[`inspector-bar__seg--${seg.tone}`, { 'is-interactive': Boolean(seg.cardId) }]"
+                    :style="{ flex: `${seg.count} 0 0` }"
+                    :title="seg.tooltip"
+                    :aria-label="seg.cardId ? seg.tooltip : undefined"
+                    @click="seg.cardId && $emit('select', seg.cardId)"
+                  />
+                </template>
               </div>
               <div class="inspector-legend">
                 <template v-for="seg in coTenancySegments" :key="seg.key">
+                  <t-tooltip
+                    v-if="seg.cardId && seg.incompleteCoTenancy"
+                    :content="seg.tooltip"
+                    :visible="isCoTenancyTipVisible(`legend:${seg.key}`)"
+                    placement="bottom"
+                    :overlay-inner-style="LONG_TEXT_TOOLTIP_STYLE"
+                  >
+                    <button
+                      type="button"
+                      class="inspector-legend__item inspector-legend__btn"
+                      :aria-label="seg.tooltip"
+                      @mouseenter="onCoTenancyEnter(`legend:${seg.key}`)"
+                      @mouseleave="onCoTenancyLeave(`legend:${seg.key}`)"
+                      @focus="onCoTenancyFocus(`legend:${seg.key}`)"
+                      @blur="onCoTenancyBlur(`legend:${seg.key}`)"
+                      @keydown.esc="dismissCoTenancyTip"
+                      @click="$emit('select', seg.cardId)"
+                    >
+                      <i class="inspector-swatch" :class="`inspector-swatch--${seg.tone}`" aria-hidden="true" />
+                      <span class="inspector-legend__label">{{ seg.label }}</span>
+                      <strong class="inspector-legend__val">{{ seg.count }}</strong>
+                      <span v-if="seg.extra" class="inspector-legend__extra">{{ seg.extra }}</span>
+                      <ChevronRightIcon class="inspector-legend__chevron" aria-hidden="true" />
+                    </button>
+                  </t-tooltip>
                   <button
-                    v-if="seg.cardId"
+                    v-else-if="seg.cardId"
                     type="button"
                     class="inspector-legend__item inspector-legend__btn"
                     :title="seg.tooltip"
@@ -256,7 +315,15 @@
                 </span>
                 <span v-else class="inspector-chip inspector-chip--muted">{{ $t('task.group.cpuOnlyBadge') }}</span>
               </span>
-              <span class="inspector-node__memory">{{ item.cardCount > 0 ? formatMemoryGiB(item.memMiB) : '' }}</span>
+              <span class="inspector-node__memory">
+                <template v-if="item.cardCount > 0">
+                  <InlineTooltip
+                    v-if="!item.ownMemoryComplete"
+                    :content="$t('task.group.partialCardMemoryTooltip')"
+                  >{{ item.memMiB === 0 ? '--' : formatMemoryGiB(item.memMiB) }}</InlineTooltip>
+                  <template v-else>{{ formatMemoryGiB(item.memMiB) }}</template>
+                </template>
+              </span>
               <span class="inspector-node__pods" :class="{ 'is-shared': item.sharedByOwnPods }">
                 {{ item.sharedByOwnPods
                   ? $t('task.group.membersSharedCard', { count: item.podCount }, item.podCount)
@@ -438,6 +505,9 @@ import { ChevronRightIcon, CloseIcon } from 'tdesign-icons-vue-next';
 import apiClient from '@/api/client.mjs';
 import BlockBox from '@/components/BlockBox.vue';
 import DeviceSplit from '@/components/DeviceSplit.vue';
+import InlineTooltip from '@/components/InlineTooltip.vue';
+import { LONG_TEXT_TOOLTIP_STYLE } from '@/components/tooltip-policy.mjs';
+import { useKeyedTooltip } from '@/components/useCoordinatedTooltip.mjs';
 import VendorMark from '@/components/VendorMark.vue';
 import { parseDeviceSplitPage } from '@/components/device-split.mjs';
 import { deviceWording } from '@/components/device-copy.mjs';
@@ -589,10 +659,46 @@ const rootShapeBadges = computed(() => {
   }));
 });
 
+const ownMemoryPartialTooltip = computed(() => (
+  cardSummary.value.memory.allOwnMemoryComplete
+    ? ''
+    : t('task.group.partialCardMemoryTooltip')
+));
+const ownMemoryDisplayText = computed(() => {
+  const mem = cardSummary.value.memory;
+  if (!mem.allOwnMemoryComplete && mem.ownMiB === 0) return '--';
+  return formatMemoryGiB(mem.ownMiB);
+});
+const showOwnMemoryPct = computed(() => !(
+  !cardSummary.value.memory.allOwnMemoryComplete && cardSummary.value.memory.ownMiB === 0
+));
+const {
+  isVisible: isCoTenancyTipVisible,
+  open: openCoTenancyTip,
+  close: closeCoTenancyTip,
+  dismiss: dismissCoTenancyTip,
+} = useKeyedTooltip();
+const onCoTenancyEnter = (key) => openCoTenancyTip(key, 'hover');
+const onCoTenancyLeave = (key) => closeCoTenancyTip(key, 'hover');
+const onCoTenancyFocus = (key) => openCoTenancyTip(key, 'focus');
+const onCoTenancyBlur = (key) => closeCoTenancyTip(key, 'focus');
+
+const memoryMeterPartialTooltip = computed(() => {
+  const mem = cardSummary.value.memory;
+  if (!mem.allCapacityKnown || mem.allMemoryComplete) return '';
+  return t('task.group.partialCardMemoryTooltip');
+});
+const freeMemoryPartialTooltip = computed(() => {
+  const mem = cardSummary.value.memory;
+  if (!mem.allCapacityKnown || mem.allMemoryComplete || mem.freeMiB <= 0) return '';
+  return t('task.group.freeMemoryUncountedTooltip', { gap: formatMemoryGiB(mem.freeMiB) });
+});
+
 const memoryMeterTotalText = computed(() => {
   const mem = cardSummary.value.memory;
   if (!mem.allCapacityKnown) return t('task.group.partialCapacityUnknown');
-  return `${mem.allMemoryComplete ? '' : '≥'}${formatMemoryGiB(mem.cardMiB)} / ${formatMemoryGiB(mem.totalMiB)}`;
+  const usedText = !mem.allMemoryComplete && mem.cardMiB === 0 ? '--' : formatMemoryGiB(mem.cardMiB);
+  return `${usedText} / ${formatMemoryGiB(mem.totalMiB)}`;
 });
 
 const coTenancySegments = computed(() => buildCoTenancySegments(cardSummary.value, t));
@@ -657,6 +763,7 @@ const memberColumns = computed(() => [
 const showCpuContainers = ref(false);
 watch(() => props.target.id, () => {
   showCpuContainers.value = false;
+  dismissCoTenancyTip();
 });
 const podStatusModel = computed(() => (
   pod.value ? {

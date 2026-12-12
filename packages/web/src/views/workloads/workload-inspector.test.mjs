@@ -32,7 +32,7 @@ const t = (key, params = {}, count) => {
   if (key === 'task.group.resourceSummaryRequested') return `Requested: ${params.value}`;
   if (key === 'task.group.listSeparator') return ', ';
   if (key === 'task.group.deviceModeSuffix') return 'mode';
-  if (key === 'card.splitMode.hami-core') return 'HAMi-core mode';
+  if (key === 'card.splitMode.hami-core') return 'HAMi-core';
   if (key === 'card.splitMode.mig') return 'MIG';
   if (key === 'card.splitMode.template') return 'Template split';
   if (key === 'task.group.cardShape.softHamiCore') return 'HAMi-core';
@@ -43,7 +43,8 @@ const t = (key, params = {}, count) => {
   if (key === 'task.group.coTenancyVerify') return 'Verify';
   if (key === 'task.group.coTenancyUnknown') return 'Unknown';
   if (key === 'task.group.coTenancyOtherCount') return `(${params.count} other)`;
-  if (key === 'task.group.coTenancyOtherAtLeast') return `(>=${params.count} other)`;
+  if (key === 'task.group.coTenancyOtherAtLeast') return `(${params.count} confirmed other)`;
+  if (key === 'task.group.coTenancyOtherMoreHint') return 'additional workloads may share this GPU';
   if (key === 'task.group.inspectScheduling') return 'Check scheduling';
   if (key === 'task.group.inspectPending') return 'Locate pending';
   if (key === 'task.group.schedulingResourceNamesHint') return 'Configure Helm scheduling.resourceNames for accelerator feedback.';
@@ -169,6 +170,42 @@ test('buildPlacementNodes shows table only for multi-node, GPU+CPU split, or int
   assert.equal(gpuPlusCpuSplit.length, 2);
   assert.equal(gpuPlusCpuSplit[1].cardCount, 0);
   assert.equal(gpuPlusCpuSplit[1].podCount, 1);
+
+  const mixedCompleteness = buildPlacementNodes(
+    {
+      nodes: [
+        { uid: 'mx-0', name: 'mx-node-0' },
+        { uid: 'nv-1', name: 'nv-node-1' },
+        { uid: 'soft-2', name: 'soft-node-2' },
+        { uid: 'shared-3', name: 'shared-node-3' },
+      ],
+    },
+    {
+      cards: [
+        { nodeUid: 'mx-0', nodeName: 'mx-node-0', memoryMib: '0', ownMemoryComplete: false, cardMemoryComplete: false, podUids: ['p0'] },
+        { nodeUid: 'nv-1', nodeName: 'nv-node-1', memoryMib: '16384', ownMemoryComplete: true, cardMemoryComplete: true, podUids: ['p1'] },
+        { nodeUid: 'soft-2', nodeName: 'soft-node-2', memoryMib: '0', ownMemoryComplete: true, cardMemoryComplete: true, podUids: ['p2'] },
+        { nodeUid: 'shared-3', nodeName: 'shared-node-3', memoryMib: '16384', ownMemoryComplete: true, cardMemoryComplete: false, podUids: ['p3'] },
+      ],
+      groups: [{
+        members: [
+          { uid: 'p0', nodeUid: 'mx-0', nodeName: 'mx-node-0', cardKeys: ['mx-0|mx-0'] },
+          { uid: 'p1', nodeUid: 'nv-1', nodeName: 'nv-node-1', cardKeys: ['nv-1|gpu-1'] },
+          { uid: 'p2', nodeUid: 'soft-2', nodeName: 'soft-node-2', cardKeys: ['soft-2|gpu-2'] },
+          { uid: 'p3', nodeUid: 'shared-3', nodeName: 'shared-node-3', cardKeys: ['shared-3|gpu-3'] },
+        ],
+      }],
+    },
+  );
+  assert.deepEqual(
+    mixedCompleteness.map((n) => [n.name, n.memMiB, n.ownMemoryComplete]),
+    [
+      ['mx-node-0', 0, false],
+      ['nv-node-1', 16384, true],
+      ['soft-node-2', 0, true],
+      ['shared-node-3', 16384, true],
+    ],
+  );
 });
 
 test('buildCoTenancySegments maps sole, shared, verify, and unknown buckets with clickable cardIds', () => {
@@ -180,12 +217,38 @@ test('buildCoTenancySegments maps sole, shared, verify, and unknown buckets with
       unknown: [{ id: 'card:3' }],
     },
   }, t);
-  assert.deepEqual(segs.map((s) => [s.key, s.count, s.extra, s.cardId]), [
-    ['sole', 1, '', ''],
-    ['shared', 1, '(2 other)', 'card:1'],
-    ['verify', 1, '', 'card:2'],
-    ['unknown', 1, '', ''],
+  assert.deepEqual(segs.map((s) => [s.key, s.count, s.extra, s.cardId, s.tooltip]), [
+    ['sole', 1, '', '', 'Sole 1'],
+    ['shared', 1, '(2 other)', 'card:1', 'Shared 1 (2 other)'],
+    ['verify', 1, '', 'card:2', 'Verify 1'],
+    ['unknown', 1, '', '', 'Unknown 1'],
   ]);
+
+  const partialShared = buildCoTenancySegments({
+    coTenancy: {
+      sole: [],
+      shared: [{ id: 'card:9', coTenancy: { state: 'shared_at_least', count: 2 } }],
+      verify: [],
+      unknown: [],
+    },
+  }, t);
+  assert.equal(partialShared[0].extra, '(2 confirmed other)');
+  assert.equal(partialShared[0].tooltip, 'Shared 1 (2 confirmed other), additional workloads may share this GPU');
+
+  const multiCardShared = buildCoTenancySegments({
+    coTenancy: {
+      sole: [],
+      shared: [
+        { id: 'card:1', coTenancy: { state: 'shared', count: 2 } },
+        { id: 'card:2', coTenancy: { state: 'shared_at_least', count: 1 } },
+      ],
+      verify: [],
+      unknown: [],
+    },
+  }, t);
+  assert.equal(multiCardShared[0].count, 2);
+  assert.equal(multiCardShared[0].extra, '');
+  assert.equal(multiCardShared[0].tooltip, 'Shared 2');
 });
 
 test('buildActiveAlert returns purely declarative action descriptors for root and pod alerts', () => {

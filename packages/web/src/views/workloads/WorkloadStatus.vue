@@ -113,7 +113,7 @@ const statusIcon = computed(() => (
   &__reason-trigger,
   &__reason {
     margin-left: 22px;
-    max-width: min(280px, calc(100% - 22px));
+    max-width: min(clamp(240px, 26vw, 480px), calc(100% - 22px));
     font-size: 12px;
     line-height: 17px;
   }

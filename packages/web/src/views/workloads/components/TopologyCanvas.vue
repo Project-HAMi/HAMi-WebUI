@@ -50,7 +50,7 @@
             </div>
             <dl class="topology-root__summary">
               <div><dt>{{ $t('task.group.gpuCount') }}</dt><dd>{{ allocated.cardCount || 0 }}</dd></div>
-              <div><dt>{{ $t('task.group.allocatedMemory') }}</dt><dd>{{ formatMemoryGiB(allocated.memoryMib) }}</dd></div>
+              <div><dt>{{ $t('task.group.allocatedMemory') }}</dt><dd>{{ rootMemoryText }}</dd></div>
               <div><dt>{{ $t('task.group.allocatedCompute') }}</dt><dd>{{ computeText }}</dd></div>
             </dl>
             <p v-if="summary.source?.name" class="topology-root__source">
@@ -246,6 +246,12 @@ const allocated = computed(() => summary.value.allocated || {});
 const kindIcon = computed(() => workloadKindIcon(owner.value));
 const noteKey = computed(() => getResolutionNoteKey(summary.value.resolutionNote));
 const computeText = computed(() => formatComputeEquivalent(allocated.value.computeCores, allocated.value.coresKnown, t));
+const rootMemoryText = computed(() => {
+  const memMiB = Number(allocated.value.memoryMib || 0);
+  const hasUnknownOwn = graph.value.cards.some((card) => card.ownMemoryComplete === false);
+  if (hasUnknownOwn && memMiB === 0) return '--';
+  return formatMemoryGiB(memMiB);
+});
 const revisionCount = computed(() => graph.value.groups.filter((g) => g.kind === 'revision').length);
 const hasNewestRevision = computed(() => graph.value.groups.some((g) => g.kind === 'revision' && g.newest));
 
@@ -361,6 +367,7 @@ const podTooltip = (pod) => {
 const podResource = (pod) => {
   if (isActivePendingPod(pod)) return requestText(pod, t);
   if (!pod.cardKeys.length) return t('task.group.noGpu');
+  if (pod.memoryComplete === false && Number(pod.memoryMiB || 0) === 0) return '--';
   return formatMemoryGiB(pod.memoryMiB);
 };
 </script>

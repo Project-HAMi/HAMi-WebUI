@@ -102,21 +102,23 @@
                     </div>
                     <div class="resource-card-footer-value">
                       <span class="resource-card-footer-reading">
-                        <t-tooltip v-if="computeAllocNote && computeAllocPercentText === '--'" :content="computeAllocNote">
-                          <span class="resource-card-footer-metric resource-card-footer-metric--allocated">{{ computeAllocUsedText }}</span>
-                        </t-tooltip>
+                        <span
+                          v-if="computeAllocNote && computeAllocPercentText === '--'"
+                          class="resource-card-footer-metric resource-card-footer-metric--allocated"
+                        >
+                          <InlineTooltip :content="computeAllocNote">{{ computeAllocUsedText }}</InlineTooltip>
+                        </span>
                         <template v-else>
                           <span class="resource-card-footer-metric resource-card-footer-metric--allocated">{{ computeAllocUsedText }}</span>
                           <template v-if="computeAllocPercentText !== '--'">
                             {{ ' ' }}
-                            <t-tooltip v-if="computeAllocNote" :content="computeAllocNote">
-                              <span>(<span class="resource-card-footer-percent">{{ computeAllocPercentText }}</span>)</span>
-                            </t-tooltip>
+                            <InlineTooltip v-if="computeAllocNote" :content="computeAllocNote">
+                              (<span class="resource-card-footer-percent">{{ computeAllocPercentText }}</span>)
+                            </InlineTooltip>
                             <span v-else>(<span class="resource-card-footer-percent">{{ computeAllocPercentText }}</span>)</span>
                           </template>
                         </template>
                       </span>
-                      <span v-if="computeAllocNote" class="resource-card-sr-only">{{ computeAllocNote }}</span>
                       <t-progress
                         v-if="computeAllocPercentProgress !== undefined"
                         theme="circle"
@@ -330,12 +332,13 @@ import { useRoute } from 'vue-router';
 import BlockBox from '@/components/BlockBox.vue';
 import DetailPageState from '@/components/DetailPageState.vue';
 import LoadingValue from '@/components/LoadingValue.vue';
+import InlineTooltip from '@/components/InlineTooltip.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
 import { ref, watch, computed, onUnmounted } from 'vue';
 import {
-  isLowerBound,
+  hasUncounted,
   isNothingCounted,
-  lowerBoundMessage,
+  partialCountedMessage,
   nothingCountedMessage,
 } from '@/metrics/uncounted.mjs';
 import useDetailResource from '@/hooks/useDetailResource.js';
@@ -357,7 +360,7 @@ import { formatOptionalTelemetry } from './optional-telemetry-display.mjs';
 import { getAllocationSlotDisplay } from './allocation-slot-display.mjs';
 import DeviceFacts from './components/DeviceFacts.vue';
 import { deviceWording, isNpuVendor } from '@/components/device-copy.mjs';
-import { getSplitIcon, getSplitModeKey } from '@/components/split-mode.mjs';
+import { getSplitIcon, getSplitModeKey, hasSplitChart } from '@/components/split-mode.mjs';
 import { buildAllocationOptions, findAscendModel, getDeviceConfigStateKey } from './device-config-display.mjs';
 import NpuAllocationOption from './components/NpuAllocationOption.vue';
 import { cardHealth, cardHealthDisplay } from './card-health.mjs';
@@ -432,8 +435,8 @@ const detailCardUuid = computed(() =>
 const detailNodeUid = computed(() =>
   isDetailReady.value ? detail.value.nodeUid || detail.value.node_uid || '' : '',
 );
-// Only the split diagram depends on a registered split mode; holders load for every card.
-const hasKnownSplitMode = computed(() => Boolean(isDetailReady.value && getSplitModeKey(detail.value?.mode)));
+// Only the split diagram depends on a registered or vendor-native split mode; holders load for every card.
+const hasKnownSplitMode = computed(() => Boolean(isDetailReady.value && hasSplitChart(detail.value)));
 const splitVisible = computed(() => Boolean(detailCardUuid.value));
 const cardContainers = ref([]);
 const splitTotal = ref(undefined);
@@ -763,12 +766,12 @@ const computeAllocNote = computed(() => {
     return migComputeSlicesTotal.value ? '' : t('card.detail.migComputeNotSoftQuota');
   }
   if (computeAllocNothingCounted.value) return nothingCountedMessage(t, computeAllocUncounted.value);
-  return isLowerBound(computeAllocUncounted.value) ? lowerBoundMessage(t, computeAllocUncounted.value) : '';
+  return hasUncounted(computeAllocUncounted.value) ? partialCountedMessage(t, computeAllocUncounted.value) : '';
 });
 const computeAllocPercentText = computed(() => {
   const raw = computeAllocPercentRaw.value;
   if (raw === undefined || computeAllocUncounted.value === undefined || computeAllocNothingCounted.value) return '--';
-  return `${isLowerBound(computeAllocUncounted.value) ? '≥' : ''}${roundToDecimal(raw, 2)}%`;
+  return `${roundToDecimal(raw, 2)}%`;
 });
 const computeUsagePercentText = computed(() => (computeUsagePercentRaw.value === undefined ? '--' : `${roundToDecimal(computeUsagePercentRaw.value, 2)}%`));
 const memoryAllocPercentText = computed(() => (memoryAllocPercentRaw.value === undefined ? '--' : `${roundToDecimal(memoryAllocPercentRaw.value, 2)}%`));

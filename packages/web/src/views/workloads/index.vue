@@ -471,7 +471,7 @@ const baseColumns = computed(() => [
   {
     title: t('task.createTime'),
     dataIndex: 'createTime',
-    render: ({ createTime }) => timeParse(createTime),
+    render: ({ createTime }) => <span class="workload-time-cell">{timeParse(createTime)}</span>,
   },
 
 ]);
@@ -537,15 +537,17 @@ const WorkloadNodesCell = defineComponent({
       const first = list[0];
       const firstTo = buildNodeDetailLocation({ uid: first.uid, nodeName: first.name });
       if (list.length === 1) {
+        const label = <EllipsisText text={first.name} mode="end" tooltip="overflow" />;
         return firstTo
-          ? <RouterLink class="vgpu-resource-link" to={firstTo}><span class="workload-link-text">{first.name}</span></RouterLink>
-          : <span>{first.name}</span>;
+          ? <RouterLink class="vgpu-resource-link workload-node-link" to={firstTo}><span class="workload-link-text">{label}</span></RouterLink>
+          : <span class="workload-node-link"><span class="workload-link-text">{label}</span></span>;
       }
+      const primaryLabel = <EllipsisText text={first.name} mode="end" tooltip="overflow" />;
       return (
         <span class="workload-nodes-cell">
           {firstTo
-            ? <RouterLink class="workload-node-primary" to={firstTo}>{first.name}</RouterLink>
-            : <span class="workload-node-primary">{first.name}</span>}
+            ? <RouterLink class="workload-node-primary" to={firstTo}>{primaryLabel}</RouterLink>
+            : <span class="workload-node-primary">{primaryLabel}</span>}
           <span
             ref={popoverWrapRef}
             class="workload-nodes-popover"
@@ -690,7 +692,7 @@ const groupColumns = computed(() => [
     key: 'group_created',
     title: t('task.createTime'),
     dataIndex: 'createTime',
-    render: (group) => formatCreateTime(group?.createTime),
+    render: (group) => <span class="workload-time-cell">{formatCreateTime(group?.createTime)}</span>,
   },
 ]);
 const activeColumns = computed(() => (isGroupView.value ? groupColumns.value : baseColumns.value));
@@ -1039,6 +1041,11 @@ watch(() => route.query, (query) => {
   }
 }
 
+:deep(.workload-time-cell) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 :deep(.task-name-icon-card) {
   user-select: none;
 }
@@ -1267,24 +1274,42 @@ watch(() => route.query, (query) => {
   color: #939ea9;
 }
 
+:deep(.workload-node-link) {
+  display: inline-flex;
+  align-items: last baseline;
+  min-width: 0;
+  max-width: 220px;
+  white-space: nowrap;
+
+  .workload-link-text {
+    display: flex;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
 :deep(.workload-nodes-cell) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  max-width: 100%;
+  max-width: 220px;
+  white-space: nowrap;
 }
 
 :deep(.workload-nodes-popover) {
   display: inline-flex;
+  flex: none;
   align-items: center;
 }
 
 :deep(.workload-node-primary) {
+  display: inline-flex;
+  flex: 0 1 auto;
   min-width: 0;
-  overflow: hidden;
+  max-width: 100%;
   color: #324558;
-  text-overflow: ellipsis;
   white-space: nowrap;
   text-decoration: none;
   transition: color 140ms ease;
@@ -1292,8 +1317,11 @@ watch(() => route.query, (query) => {
   &:hover,
   &:focus-visible {
     color: var(--td-brand-color, #2563eb);
-    text-decoration: underline;
-    text-underline-offset: 3px;
+
+    :deep(.ellipsis-text) {
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
   }
 }
 
@@ -1344,11 +1372,13 @@ watch(() => route.query, (query) => {
   flex-direction: column;
   gap: 1px;
   min-width: 148px;
+  max-width: min(360px, calc(100vw - 32px));
   max-height: 210px;
   margin: 0;
   padding: 0;
   overflow-y: auto;
   list-style: none;
+  white-space: normal;
 }
 
 :global(.workload-nodes-popup__item) {
@@ -1364,8 +1394,15 @@ watch(() => route.query, (query) => {
   color: #324558;
   font-size: 13px;
   line-height: 20px;
+  white-space: normal;
+  overflow-wrap: anywhere;
   text-decoration: none;
   transition: background-color 120ms ease, color 120ms ease;
+}
+
+:global(.workload-nodes-popup__item > span) {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 :global(a.workload-nodes-popup__item--link:hover),

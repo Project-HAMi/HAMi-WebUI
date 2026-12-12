@@ -470,8 +470,6 @@ export default {
     metricNoData: 'No metric data',
     metricInvalid: 'Invalid metric value',
     metricNoCapacity: 'No available capacity',
-    metricLowerBound: 'At least this much: the compute share of {count} allocation is unknown and left out. | At least this much: the compute share of {count} allocations is unknown and left out.',
-    metricLowerBoundUnknown: 'At least this much: how many allocations have an unknown compute share cannot be read right now.',
     metricPartialCounted: 'Counted allocations only: {count} allocation has an unknown compute share and is excluded. | Counted allocations only: {count} allocations have an unknown compute share and are excluded.',
     metricPartialUnknown: 'Counted allocations only: some allocations have an unknown compute share, and their count cannot be confirmed right now.',
     metricNothingCounted: '{count} allocation has an unknown compute share and no other allocations are counted, so no rate can be given. | {count} allocations have an unknown compute share and no other allocations are counted, so no rate can be given.',
@@ -710,7 +708,7 @@ export default {
     },
     splitMode: {
       label: 'Split',
-      'hami-core': 'HAMi-core mode',
+      'hami-core': 'HAMi-core',
       mig: 'MIG',
       template: 'Template split',
       sgpu: 'sGPU',
