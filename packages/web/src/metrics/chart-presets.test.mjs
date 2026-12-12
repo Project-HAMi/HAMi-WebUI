@@ -123,3 +123,17 @@ test('a failed line does not remove the ready line timestamp coordinates', () =>
   assert.deepEqual(plottedValues(option.series[0]), []);
   assert.deepEqual(plottedValues(option.series[1]), points(1, 2).map(({ timestamp, value }) => [timestamp, value]));
 });
+
+test('a reference line keeps the y-axis covering the threshold while allowing burst values above it', () => {
+  const option = buildTimeSeriesOptions({
+    series: [{ name: 'Quota utilization', status: REQUEST_STATUS.READY, data: points(35, 58) }],
+    referenceLine: { value: 100, label: '100%' },
+  });
+  assert.equal(option.series[0].markLine.data[0].yAxis, 100);
+  assert.equal(option.series[0].markLine.label.formatter, '100%');
+  assert.equal(option.series[0].markLine.label.position, 'insideEndBottom');
+  assert.equal(typeof option.yAxis.max, 'function');
+  assert.equal(option.yAxis.max({ max: 58 }), 100);
+  assert.equal(option.yAxis.max({ max: 100 }), 100);
+  assert.equal(option.yAxis.max({ max: 175 }), null);
+});

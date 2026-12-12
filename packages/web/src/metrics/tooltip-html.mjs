@@ -23,11 +23,13 @@ export const buildTimeSeriesTooltipFormatter = ({
   digits = 1,
   unit = '%',
   fallbackColor = '#5B8FF9',
+  extraRows = null,
 } = {}) => (params) => {
   if (!Array.isArray(params) || params.length === 0) return '';
 
-  const title = params[0]?.axisValue !== undefined
-    ? formatTimeAxisTooltip(params[0].axisValue) ?? '-'
+  const axisTimestamp = params[0]?.axisValue;
+  const title = axisTimestamp !== undefined
+    ? formatTimeAxisTooltip(axisTimestamp) ?? '-'
     : params[0]?.axisValueLabel ?? params[0]?.name ?? '';
   let result = `<div style="margin-bottom:5px;">${escapeTooltipHtmlText(
     title,
@@ -41,6 +43,13 @@ export const buildTimeSeriesTooltipFormatter = ({
       item?.seriesName || '-',
       formatRangeTooltipValue(raw, { digits, unit, separator: ' ' }),
     );
+  }
+  if (typeof extraRows === 'function') {
+    const rows = extraRows(axisTimestamp) || [];
+    for (const row of rows) {
+      if (!row || !row.name) continue;
+      result += tooltipRow(row.color || '#697886', row.name, row.value ?? '-');
+    }
   }
   return result;
 };

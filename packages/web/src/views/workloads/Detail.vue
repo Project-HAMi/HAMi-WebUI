@@ -246,6 +246,9 @@
                 :help-label="$t('task.allocation.reasonLabel')"
               />
             </div>
+            <div v-if="resourceOverviewTexts.perCardQuota" class="row-card-meta">
+              {{ $t('task.compute.currentPerCardQuota', { value: resourceOverviewTexts.perCardQuota }) }}
+            </div>
           </div>
         </div>
       </div>
@@ -314,7 +317,23 @@
   />
 
   <div class="task-trend-row">
-    <block-box v-for="item in lineConfigView" :key="item.key" :title="item.title">
+    <block-box v-for="item in lineConfigView" :key="item.key" :title="item.title" class="task-trend-card">
+      <template v-if="item.readouts?.length" #extra>
+        <div
+          v-for="readout in item.readouts"
+          :key="readout.key"
+          class="task-trend-metric"
+          :class="{ 'task-trend-metric--secondary': readout.emphasis === 'secondary' }"
+        >
+          <span
+            class="task-trend-metric__value"
+            :class="{ 'task-trend-metric__value--empty': readout.value === '--' }"
+          >
+            {{ readout.value }}
+          </span>
+          <span v-if="readout.label" class="task-trend-metric__label">{{ readout.label }}</span>
+        </div>
+      </template>
       <MetricChart
         :status="item.status"
         :option="item.option"
@@ -372,6 +391,11 @@ import {
   resolveContainerMemoryDisplay,
   resolveContainerSplitDeviceIds,
 } from './allocation-display.mjs';
+import {
+  buildContainerComputeView,
+  buildContainerMemoryView,
+  resolveCurrentPerCardQuotaPercent,
+} from './container-compute-view.mjs';
 import { getSplitIcon, getSplitModeKey } from '@/components/split-mode.mjs';
 import DeviceSplit from '@/components/DeviceSplit.vue';
 import {
@@ -676,6 +700,7 @@ const resourceOverviewTexts = computed(() => {
     return {
       gpuCards: '--',
       computeLimit: '--',
+      perCardQuota: '',
       deviceMemory: '--',
       deviceMemoryLabel: t('task.singleCardMemory'),
       cpuLimit: '--',
@@ -725,6 +750,7 @@ const resourceOverviewTexts = computed(() => {
   return {
     gpuCards,
     computeLimit,
+    perCardQuota: resolveCurrentPerCardQuotaPercent(current),
     deviceMemory: memoryDisplay.value,
     deviceMemoryLabel: t(memoryDisplay.labelKey),
     cpuLimit,
@@ -742,15 +768,33 @@ const CONTAINER_TREND_MIN_RANGE_MS = 30 * 1000;
 const CONTAINER_TREND_MAX_RANGE_MS = 31 * 24 * 60 * 60 * 1000;
 const CONTAINER_TREND_METRICS = Object.freeze([
   {
-    key: 'computeUsage',
-    titleKey: 'task.computeUsageTrend',
+    key: 'computeQuota',
+    metric: 'compute_quota_utilization_percent',
+    sectionIndex: 'compute',
+  },
+  {
+    key: 'computeBoard',
+    metric: 'compute_board_activity_percent',
+    sectionIndex: 'compute',
+  },
+  {
+    key: 'computeVdev',
     metric: 'compute_utilization_percent',
     sectionIndex: 'compute',
   },
   {
     key: 'memoryUsage',
-    titleKey: 'task.memUsageTrend',
     metric: 'memory_utilization_percent',
+    sectionIndex: 'memory',
+  },
+  {
+    key: 'memoryUsedBytes',
+    metric: 'memory_used_bytes',
+    sectionIndex: 'memory',
+  },
+  {
+    key: 'memoryAllocatedBytes',
+    metric: 'memory_allocated_bytes',
     sectionIndex: 'memory',
   },
 ]);
@@ -777,25 +821,42 @@ const {
 });
 const lineConfigView = computed(() => {
   const missingAllocation = detailStatus.value === REQUEST_STATUS.READY && !trendParams.value.podUid;
-  return taskMonitoringSeries.value.map((item) => {
-    const resolved = missingAllocation
-      ? { ...item, status: REQUEST_STATUS.MISSING, data: [], refreshing: false, refreshError: null }
-      : item;
-    return {
-      ...resolved,
-      title: dt(resolved.titleKey),
-      stateText: getTaskMonitoringStateText(resolved.status),
-      option: buildTimeSeriesOptions({
-        series: [
-          {
-            name: t('dashboard.usageRateLegend'),
-            data: resolved.data,
-            color: CHART_COLORS.single,
-          },
-        ],
-      }),
-    };
+  const byMetric = Object.fromEntries(taskMonitoringSeries.value.map((item) => [item.metric, item]));
+  const computeView = buildContainerComputeView({
+    detail: detail.value,
+    seriesByMetric: byMetric,
+    missingAllocation,
+    t,
+    dt,
   });
+  const memoryView = buildContainerMemoryView({
+    seriesByMetric: byMetric,
+    missingAllocation,
+    t,
+    dt,
+  });
+  const buildTrendCard = (key, view) => ({
+    key,
+    ...view.series,
+    title: view.title,
+    readouts: view.readouts,
+    stateText: getTaskMonitoringStateText(view.series.status),
+    option: buildTimeSeriesOptions({
+      series: [
+        {
+          name: view.legendName,
+          data: view.series.data,
+          color: CHART_COLORS.single,
+        },
+      ],
+      referenceLine: view.referenceLine,
+      tooltipExtraRows: view.tooltipExtraRows,
+    }),
+  });
+  return [
+    buildTrendCard('computeUsage', computeView),
+    buildTrendCard('memoryUsage', memoryView),
+  ];
 });
 const trendLoading = computed(() => lineConfigView.value.some((item) => item.refreshing || item.status === REQUEST_STATUS.LOADING));
 const getTaskMonitoringStateText = (status) => {
@@ -824,28 +885,32 @@ watch(
       detail.value?.podUid === currentDetail?.podUid
     );
 
-    nodeUid.value = currentDetail.nodeUid || currentDetail.node_uid || '';
+    const detailNodeName = currentDetail.nodeName || currentDetail.node_name || '';
+    const detailNodeUid = currentDetail.nodeUid || currentDetail.node_uid || '';
+    nodeUid.value = detailNodeUid;
 
     void (async () => {
       try {
-        const cards = await apiClient.listDevices({}, { signal: controller.signal });
+        const deviceFilters = detailNodeName && detailNodeUid
+          ? { nodeName: detailNodeName, nodeUid: detailNodeUid }
+          : {};
+        const cards = await apiClient.listDevices(deviceFilters, { signal: controller.signal });
         if (!isCurrent()) return;
         cardTypeById.value = buildContainerCardTypeMap(cards?.list, {
-          nodeUid: currentDetail.nodeUid || currentDetail.node_uid,
-          nodeName: currentDetail.nodeName || currentDetail.node_name,
+          nodeUid: detailNodeUid,
+          nodeName: detailNodeName,
         });
       } catch {
         // Device enrichment is optional; keep the core detail usable.
       }
     })();
 
-    const nodeName = currentDetail.nodeName || currentDetail.node_name || '';
-    if (!nodeUid.value && nodeName) {
+    if (!nodeUid.value && detailNodeName) {
       void (async () => {
         try {
           const { list = [] } = await apiClient.listNodes({}, { signal: controller.signal });
           if (!isCurrent()) return;
-          const node = list.find((item) => item?.name === nodeName);
+          const node = list.find((item) => item?.name === detailNodeName);
           nodeUid.value = node?.uid || '';
         } catch {
           // Node enrichment is optional; keep the core detail usable.
@@ -1190,6 +1255,13 @@ watch(
     font-size: 12px;
     line-height: 20px;
   }
+
+  .row-card-meta {
+    margin-top: 2px;
+    color: #6b7785;
+    font-size: 12px;
+    line-height: 18px;
+  }
 }
 
 .workload-trend-filter {
@@ -1316,6 +1388,86 @@ watch(
   flex-shrink: 0;
   color: #697886;
   font-size: 14px;
+}
+
+.task-trend-card {
+  display: flex;
+  flex-direction: column;
+
+  :deep(.home-block-header) {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin-bottom: 10px;
+  }
+
+  :deep(.home-block-header .title) {
+    flex-shrink: 0;
+    white-space: nowrap;
+    padding-top: 2px;
+  }
+
+  :deep(.home-block-header .extra) {
+    display: flex;
+    align-items: flex-end;
+    margin-left: auto;
+  }
+
+  :deep(.home-block-content) {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  :deep(.metric-chart) {
+    margin-top: auto;
+  }
+}
+
+.task-trend-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  min-width: 0;
+  white-space: nowrap;
+
+  & + & {
+    margin-left: 16px;
+    padding-left: 16px;
+    border-left: 1px solid #e4ebf1;
+  }
+
+  &__value {
+    color: #1d2b3a;
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 22px;
+    font-variant-numeric: tabular-nums;
+
+    &--empty {
+      color: #939ea9;
+      font-weight: 500;
+    }
+  }
+
+  &__label {
+    margin-top: 2px;
+    color: #8693a0;
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 16px;
+  }
+
+  &--secondary &__value {
+    color: #4b5e71;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 22px;
+
+    &.task-trend-metric__value--empty {
+      color: #939ea9;
+    }
+  }
 }
 
 </style>
