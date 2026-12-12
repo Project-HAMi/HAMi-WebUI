@@ -382,25 +382,25 @@
                 <span class="is-right">{{ containerValueColHeader }}</span>
                 <span v-if="hasContainerActionCol" />
               </li>
-              <li v-for="row in visibleContainers" :key="`${row.name}/${row.kind}`" class="inspector-list__item">
+              <li v-for="item in visibleContainerRows" :key="item.key" class="inspector-list__item">
                 <component
-                  :is="row.detailSupported === true ? RouterLink : 'div'"
+                  :is="item.row.detailSupported === true ? RouterLink : 'div'"
                   class="inspector-row"
-                  :class="{ 'inspector-row--interactive': row.detailSupported === true }"
-                  :to="row.detailSupported === true ? containerLocation(row) : undefined"
+                  :class="{ 'inspector-row--interactive': item.row.detailSupported === true }"
+                  :to="item.location"
                 >
                   <span class="inspector-row__identity">
-                    <span class="inspector-row__main">{{ row.name }}</span>
-                    <span v-if="containerKindLabel(row.kind, $t)" class="inspector-row__kind">{{ containerKindLabel(row.kind, $t) }}</span>
+                    <span class="inspector-row__main">{{ item.row.name }}</span>
+                    <span v-if="item.kindLabel" class="inspector-row__kind">{{ item.kindLabel }}</span>
                   </span>
-                  <span v-if="hasContainerImageCol" class="inspector-row__image" :title="row.image">
-                    {{ row.image ? shortImage(row.image) : '--' }}
+                  <span v-if="hasContainerImageCol" class="inspector-row__image" :title="item.row.image">
+                    {{ item.imageShort }}
                   </span>
                   <span v-if="hasContainerStatusCol" class="inspector-row__status">
-                    <WorkloadStatus v-if="showContainerStatus()" :workload="row" />
-                    <span v-if="containerRestartTokens(row).length" class="inspector-row__restarts">
+                    <WorkloadStatus v-if="showContainerStatus" :workload="item.row" />
+                    <span v-if="item.restartTokens.length" class="inspector-row__restarts">
                       <span
-                        v-for="token in containerRestartTokens(row)"
+                        v-for="token in item.restartTokens"
                         :key="token.key"
                         class="inspector-row__restart-token"
                         :class="`is-${token.tone}`"
@@ -410,21 +410,21 @@
                   <span
                     v-if="hasContainerDeviceCol"
                     class="inspector-row__device"
-                    :title="containerDeviceSummary(row)?.title"
+                    :title="item.deviceSummary?.title"
                   >
-                    {{ containerDeviceSummary(row)?.label || '--' }}
+                    {{ item.deviceSummary?.label || '--' }}
                   </span>
                   <span
                     class="inspector-row__value"
                     :class="{
-                      'is-muted': containerResourceDisplay(row).kind === 'muted',
-                      'is-action': containerResourceDisplay(row).kind === 'action',
+                      'is-muted': item.resourceDisplay.kind === 'muted',
+                      'is-action': item.resourceDisplay.kind === 'action',
                     }"
                   >
-                    <ContainerResourcePill :row="row" />
+                    <ContainerResourcePill :display="item.resourceDisplay" />
                   </span>
                   <span v-if="hasContainerActionCol" class="inspector-row__action">
-                    <ChevronRightIcon v-if="row.detailSupported === true" class="inspector-row__chevron" aria-hidden="true" />
+                    <ChevronRightIcon v-if="item.row.detailSupported === true" class="inspector-row__chevron" aria-hidden="true" />
                   </span>
                 </component>
               </li>
@@ -787,26 +787,39 @@ const gpuContainerCount = computed(() => (
 const containerHasRestartSignal = (row) => (
   containerRestartCount(row) > 0 || containerHasAbnormalLastTermination(row)
 );
-const showContainerStatus = () => {
+const showContainerStatus = computed(() => {
   const list = pod.value?.containers || [];
   if (list.some((c) => containerHasRestartSignal(c))) return true;
   if (list.length <= 1) return false;
   return list.some((c) => c.status !== pod.value?.status);
-};
-const containerLocation = (row) => buildWorkloadDetailLocation({ podUid: pod.value?.uid, name: row.name });
-const containerRestartTokens = (row) => buildContainerRestartTokens(row, t);
-const containerDeviceSummary = (row) => buildContainerDeviceSummary(row, gpuContainerCount.value, pod.value?.cardKeys?.length || 0, t);
-const containerResourceDisplay = (row) => buildContainerResourceDisplay(row, pod.value, isBarePod.value, t);
-const ContainerResourcePill = (cellProps) => {
-  const display = containerResourceDisplay(cellProps.row);
+});
+const visibleContainerRows = computed(() => {
+  const currentPod = pod.value;
+  const podCardCount = currentPod?.cardKeys?.length || 0;
+  return visibleContainers.value.map((row) => ({
+    row,
+    key: `${row.name}/${row.kind}`,
+    kindLabel: containerKindLabel(row.kind, t),
+    imageShort: row.image ? shortImage(row.image) : '--',
+    restartTokens: buildContainerRestartTokens(row, t),
+    deviceSummary: buildContainerDeviceSummary(row, gpuContainerCount.value, podCardCount, t),
+    resourceDisplay: buildContainerResourceDisplay(row, currentPod, isBarePod.value, t),
+    location: row.detailSupported === true
+      ? buildWorkloadDetailLocation({ podUid: currentPod?.uid, name: row.name })
+      : undefined,
+  }));
+});
+const ContainerResourcePill = ({ display }) => {
   if (display.kind === 'pill') return renderResourceSummaryPill(display.pill);
   return <span>{display.text}</span>;
 };
 
-const hasContainerImageCol = computed(() => visibleContainers.value.some((row) => Boolean(row.image)));
-const hasContainerStatusCol = computed(() => visibleContainers.value.some((row) => showContainerStatus() || containerRestartTokens(row).length > 0));
-const hasContainerDeviceCol = computed(() => visibleContainers.value.some((row) => Boolean(containerDeviceSummary(row))));
-const hasContainerActionCol = computed(() => visibleContainers.value.some((row) => row.detailSupported === true));
+const hasContainerImageCol = computed(() => visibleContainerRows.value.some((item) => Boolean(item.row.image)));
+const hasContainerStatusCol = computed(() => visibleContainerRows.value.length > 0 && (
+  showContainerStatus.value || visibleContainerRows.value.some((item) => item.restartTokens.length > 0)
+));
+const hasContainerDeviceCol = computed(() => visibleContainerRows.value.some((item) => Boolean(item.deviceSummary)));
+const hasContainerActionCol = computed(() => visibleContainerRows.value.some((item) => item.row.detailSupported === true));
 const containerValueColHeader = computed(() => (
   visibleContainers.value.length === 1 && isSingleBareContainer(visibleContainers.value[0], pod.value, isBarePod.value)
     ? t('common.operation')
