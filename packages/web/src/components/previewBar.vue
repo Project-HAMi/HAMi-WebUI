@@ -17,6 +17,8 @@
               @mousemove="onChartMouseOver"
               @mouseout="onChartMouseOut"
               @globalout="onChartMouseOut"
+              @showtip="onChartShowTip"
+              @hidetip="onChartHideTip"
             />
             <div class="pie__center">
               <strong class="pie__center-main">{{ centerPrimary }}</strong>
@@ -79,6 +81,7 @@ import {
   formatKnownModelLabel,
   syncDonutHighlight,
 } from '@/components/donut-distribution.mjs';
+import { useChartTooltip } from '@/components/useCoordinatedTooltip.mjs';
 import { donutSliceColors } from '@/metrics/vendor-colors.mjs';
 
 const props = defineProps({
@@ -103,6 +106,10 @@ const props = defineProps({
 
 const { t, locale } = useI18n();
 const pieChartRef = ref();
+const {
+  onShowTip: onChartShowTip,
+  onHideTip: onChartHideTip,
+} = useChartTooltip(pieChartRef);
 const rowHoveredName = ref('');
 const chartHoveredName = ref('');
 const hoveredName = computed(() => chartHoveredName.value || rowHoveredName.value);

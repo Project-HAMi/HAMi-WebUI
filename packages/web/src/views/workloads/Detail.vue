@@ -68,11 +68,11 @@
                 :to="nodeDetailLocation"
                 class="basic-info-card-title node-link"
               >
-                <EllipsisText :text="detail.nodeName || '--'" mode="middle" tooltip="always" />
+                <EllipsisText :text="detail.nodeName || '--'" mode="end" tooltip="overflow" />
                 <svg-icon icon="jump" class="node-link-icon" aria-hidden="true" />
               </RouterLink>
               <div v-else class="basic-info-card-title">
-                <EllipsisText :text="detail.nodeName || '--'" mode="middle" tooltip="always" />
+                <EllipsisText :text="detail.nodeName || '--'" mode="end" tooltip="overflow" />
               </div>
               <div class="basic-info-card-sub-title">{{ $t('task.node') }}</div>
             </div>
@@ -301,7 +301,7 @@
         :total-containers="split.totalContainers"
         :truncated="split.truncated"
         :status="split.status"
-        :show-chart="Boolean(getSplitModeKey(split.device?.mode))"
+        :show-chart="hasSplitChart(split.device)"
         :highlight="splitHighlight"
         @retry="loadDeviceSplit(split)"
       />
@@ -397,7 +397,7 @@ import {
   buildContainerMemoryView,
   resolveCurrentPerCardQuotaPercent,
 } from './container-compute-view.mjs';
-import { getSplitIcon, getSplitModeKey } from '@/components/split-mode.mjs';
+import { getSplitIcon, getSplitModeKey, hasSplitChart } from '@/components/split-mode.mjs';
 import DeviceSplit from '@/components/DeviceSplit.vue';
 import {
   GPU_UUID_TOOLTIP_STYLE,

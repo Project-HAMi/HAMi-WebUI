@@ -1,9 +1,10 @@
 <template>
   <BlockBox class="resource-trend" :class="{ 'resource-trend--ratio': showHeaderRatios }" :title="title">
     <template #title-suffix>
-      <t-tooltip
-        :visible="helpVisible"
-        :overlay-inner-style="LONG_TEXT_TOOLTIP_STYLE"
+      <MetricHelp
+        :accessible-description="accessibleHelp"
+        :help-label="t('dashboard.metricHelpLabel', { metric: title })"
+        button-class="resource-trend__help"
       >
         <template #content>
           <div class="trend-help">
@@ -16,20 +17,7 @@
             </div>
           </div>
         </template>
-        <button
-          type="button"
-          class="resource-trend__help"
-          :aria-label="t('dashboard.metricHelpLabel', { metric: title })"
-          :aria-describedby="helpDescriptionId"
-          @mouseenter="helpHovered = true"
-          @mouseleave="helpHovered = false"
-          @focus="helpFocused = true"
-          @keydown.esc.stop="helpHovered = helpFocused = false"
-          @blur="helpFocused = false"
-        >
-          <help-circle-icon aria-hidden="true" />
-        </button>
-      </t-tooltip>
+      </MetricHelp>
     </template>
 
     <template v-if="showHeaderRatios" #extra>
@@ -44,7 +32,6 @@
       </div>
     </template>
 
-    <span :id="helpDescriptionId" class="resource-trend__sr-only">{{ accessibleHelp }}</span>
     <MetricChart
       :status="summary.status"
       :option="option"
@@ -58,14 +45,13 @@
 </template>
 
 <script setup>
-import { computed, ref, useId } from 'vue';
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { HelpCircleIcon } from 'tdesign-icons-vue-next';
 import BlockBox from '@/components/BlockBox.vue';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
 import MetricChart from './MetricChart.vue';
+import MetricHelp from './MetricHelp.vue';
 import { deviceWording } from './device-copy.mjs';
-import { LONG_TEXT_TOOLTIP_STYLE } from './tooltip-policy.mjs';
 import { buildTrendRatioLookup, latestTrendRatio } from './trend-ratio.mjs';
 import { CHART_COLORS } from '../metrics/chart-colors.mjs';
 import { buildTimeSeriesOptions } from '../metrics/chart-presets.mjs';
@@ -82,10 +68,6 @@ const props = defineProps({
   singleDevice: { type: Boolean, default: false },
 });
 const { t } = useI18n();
-const helpDescriptionId = useId();
-const helpHovered = ref(false);
-const helpFocused = ref(false);
-const helpVisible = computed(() => helpHovered.value || helpFocused.value);
 
 const isMemory = computed(() => props.kind === 'memory');
 const title = computed(() => {
@@ -220,47 +202,6 @@ const option = computed(() => buildTimeSeriesOptions({ series: lines.value }));
 }
 .resource-trend > :deep(.home-block-content .metric-chart) {
   margin-top: auto;
-}
-
-.resource-trend__help {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 0;
-  color: #939ea9;
-  background: transparent;
-  cursor: help;
-  flex-shrink: 0;
-
-  svg {
-    width: 14px;
-    height: 14px;
-  }
-
-  &:hover {
-    color: var(--td-brand-color);
-  }
-
-  &:focus-visible {
-    border-radius: 4px;
-    outline: 2px solid var(--td-brand-color);
-    outline-offset: 1px;
-  }
-}
-
-.resource-trend__sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
 }
 
 .resource-trend__ratios {

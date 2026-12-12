@@ -68,8 +68,8 @@
                 :type="tabs.includes(row.vendor) ? 'button' : undefined"
                 class="component-tile"
                 :class="row.tone"
-                :title="[row.name, row.version, row.summary].filter(Boolean).join(' · ')"
-                :aria-label="[row.name, row.version, row.summary].filter(Boolean).join(' · ')"
+                :title="[row.name, row.version, row.summary].filter(Boolean).join(' / ')"
+                :aria-label="[row.name, row.version, row.summary].filter(Boolean).join(' / ')"
                 @click="openVendor(row.vendor)"
               >
                 <span class="tile-brand">
@@ -81,7 +81,14 @@
                 <span class="tile-version">{{ shortVersion(row.version) }}</span>
               </component>
             </div>
-            <p v-else class="source-empty">{{ t('about.sources.' + group.emptyMessage) }}</p>
+            <div v-else class="source-empty">
+              <p class="source-empty__title" :class="{ 'is-emphasized': group.emptyDetail }">
+                {{ t('about.sources.' + group.emptyMessage) }}
+              </p>
+              <p v-if="group.emptyDetail" class="source-empty__detail">
+                {{ t('about.sources.' + group.emptyDetail) }}
+              </p>
+            </div>
           </template>
           <template v-else>
             <ul v-if="details[group.key].length" class="detail-list">
@@ -334,6 +341,9 @@ button.component-tile:focus-visible { outline: 2px solid var(--td-brand-color); 
 .is-warning .tile-ratio small { color: inherit; }
 .tile-version { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; line-height: 13px; color: #607389; }
 .source-empty { margin: 0; font-size: 12px; line-height: 18px; color: #63768a; }
+.source-empty__title { margin: 0; }
+.source-empty__title.is-emphasized { color: #34485c; font-weight: 500; }
+.source-empty__detail { margin: 4px 0 0; font-size: 11px; line-height: 16px; color: #63768a; }
 .detail-list { padding: 0; margin: 0; list-style: none; }
 .detail-list li { display: grid; justify-items: start; gap: 4px; }
 .detail-list li + li { border-top: 1px solid #e8edf2; margin-top: 12px; padding-top: 12px; }

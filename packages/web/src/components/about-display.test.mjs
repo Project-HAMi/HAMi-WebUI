@@ -279,6 +279,7 @@ test('every state, notice and edge has copy in both languages', () => {
     ...['missing', 'unavailable', 'mixed', 'unsupported', 'development'].map((notice) => `about.notice.${notice}`),
     ...['mismatch', 'metricsWithoutUp', 'indeterminate'].map((notice) => `about.scopeNotice.${notice}`),
     'about.sources.skippedShared',
+    'about.sources.skippedSharedHint',
     ...['seconds', 'minutes', 'hours', 'days'].map((unit) => `about.age.${unit}`),
     ...['resources', 'metrics', 'scheduling', 'registration', 'usage'].map((edge) => `about.topology.${edge}`),
     ...['scheduler', 'devicePlugin'].map((name) => `about.component.${name}`),

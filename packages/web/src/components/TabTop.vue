@@ -52,14 +52,10 @@
                   {{ item.name }}
                 </span>
               </slot>
-              <t-tooltip v-if="item.note" :content="item.note">
-                <span class="tab-top-value">{{ item.valueDisplay }}</span>
-              </t-tooltip>
-              <span v-else class="tab-top-value">
+              <span class="tab-top-value">
                 {{ item.valueDisplay }}
               </span>
             </div>
-            <span v-if="item.note" class="tab-top-sr-only">{{ item.note }}</span>
             <t-progress
               theme="line"
               :percentage="item.percentage"
@@ -87,7 +83,6 @@ import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
 import { formatRankingValue } from './tab-top-state.mjs';
-import { isLowerBound, isNothingCounted, lowerBoundMessage, nothingCountedMessage } from '../metrics/uncounted.mjs';
 
 const props = defineProps({
   title: String,
@@ -152,18 +147,12 @@ const displayItems = computed(() => {
   return data
     .slice()
     .sort((a, b) => Number(b.value) - Number(a.value))
-    .map((item, index) => {
-      const uncounted = config?.uncounted === null ? null : config?.uncounted?.[item.name] || 0;
-      const nothingCounted = isNothingCounted(item.value, uncounted);
-      const lowerBound = isLowerBound(uncounted);
-      return {
-        ...item,
-        index: index + 1,
-        percentage: getPercentage(item.value),
-        valueDisplay: nothingCounted ? '--' : `${lowerBound ? '≥' : ''}${formatRankingValue(item.value, unit)}`,
-        note: nothingCounted ? nothingCountedMessage(t, uncounted) : lowerBound ? lowerBoundMessage(t, uncounted) : '',
-      };
-    });
+    .map((item, index) => ({
+      ...item,
+      index: index + 1,
+      percentage: getPercentage(item.value),
+      valueDisplay: formatRankingValue(item.value, unit),
+    }));
 });
 
 const activeStatus = computed(
