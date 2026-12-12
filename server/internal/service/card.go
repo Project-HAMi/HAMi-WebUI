@@ -44,12 +44,28 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 		return nil, err
 	}
 
-	// Fetch the container list once. StatisticsByDeviceId re-lists all containers
-	// on every call, so calling it per device turned this into an O(devices)
-	// re-scan; at large scale (100+ cards) that alone was seconds of work.
-	var reservations map[biz.DeviceReservationKey]biz.DeviceReservation
+	var (
+		fallbackReservations map[biz.DeviceReservationKey]biz.DeviceReservation
+		fallbackLoaded       bool
+	)
+	loadFallback := func() (map[biz.DeviceReservationKey]biz.DeviceReservation, error) {
+		if fallbackLoaded {
+			return fallbackReservations, nil
+		}
+		containers, err := s.pod.ListAllContainers(ctx)
+		if err != nil {
+			return nil, err
+		}
+		fallbackReservations = biz.AggregateDeviceReservations(containers)
+		fallbackLoaded = true
+		return fallbackReservations, nil
+	}
+
 	var scoped *biz.NodeHolders
 	var unreadable map[string]bool
+	var byNode map[string]*biz.NodeHolders
+	var unreadableByNode map[string]map[string]bool
+	var failedNodes map[string]bool
 	if filters.NodeUid != "" {
 		if filters.NodeName == "" {
 			return nil, kratoserrors.BadRequest("INVALID_ARGUMENT", "Node allocation requires nodeName and nodeUid")
@@ -61,11 +77,9 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 		unreadable = holders.UnreadableDeviceIDs(deviceInfos, filters.NodeName, filters.NodeUid)
 		scoped = &holders
 	} else {
-		containers, err := s.pod.ListAllContainers(ctx)
-		if err != nil {
-			return nil, err
-		}
-		reservations = biz.AggregateDeviceReservations(containers)
+		byNode = make(map[string]*biz.NodeHolders)
+		unreadableByNode = make(map[string]map[string]bool)
+		failedNodes = make(map[string]bool)
 	}
 
 	var res = &pb.GPUsReply{List: []*pb.GPUReply{}}
@@ -94,7 +108,7 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 		gpu.NodeName = device.NodeName
 		gpu.Type = device.Type
 		gpu.VgpuTotal = device.Count
-		gpu.CoreTotal = biz.PhysicalCoreBaselinePerDevice
+		gpu.CoreTotal = device.EffectiveCoreTotal()
 		gpu.MemoryTotal = device.Devmem
 		gpu.NodeUid = device.NodeUid
 		gpu.Health = device.Health
@@ -115,7 +129,44 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 			if reservation.HasInit {
 				gpu.HasInitReservation = &reservation.HasInit
 			}
+		} else if device.NodeName != "" && device.NodeUid != "" {
+			holders, loaded := byNode[device.NodeUid]
+			if !loaded && !failedNodes[device.NodeUid] {
+				if h, hErr := s.pod.NodeHolders(ctx, device.NodeName, device.NodeUid); hErr == nil {
+					holders = &h
+					byNode[device.NodeUid] = holders
+					unreadableByNode[device.NodeUid] = holders.UnreadableDeviceIDs(deviceInfos, device.NodeName, device.NodeUid)
+				} else {
+					failedNodes[device.NodeUid] = true
+				}
+			}
+			if holders != nil {
+				reservation := holders.Reservations[device.AliasId]
+				gpu.VgpuUsed, gpu.CoreUsed, gpu.MemoryUsed = reservation.Slots, reservation.Cores, reservation.MemoryMiB
+				coreKnown = !reservation.CoreUnknown
+				if reservation.HasInit {
+					gpu.HasInitReservation = &reservation.HasInit
+				}
+				if holders.UncertainDeviceIDs[device.AliasId] || unreadableByNode[device.NodeUid][device.Id] {
+					complete := false
+					gpu.NodeAllocationComplete = &complete
+				}
+			} else {
+				reservations, err := loadFallback()
+				if err != nil {
+					return nil, err
+				}
+				reservation := reservations[biz.DeviceReservationKey{NodeUID: device.NodeUid, DeviceID: device.AliasId}]
+				gpu.VgpuUsed, gpu.CoreUsed, gpu.MemoryUsed = reservation.Slots, reservation.Cores, reservation.MemoryMiB
+				coreKnown = !reservation.CoreUnknown
+				complete := false
+				gpu.NodeAllocationComplete = &complete
+			}
 		} else {
+			reservations, err := loadFallback()
+			if err != nil {
+				return nil, err
+			}
 			reservation := reservations[biz.DeviceReservationKey{NodeUID: device.NodeUid, DeviceID: device.AliasId}]
 			gpu.VgpuUsed, gpu.CoreUsed, gpu.MemoryUsed = reservation.Slots, reservation.Cores, reservation.MemoryMiB
 			coreKnown = !reservation.CoreUnknown
@@ -219,7 +270,7 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 		NodeName:               device.NodeName,
 		Type:                   device.Type,
 		VgpuTotal:              device.Count,
-		CoreTotal:              biz.PhysicalCoreBaselinePerDevice,
+		CoreTotal:              device.EffectiveCoreTotal(),
 		MemoryTotal:            device.Devmem,
 		NodeUid:                device.NodeUid,
 		Health:                 device.Health,

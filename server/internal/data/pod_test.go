@@ -665,6 +665,34 @@ func TestSameUIDUpdateClearsCacheOnAnnotationWithdrawal(t *testing.T) {
 	}
 }
 
+func TestNvidiaZeroCoreUnlimitedMarksCardCoreUnknownWhilePreservingContainerZero(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "unlimited", UID: "pod-u", Annotations: map[string]string{
+			util.AssignedNodeAnnotations:     "node-1",
+			"hami.io/vgpu-devices-allocated": "GPU-a,NVIDIA,4096,0:",
+		}},
+		Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "worker"}}},
+	}
+	slots := bizPodDevices(nvidia.ReadAllocations(pod, map[string]string{"GPU-a": nvidia.ModeHamiCore}), mustDecodePodDevices(t, pod))[biz.NvidiaGPUDevice]
+	dev := slots[0][0]
+	if dev.Usedcores != 0 || dev.CoreAllocationUnknown || dev.Shape != biz.SplitShapeSoft || !dev.ComputeUnlimited {
+		t.Fatalf("unexpected container device: %+v", dev)
+	}
+	reservations := biz.AggregateDeviceReservations([]*biz.Container{{NodeUID: "uid-1", ContainerDevices: slots[0]}})
+	res := reservations[biz.DeviceReservationKey{NodeUID: "uid-1", DeviceID: "GPU-a"}]
+	if res.Slots != 1 || res.MemoryMiB != 4096 || res.Cores != 0 || !res.CoreUnknown || res.CoreUnknownCount != 1 {
+		t.Fatalf("unexpected device reservation: %+v", res)
+	}
+
+	// Unread node registration with only a Pod vgpu-mode hint must not claim confirmed unlimited.
+	podWithHint := pod.DeepCopy()
+	podWithHint.Annotations[nvidia.VGPUModeAnnotation] = nvidia.ModeHamiCore
+	unconfirmed := bizPodDevices(nvidia.ReadAllocations(podWithHint, nil), mustDecodePodDevices(t, podWithHint))[biz.NvidiaGPUDevice][0][0]
+	if unconfirmed.ComputeUnlimited {
+		t.Fatalf("expected unread registration to keep ComputeUnlimited=false, got %+v", unconfirmed)
+	}
+}
+
 func mustDecodePodDevices(t *testing.T, pod *corev1.Pod) util.PodDevices {
 	t.Helper()
 	decoded, failures := util.DecodePodDevices(pod, log.NewHelper(log.NewStdLogger(io.Discard)))

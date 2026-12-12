@@ -2,6 +2,7 @@ package providerfacts
 
 import (
 	"io"
+	"math/big"
 	"testing"
 	"time"
 
@@ -119,8 +120,10 @@ func TestAscendPhysicalIdentityAndAIcoreUnitsAreIndependent(t *testing.T) {
 			}
 			n.Annotations["hami-vnpu-core"] = "false"
 			c.Ascend[word] = devicecatalog.AscendModel{CommonWord: word, AICore: 3}
-			if vendorBuild(n, c, podfacts.Inventory{}, "Ascend").Devices[0].ComputeCapacityShare.Value != nil {
-				t.Fatal("inexact fraction rounded into known value")
+			repeating := vendorBuild(n, c, podfacts.Inventory{}, "Ascend").Devices[0].ComputeCapacityShare
+			rat, ok := repeating.Rat()
+			if !ok || rat.Cmp(big.NewRat(20, 3)) != 0 {
+				t.Fatalf("repeating rational capacity = (%v, %v), want exact 20/3", rat, ok)
 			}
 		})
 	}
@@ -129,8 +132,13 @@ func TestVendorMissingFieldsPreserveIdentityAndUnknown(t *testing.T) {
 	n := testNode()
 	n.Annotations = map[string]string{metax.MetaxSDeviceAnno: `[{"uuid":"uuid","model":"C500"}]`}
 	d := vendorBuild(n, testCatalog(), podfacts.Inventory{}, "Metax").Devices[0]
-	if d.SlotsCapacity.Value != nil || d.MemoryCapacityBytes.Value != nil || d.ComputeCapacityShare.Value != nil || d.Healthy != nil {
-		t.Fatal("omitted fields became known zero/false")
+	if d.SlotsCapacity.Value != nil || d.MemoryCapacityBytes.Value != nil || d.ComputeCapacityShare.Value != nil || d.Healthy == nil || *d.Healthy {
+		t.Fatalf("omitted MetaX fields should keep numerics unknown and omitempty healthy=false: %+v", d)
+	}
+	n.Annotations = map[string]string{metax.MetaxSDeviceAnno: `[{"uuid":"uuid","model":"C500","healthy":null}]`}
+	d = vendorBuild(n, testCatalog(), podfacts.Inventory{}, "Metax").Devices[0]
+	if d.Healthy != nil || d.States["health"].State != resourceview.Unknown {
+		t.Fatalf("explicit null MetaX healthy must stay unknown: %+v", d)
 	}
 	n.Annotations = map[string]string{"hami.io/node-register-Ascend910B3": `[{"id":"same","type":"Ascend910B3"}]`, "hami.io/node-register-Ascend910B4": `[{"id":"same","type":"Ascend910B4"}]`}
 	s := vendorBuild(n, testCatalog(), podfacts.Inventory{}, "Ascend")

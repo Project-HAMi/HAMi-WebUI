@@ -39,7 +39,7 @@ type AllocationSegment struct {
 // DecodeRegistrations parses both HAMi JSON array and colon/comma 7- or 9-field
 // node registration payloads while preserving per-field presence evidence.
 func DecodeRegistrations(raw string) ([]RegistrationRecord, error) {
-	rows, errs := extractRegistrationRows(raw)
+	rows, isJSON, errs := extractRegistrationRows(raw)
 	if rows == nil && len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
@@ -84,8 +84,20 @@ func DecodeRegistrations(raw string) ([]RegistrationRecord, error) {
 			record.Index = uint(idx)
 			record.Known["index"] = true
 		}
-		if health, err := strconv.ParseBool(row["health"]); err == nil {
-			record.Health = health
+		if rawHealth, present := row["health"]; present {
+			if isJSON {
+				if rawHealth == "true" || rawHealth == "false" {
+					record.Health = rawHealth == "true"
+					record.Known["health"] = true
+				}
+			} else if health, err := strconv.ParseBool(rawHealth); err == nil {
+				record.Health = health
+				record.Known["health"] = true
+			}
+		} else if isJSON {
+			// HAMi DeviceInfo.Health and MetaxSDeviceInfo.Healthy use omitempty,
+			// so Go's JSON encoder omits the key whenever health is false.
+			record.Health = false
 			record.Known["health"] = true
 		}
 		result = append(result, record)
@@ -93,13 +105,13 @@ func DecodeRegistrations(raw string) ([]RegistrationRecord, error) {
 	return result, errors.Join(errs...)
 }
 
-func extractRegistrationRows(raw string) ([]map[string]string, []error) {
+func extractRegistrationRows(raw string) ([]map[string]string, bool, []error) {
 	var rows []map[string]string
 	var errs []error
 	if strings.HasPrefix(strings.TrimSpace(raw), "[") {
 		var input []map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(raw), &input); err != nil {
-			return nil, []error{err}
+			return nil, true, []error{err}
 		}
 		for _, inputRow := range input {
 			row := map[string]string{}
@@ -116,10 +128,10 @@ func extractRegistrationRows(raw string) ([]map[string]string, []error) {
 			}
 			rows = append(rows, row)
 		}
-		return rows, nil
+		return rows, true, nil
 	}
 	if !strings.Contains(raw, ContainerDeviceSeparator) {
-		return nil, []error{fmt.Errorf("invalid registration framing")}
+		return nil, false, []error{fmt.Errorf("invalid registration framing")}
 	}
 	for _, encoded := range strings.Split(raw, ContainerDeviceSeparator) {
 		if encoded == "" {
@@ -145,7 +157,7 @@ func extractRegistrationRows(raw string) ([]map[string]string, []error) {
 		}
 		rows = append(rows, row)
 	}
-	return rows, errs
+	return rows, false, errs
 }
 
 // ParseAllocationSegment decodes one "id,type,memory,cores" allocation entry.

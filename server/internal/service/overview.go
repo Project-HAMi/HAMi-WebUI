@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"math"
+	"math/big"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -88,7 +89,7 @@ func (inv overviewInventory) compactInventory() *pb.InventoryReply {
 }
 
 type summaryAccumulator struct {
-	computeAllocatedSum, computeCapacitySum float64
+	computeAllocatedRat, computeCapacityRat *big.Rat
 	computeAllocCount                       int
 	memoryAllocatedSum, memoryCapacitySum   float64
 	memoryAllocCount                        int
@@ -106,10 +107,14 @@ func (a *summaryAccumulator) add(group resourceview.PhysicalGroup, sample resour
 	if totals, valid := group.Occupancy(); valid && len(group.Members) == 1 {
 		member := group.Members[0]
 		if totals.Compute.Unknown == 0 {
-			alloc := totals.Compute.Sum.AsApproximateFloat64()
-			if capVal, ok := member.ComputeCapacityShare.KnownValue(); ok && capVal > 0 && validFiniteNonNeg(alloc) {
-				a.computeAllocatedSum += alloc
-				a.computeCapacitySum += capVal
+			allocRat := totals.Compute.RatValue()
+			if capRat, ok := member.ComputeCapacityShare.Rat(); ok && capRat.Sign() > 0 && allocRat.Sign() >= 0 {
+				if a.computeAllocatedRat == nil {
+					a.computeAllocatedRat = new(big.Rat)
+					a.computeCapacityRat = new(big.Rat)
+				}
+				a.computeAllocatedRat.Add(a.computeAllocatedRat, allocRat)
+				a.computeCapacityRat.Add(a.computeCapacityRat, capRat)
 				a.computeAllocCount++
 			}
 		}
@@ -142,9 +147,11 @@ func (a *summaryAccumulator) build() *pb.InventoryResourceSummary {
 		return nil
 	}
 	out := &pb.InventoryResourceSummary{}
-	if a.computeAllocCount > 0 {
-		out.ComputeAllocatedRatio = proto.Float64(a.computeAllocatedSum)
-		out.ComputeCapacityRatio = proto.Float64(a.computeCapacitySum)
+	if a.computeAllocCount > 0 && a.computeAllocatedRat != nil && a.computeCapacityRat != nil {
+		allocVal, _ := a.computeAllocatedRat.Float64()
+		capVal, _ := a.computeCapacityRat.Float64()
+		out.ComputeAllocatedRatio = proto.Float64(allocVal)
+		out.ComputeCapacityRatio = proto.Float64(capVal)
 	}
 	if a.memoryAllocCount > 0 {
 		out.MemoryAllocatedBytes = proto.Float64(a.memoryAllocatedSum)

@@ -36,6 +36,10 @@ test('unconfigured, external, and unknown-core accelerators omit allocation rate
   assert.equal(computeAllocationPercent(unknownCores), undefined);
   assert.deepEqual(memoryAllocationPercent(unknownCores), { raw: 50, progress: 50 });
 
+  const incompleteNode = { nodeAllocationComplete: false, coreUsed: 0, coreTotal: 100, memoryUsed: 0, memoryTotal: 16384 };
+  assert.equal(computeAllocationPercent(incompleteNode), undefined);
+  assert.equal(memoryAllocationPercent(incompleteNode), undefined);
+
   const configuredIdle = { coreUsed: 0, coreTotal: 100, memoryUsed: 0, memoryTotal: 32768 };
   assert.deepEqual(computeAllocationPercent(configuredIdle), { raw: 0, progress: 0 });
   assert.deepEqual(memoryAllocationPercent(configuredIdle), { raw: 0, progress: 0 });

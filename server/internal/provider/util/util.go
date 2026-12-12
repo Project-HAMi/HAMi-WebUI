@@ -110,14 +110,6 @@ func DecodeNodeDevices(str string, log *log.Helper) ([]*DeviceInfo, error) {
 
 type deviceSegment = hamiwire.AllocationSegment
 
-// coresOrWholeCard keeps the current reading of a zero core request as the whole card.
-func coresOrWholeCard(cores int32) int32 {
-	if cores == 0 {
-		return 100
-	}
-	return cores
-}
-
 // decodeSegments reads one container's allocations; only empty segments are skipped.
 func decodeSegments(str string, build func(i int, seg deviceSegment) (ContainerDevice, error)) (ContainerDevices, error) {
 	parsed, err := hamiwire.DecodeContainerAllocations(str)
@@ -130,16 +122,16 @@ func decodeSegments(str string, build func(i int, seg deviceSegment) (ContainerD
 		if err != nil {
 			return ContainerDevices{}, err
 		}
-		dev.RecordedCores = seg.Cores
 		contdev = append(contdev, dev)
 	}
 	return contdev, nil
 }
 
-// DecodeContainerDevices decodes the container devices from a string.
+// DecodeContainerDevices decodes the container devices from a string, preserving
+// the raw core reservation (including 0) so each vendor and mode interprets it accurately.
 func DecodeContainerDevices(str, priority string) (ContainerDevices, error) {
 	return decodeSegments(str, func(i int, seg deviceSegment) (ContainerDevice, error) {
-		return ContainerDevice{Idx: i, UUID: seg.ID, Type: seg.DevType, Usedmem: seg.Mem, Usedcores: coresOrWholeCard(seg.Cores), Priority: priority}, nil
+		return ContainerDevice{Idx: i, UUID: seg.ID, Type: seg.DevType, Usedmem: seg.Mem, Usedcores: seg.Cores, Priority: priority}, nil
 	})
 }
 
@@ -157,15 +149,13 @@ func DecodeDCUContainerDevices(str, priority, nodeName string) (ContainerDevices
 		}
 		return ContainerDevice{
 			Idx: i, UUID: uuid, Type: seg.DevType,
-			Usedmem: seg.Mem, Usedcores: coresOrWholeCard(seg.Cores), Priority: priority,
+			Usedmem: seg.Mem, Usedcores: seg.Cores, Priority: priority,
 		}, nil
 	})
 }
 
 func DecodeMetaxContainerDevices(str string) (ContainerDevices, error) {
-	return decodeSegments(str, func(i int, seg deviceSegment) (ContainerDevice, error) {
-		return ContainerDevice{Idx: i, UUID: seg.ID, Type: seg.DevType, Usedmem: seg.Mem, Usedcores: coresOrWholeCard(seg.Cores)}, nil
-	})
+	return DecodeContainerDevices(str, "")
 }
 
 func getContainerPriority(ctr corev1.Container) string {

@@ -326,8 +326,8 @@ const baseColumns = computed(() => [
     key: 'card-compute-remaining-total',
     dataIndex: 'used',
     width: 220,
-    render: ({ coreTotal, coreUsed, coreUsedKnown, isExternal, unconfigured }) => {
-      if (isExternal || unconfigured || coreUsedKnown === false || !coreTotal) return <span>--</span>;
+    render: ({ coreTotal, coreUsed, coreUsedKnown, isExternal, unconfigured, nodeAllocationComplete }) => {
+      if (isExternal || unconfigured || nodeAllocationComplete === false || coreUsedKnown === false || !coreTotal) return <span>--</span>;
       const stats = getRemainingTotalText({ total: coreTotal, used: coreUsed, divisor: 100, digits: 2 });
       if (!stats) return <span>--</span>;
       return (
@@ -370,8 +370,8 @@ const baseColumns = computed(() => [
     key: 'card-memory-remaining-total',
     dataIndex: 'used',
     width: 220,
-    render: ({ memoryTotal, memoryUsed, isExternal, unconfigured }) => {
-      if (isExternal || unconfigured || !memoryTotal) return <span>--</span>;
+    render: ({ memoryTotal, memoryUsed, isExternal, unconfigured, nodeAllocationComplete }) => {
+      if (isExternal || unconfigured || nodeAllocationComplete === false || !memoryTotal) return <span>--</span>;
       const stats = getRemainingTotalText({
         total: Number(memoryTotal) / 1024,
         used: Number(memoryUsed) / 1024,

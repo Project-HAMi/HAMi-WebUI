@@ -1,6 +1,7 @@
 package podfacts
 
 import (
+	"math/big"
 	"sort"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -71,10 +72,13 @@ func EffectiveOccupancies(f *Facts) []Occupancy {
 		row := Occupancy{PodUID: f.Metadata.UID, Source: key.source, Node: key.node, NodeUID: key.nodeUID, Resource: key.resource, DeviceID: key.device, Quantities: map[string]Quantity{}, Complete: len(groups[key]) > 0}
 		for field := range groups[key] {
 			values := map[string]resource.Quantity{}
+			ratValues := map[string]*big.Rat{}
+			useRat := false
 			unit := ""
 			valid := key.nodeUID != "" && key.node != "" && key.device != "" && key.resource != ""
 			for _, c := range containers {
 				sum := resource.MustParse("0")
+				ratSum := new(big.Rat)
 				found := false
 				for _, set := range c.Allocations {
 					if set.Source.Source != key.source {
@@ -97,6 +101,14 @@ func EffectiveOccupancies(f *Facts) []Occupancy {
 							valid = false
 						}
 						unit = q.Unit
+						if q.Exact != nil {
+							useRat = true
+						}
+						if rVal, ok := q.Rat(); ok {
+							ratSum.Add(ratSum, rVal)
+						} else {
+							valid = false
+						}
 						sum.Add(*q.Value)
 					}
 				}
@@ -104,6 +116,7 @@ func EffectiveOccupancies(f *Facts) []Occupancy {
 					valid = false
 				}
 				values[c.Key.Name] = sum
+				ratValues[c.Key.Name] = ratSum
 			}
 			state := unknown(key.source, "pod")
 			if !valid {
@@ -113,8 +126,40 @@ func EffectiveOccupancies(f *Facts) []Occupancy {
 			}
 			// Running native sidecars accumulate in original init order. Each normal
 			// init overlaps preceding sidecars, then application containers overlap all.
-			sidecars, peak, apps := resource.MustParse("0"), resource.MustParse("0"), resource.MustParse("0")
 			init := []Container{}
+			if useRat {
+				sidecars, peak, apps := new(big.Rat), new(big.Rat), new(big.Rat)
+				for _, c := range containers {
+					switch c.Kind {
+					case Init, NativeSidecar:
+						init = append(init, c)
+					case Regular:
+						apps.Add(apps, ratValues[c.Key.Name])
+					}
+				}
+				sort.Slice(init, func(i, j int) bool { return init[i].Index < init[j].Index })
+				for _, c := range init {
+					q := ratValues[c.Key.Name]
+					if c.Kind == NativeSidecar {
+						sidecars.Add(sidecars, q)
+						if sidecars.Cmp(peak) > 0 {
+							peak.Set(sidecars)
+						}
+					} else {
+						phase := new(big.Rat).Add(sidecars, q)
+						if phase.Cmp(peak) > 0 {
+							peak.Set(phase)
+						}
+					}
+				}
+				apps.Add(apps, sidecars)
+				if apps.Cmp(peak) > 0 {
+					peak.Set(apps)
+				}
+				row.Quantities[field] = resourceview.NewRatQuantity(peak, unit, known(key.source, "pod"))
+				continue
+			}
+			sidecars, peak, apps := resource.MustParse("0"), resource.MustParse("0"), resource.MustParse("0")
 			for _, c := range containers {
 				switch c.Kind {
 				case Init, NativeSidecar:

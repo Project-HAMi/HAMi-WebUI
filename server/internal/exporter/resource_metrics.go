@@ -114,7 +114,7 @@ func (c *resourceMetricCollector) Collect(ch chan<- prometheus.Metric) {
 			emit("device_slots_allocated", totals.Slots.Sum.AsApproximateFloat64())
 		}
 		if totals.Compute.Unknown == 0 {
-			emit("device_compute_allocated_ratio", totals.Compute.Sum.AsApproximateFloat64())
+			emit("device_compute_allocated_ratio", totals.Compute.Float64())
 		}
 		if totals.Memory.Unknown == 0 {
 			emit("device_memory_allocated_bytes", totals.Memory.Sum.AsApproximateFloat64())

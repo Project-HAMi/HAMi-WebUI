@@ -1089,9 +1089,11 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			s.set(HamiContainerVcoreAllocationKnown, allocationKnown, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace, podUIDLabel)
 			if coreAllocationKnown {
 				s.set(HamiContainerVcoreAllocated, float64(core), device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace, podUIDLabel)
-				used, util, err := s.containerCoreMetrics(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, device.Id, device.NodeName, device.NodeUid, device.AliasId, core, observations)
+				used, hasUsed, util, err := s.containerCoreMetrics(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, device.Id, device.NodeName, device.NodeUid, device.AliasId, core, observations)
 				if err == nil {
-					s.set(HamiContainerCoreUsed, used, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
+					if hasUsed {
+						s.set(HamiContainerCoreUsed, used, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
+					}
 					s.set(HamiContainerCoreUtil, util, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
 				}
 			}
@@ -1346,14 +1348,14 @@ func (s *MetricsGenerator) containerCoreMetrics(
 	provider, namespace, pod, container, podUUID, deviceUUID, hostname, nodeUID, aliasID string,
 	allocatedCore int32,
 	observations resourceview.DeviceObservations,
-) (float64, float64, error) {
-	if allocatedCore <= 0 {
-		return 0, 0, errInvalidCoreCapacity
+) (float64, bool, float64, error) {
+	if allocatedCore < 0 || (allocatedCore == 0 && provider != biz.NvidiaGPUDevice) {
+		return 0, false, 0, errInvalidCoreCapacity
 	}
 
 	taskCoreUsed, err := s.taskCoreUsed(ctx, provider, namespace, pod, container, podUUID, deviceUUID, hostname)
 	if err != nil {
-		return 0, 0, err
+		return 0, false, 0, err
 	}
 
 	used := float64(0)
@@ -1362,12 +1364,15 @@ func (s *MetricsGenerator) containerCoreMetrics(
 	case biz.NvidiaGPUDevice, biz.HygonHCUDevice:
 		rawActivity := float64(taskCoreUsed)
 		if math.IsNaN(rawActivity) || math.IsInf(rawActivity, 0) {
-			return 0, 0, errNoMetricData
+			return 0, false, 0, errNoMetricData
 		}
 		activity := math.Max(0, math.Min(100, rawActivity))
-		used = roundToTwoDecimal(math.Min(100, activity*float64(allocatedCore)/100))
 		util = roundToOneDecimal(activity)
-		return used, util, nil
+		if allocatedCore == 0 {
+			return 0, false, util, nil
+		}
+		used = roundToTwoDecimal(math.Min(100, activity*float64(allocatedCore)/100))
+		return used, true, util, nil
 	case biz.CambriconGPUDevice:
 		used = float64(taskCoreUsed) / 100 * float64(allocatedCore)
 		util = float64(taskCoreUsed)
@@ -1394,9 +1399,9 @@ func (s *MetricsGenerator) containerCoreMetrics(
 		used = float64(cardCoreUtil) / 100 * float64(allocatedCore)
 		util = float64(cardCoreUtil)
 	} else if ctx.Err() != nil {
-		return 0, 0, ctx.Err()
+		return 0, false, 0, ctx.Err()
 	}
-	return used, util, nil
+	return used, true, util, nil
 }
 
 func (s *MetricsGenerator) taskMemoryUsed(ctx context.Context, provider, namespace, pod, container, podUUID, deviceUUID, hostname string) (float32, error) {

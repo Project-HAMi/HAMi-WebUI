@@ -47,12 +47,14 @@ func AgeObservation(observation DeviceObservation, now time.Time, maxAge time.Du
 		}
 		if field.State.ObservedAt == nil {
 			field.Value = nil
+			field.Exact = nil
 			field.State.State, field.State.Reason = Unknown, "sample_time_unknown"
 			continue
 		}
 		at := field.State.ObservedAt.AsTime()
 		if at.After(now) {
 			field.Value = nil
+			field.Exact = nil
 			field.State.State, field.State.Reason = Unknown, "sample_time_in_future"
 		} else if maxAge <= 0 || now.Sub(at) > maxAge {
 			field.State.State, field.State.Reason = Stale, "sample_expired"

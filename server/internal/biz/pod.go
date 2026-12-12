@@ -63,6 +63,7 @@ type PodInfo struct {
 
 type DeviceReservation struct {
 	Slots, Cores, MemoryMiB, CoreUnknownCount int32
+	CoreRat                                   *big.Rat
 	CoreUnknown, HasInit                      bool
 }
 
@@ -246,17 +247,10 @@ type DeviceReservationKey struct {
 }
 
 // AggregateDeviceReservations totals container allocations across all device
-// aliases in a single O(C) pass.
+// aliases in a single O(C) pass, retaining exact rational compute sums on each
+// entry before rounding.
 func AggregateDeviceReservations(containers []*Container) map[DeviceReservationKey]DeviceReservation {
-	res, _ := AggregateDeviceReservationsExact(containers)
-	return res
-}
-
-// AggregateDeviceReservationsExact totals container allocations across all device
-// aliases and returns per-device exact rational core totals alongside rounded Reservations.
-func AggregateDeviceReservationsExact(containers []*Container) (map[DeviceReservationKey]DeviceReservation, map[DeviceReservationKey]*big.Rat) {
 	res := make(map[DeviceReservationKey]DeviceReservation)
-	coreRats := make(map[DeviceReservationKey]*big.Rat)
 	for _, ctr := range containers {
 		if ctr == nil {
 			continue
@@ -269,26 +263,24 @@ func AggregateDeviceReservationsExact(containers []*Container) (map[DeviceReserv
 			entry := res[key]
 			entry.Slots++
 			entry.MemoryMiB += cd.Usedmem
-			if cd.CoreAllocationUnknown {
+			if cd.CoreAllocationUnknown || cd.ComputeUnlimited {
 				entry.CoreUnknown = true
 				entry.CoreUnknownCount++
 			}
-			res[key] = entry
-
-			rat := coreRats[key]
-			if rat == nil {
-				rat = new(big.Rat)
-				coreRats[key] = rat
+			if entry.CoreRat == nil {
+				entry.CoreRat = new(big.Rat)
 			}
-			rat.Add(rat, ExactDeviceCoreRat(cd))
+			entry.CoreRat.Add(entry.CoreRat, ExactDeviceCoreRat(cd))
+			res[key] = entry
 		}
 	}
-	for key, rat := range coreRats {
-		entry := res[key]
-		entry.Cores = RoundRatHalfUpInt32(rat)
-		res[key] = entry
+	for key, entry := range res {
+		if entry.CoreRat != nil {
+			entry.Cores = RoundRatHalfUpInt32(entry.CoreRat)
+			res[key] = entry
+		}
 	}
-	return res, coreRats
+	return res
 }
 
 // ContainersStatisticsInfo totals allocations for a registered device alias.
@@ -308,7 +300,7 @@ func ContainersStatisticsInfo(containers []*Container, deviceID string) (int32, 
 			vGPU = vGPU + 1
 			coreRat.Add(coreRat, ExactDeviceCoreRat(cd))
 			memory = memory + cd.Usedmem
-			if cd.CoreAllocationUnknown {
+			if cd.CoreAllocationUnknown || cd.ComputeUnlimited {
 				coreKnown = false
 			}
 		}

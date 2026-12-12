@@ -1217,12 +1217,12 @@ func TestNvidiaContainerCoreMetrics(t *testing.T) {
 			fake := &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: tt.raw}}}}}
 			generator := &MetricsGenerator{promQuerier: fake}
 
-			used, util, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", tt.allocated, nil)
+			used, hasUsed, util, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", tt.allocated, nil)
 			if err != nil {
 				t.Fatalf("containerCoreMetrics() error = %v", err)
 			}
-			if math.Abs(used-tt.wantUsed) > 0.001 || math.Abs(util-tt.wantUtil) > 0.001 {
-				t.Fatalf("containerCoreMetrics() = (%v, %v), want (%v, %v)", used, util, tt.wantUsed, tt.wantUtil)
+			if !hasUsed || math.Abs(used-tt.wantUsed) > 0.001 || math.Abs(util-tt.wantUtil) > 0.001 {
+				t.Fatalf("containerCoreMetrics() = (%v, %v, %v), want (%v, true, %v)", used, hasUsed, util, tt.wantUsed, tt.wantUtil)
 			}
 			if len(fake.queries) != 1 {
 				t.Fatalf("NVIDIA metrics made %d queries, want 1 (no device-level fallback)", len(fake.queries))
@@ -1249,7 +1249,7 @@ func TestNvidiaContainerCoreMetricsRejectsNonFiniteValues(t *testing.T) {
 			fake := &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: tt.raw}}}}}
 			generator := &MetricsGenerator{promQuerier: fake}
 
-			_, _, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", 50, nil)
+			_, _, _, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", 50, nil)
 			if !errors.Is(err, errNoMetricData) {
 				t.Fatalf("expected errNoMetricData, got %v", err)
 			}
@@ -1257,17 +1257,83 @@ func TestNvidiaContainerCoreMetricsRejectsNonFiniteValues(t *testing.T) {
 	}
 }
 
-func TestContainerCoreMetricsRejectsZeroAllocation(t *testing.T) {
-	fake := &fakeInstantQuerier{}
-	generator := &MetricsGenerator{promQuerier: fake}
+func TestContainerCoreMetricsZeroAndNegativeAllocation(t *testing.T) {
+	t.Run("nvidia zero core publishes measured activity without quota used", func(t *testing.T) {
+		fake := &fakeInstantQuerier{responses: []*testInstantResponse{instantValue(73)}}
+		generator := &MetricsGenerator{promQuerier: fake}
 
-	_, _, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", 0, nil)
-	if !errors.Is(err, errInvalidCoreCapacity) {
-		t.Fatalf("expected errInvalidCoreCapacity, got %v", err)
-	}
-	if len(fake.queries) != 0 {
-		t.Fatalf("invalid allocation should not query Prometheus, got %d queries", len(fake.queries))
-	}
+		used, hasUsed, util, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-Z", "node-1", "", "", 0, nil)
+		if err != nil {
+			t.Fatalf("containerCoreMetrics() error = %v", err)
+		}
+		if hasUsed || used != 0 || util != 73 {
+			t.Fatalf("containerCoreMetrics() = (used=%v, hasUsed=%v, util=%v), want (0, false, 73)", used, hasUsed, util)
+		}
+		if len(fake.queries) != 1 {
+			t.Fatalf("NVIDIA zero-core should query container activity once, got %d queries", len(fake.queries))
+		}
+	})
+
+	t.Run("nvidia negative allocation rejected without querying", func(t *testing.T) {
+		fake := &fakeInstantQuerier{}
+		generator := &MetricsGenerator{promQuerier: fake}
+
+		_, _, _, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", -1, nil)
+		if !errors.Is(err, errInvalidCoreCapacity) {
+			t.Fatalf("expected errInvalidCoreCapacity, got %v", err)
+		}
+		if len(fake.queries) != 0 {
+			t.Fatalf("invalid allocation should not query Prometheus, got %d queries", len(fake.queries))
+		}
+	})
+
+	t.Run("non-nvidia zero allocation rejected without querying", func(t *testing.T) {
+		for _, provider := range []string{biz.HygonHCUDevice, biz.HygonGPUDevice, biz.CambriconGPUDevice, metax.MetaxSGPUDevice} {
+			fake := &fakeInstantQuerier{}
+			generator := &MetricsGenerator{promQuerier: fake}
+
+			_, _, _, err := generator.containerCoreMetrics(context.Background(), provider, "research", "train", "worker", "pod-uid", "DEV-1", "node-1", "", "", 0, nil)
+			if !errors.Is(err, errInvalidCoreCapacity) {
+				t.Fatalf("%s expected errInvalidCoreCapacity, got %v", provider, err)
+			}
+			if len(fake.queries) != 0 {
+				t.Fatalf("%s invalid allocation should not query Prometheus, got %d queries", provider, len(fake.queries))
+			}
+		}
+	})
+
+	t.Run("GenerateContainerMetrics publishes NVIDIA zero-core activity and omits core used", func(t *testing.T) {
+		logger := log.NewStdLogger(io.Discard)
+		dev := &biz.DeviceInfo{
+			Id: "GPU-Z", AliasId: "GPU-Z", Type: "NVIDIA-T4", Provider: biz.NvidiaGPUDevice,
+			NodeName: "node-1", NodeUid: "uid-1", Devmem: 16384, Devcore: 100, Count: 4,
+		}
+		querier := &fakeInstantQuerier{responses: []*testInstantResponse{
+			instantValue(73),
+			instantValue(1024 * 1024 * 1024),
+		}}
+		generator := &MetricsGenerator{
+			nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{dev}}, logger),
+			podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
+				Name: "worker", PodName: "train", PodUID: "pod-uid", Namespace: "research",
+				NodeName: "node-1", NodeUID: "uid-1",
+				ContainerDevices: biz.ContainerDevices{{
+					UUID: "GPU-Z", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Usedmem: 4096, Usedcores: 0,
+				}},
+			}}}, logger),
+			promQuerier: querier,
+			log:         log.NewHelper(logger),
+		}
+		t.Cleanup(func() { deleteTrackedTestCells(generator) })
+		if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		labels := []string{"node-1", biz.NvidiaGPUDevice, "NVIDIA-T4", "GPU-Z", "train", "worker", "research"}
+		allocLabels := append(append([]string{}, labels...), "worker:pod-uid")
+		assertTrackedGaugeValue(t, generator, HamiContainerVcoreAllocated, allocLabels, 0)
+		assertTrackedGaugeValue(t, generator, HamiContainerCoreUtil, labels, 73)
+		assertGaugeTracked(t, generator, HamiContainerCoreUsed, labels, false)
+	})
 }
 
 func TestContainerCoreMetricsKeepsLegacyProviderConversions(t *testing.T) {
@@ -1311,12 +1377,12 @@ func TestContainerCoreMetricsKeepsLegacyProviderConversions(t *testing.T) {
 				observations = generator.DeviceObservations()
 			}
 
-			used, util, err := generator.containerCoreMetrics(context.Background(), tt.provider, "research", "train", "worker", "pod-uid", tt.deviceID, "node-1", "", tt.aliasID, tt.allocated, observations)
+			used, hasUsed, util, err := generator.containerCoreMetrics(context.Background(), tt.provider, "research", "train", "worker", "pod-uid", tt.deviceID, "node-1", "", tt.aliasID, tt.allocated, observations)
 			if err != nil {
 				t.Fatalf("containerCoreMetrics() error = %v", err)
 			}
-			if used != tt.wantUsed || util != tt.wantUtil {
-				t.Fatalf("containerCoreMetrics() = (%v, %v), want (%v, %v)", used, util, tt.wantUsed, tt.wantUtil)
+			if !hasUsed || used != tt.wantUsed || util != tt.wantUtil {
+				t.Fatalf("containerCoreMetrics() = (%v, %v, %v), want (%v, true, %v)", used, hasUsed, util, tt.wantUsed, tt.wantUtil)
 			}
 			if len(fake.queries) != tt.wantQueries {
 				t.Fatalf("legacy provider made %d queries, want %d", len(fake.queries), tt.wantQueries)

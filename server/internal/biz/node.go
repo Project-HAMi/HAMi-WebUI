@@ -45,20 +45,30 @@ type DeviceInfo struct {
 	AliasId        string
 	RegistrationID string
 	Count          int32
-	Devmem   int32
-	Devcore  int32
-	Type     string
-	Numa     int
-	Mode     string
-	Health   bool
-	NodeName string
-	NodeUid  string
-	Provider string
+	Devmem         int32
+	Devcore        int32
+	Type           string
+	Numa           int
+	Mode           string
+	Health         bool
+	NodeName       string
+	NodeUid        string
+	Provider       string
 	// MIG profiles the device supports, as its plugin registered them.
 	MigProfiles []MigProfile
 	Driver      string
 	// Registered but absent from HAMi's device configuration; HAMi will not use it.
 	Unconfigured bool
+}
+
+// EffectiveCoreTotal returns the device's registered schedulable compute
+// denominator (devcore, which scales with HAMi's deviceCoreScaling), falling
+// back to PhysicalCoreBaselinePerDevice only when devcore is not positive.
+func (d *DeviceInfo) EffectiveCoreTotal() int32 {
+	if d != nil && d.Devcore > 0 {
+		return d.Devcore
+	}
+	return PhysicalCoreBaselinePerDevice
 }
 
 type DeviceTotal struct {

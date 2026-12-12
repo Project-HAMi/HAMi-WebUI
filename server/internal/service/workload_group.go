@@ -970,7 +970,7 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) *pb.WorkloadClust
 	}
 	var (
 		memBytes        resource.Quantity
-		computeShare    resource.Quantity
+		computeShareRat = new(big.Rat)
 		memComplete     = true
 		computeComplete = true
 		configuredCards int
@@ -995,8 +995,8 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) *pb.WorkloadClust
 		} else {
 			memComplete = false
 		}
-		if v, ok := d.ComputeCapacityShare.KnownValue(); ok && v > 0 && validFiniteNonNeg(v) {
-			computeShare.Add(*d.ComputeCapacityShare.Value)
+		if r, ok := d.ComputeCapacityShare.Rat(); ok && r.Sign() > 0 {
+			computeShareRat.Add(computeShareRat, r)
 		} else {
 			computeComplete = false
 		}
@@ -1010,8 +1010,8 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) *pb.WorkloadClust
 			out.MemoryMib = mib
 		}
 	}
-	if computeComplete && computeShare.Sign() > 0 {
-		if cores := wholeInt32(computeShare, 100, 1); cores != nil && *cores > 0 {
+	if computeComplete && computeShareRat.Sign() > 0 {
+		if cores := wholeInt32Rat(computeShareRat, 100, 1); cores != nil && *cores > 0 {
 			out.ComputeCores = cores
 		}
 	}

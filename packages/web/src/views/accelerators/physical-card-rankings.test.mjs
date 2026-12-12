@@ -19,6 +19,14 @@ test('rank all eligible physical cards before taking five, keeping known zero an
   assert.deepEqual(ranks.memoryUsage.map(r => r.value), [25]);
   assert.deepEqual(physicalCardRankings([cards[6]]).computeAllocation, []);
   assert.equal(physicalCardRankings([cards[6]]).memoryAllocation[0].value, 25);
+
+  const incomplete = {
+    uuid: 'inc', physicalKey: 'inc', detailTo: null, nodeAllocationComplete: false,
+    coreUsed: 0, coreTotal: 100, memoryUsed: 0, memoryTotal: 16384, utilizationRatio: 0.4,
+  };
+  assert.deepEqual(physicalCardRankings([incomplete]).computeAllocation, []);
+  assert.deepEqual(physicalCardRankings([incomplete]).memoryAllocation, []);
+  assert.equal(physicalCardRankings([incomplete]).computeUsage[0].value, 40);
 });
 
 test('equal readings keep a stable order across nodes, preserving each detail target', () => {

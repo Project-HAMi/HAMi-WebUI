@@ -59,14 +59,12 @@ var (
 )
 
 type ContainerDevice struct {
-	// RecordedCores preserves an explicit zero before the legacy whole-card default.
-	RecordedCores int32
-	Idx           int
-	UUID          string
-	Type          string
-	Usedmem       int32
-	Usedcores     int32
-	Priority      string
+	Idx       int
+	UUID      string
+	Type      string
+	Usedmem   int32
+	Usedcores int32
+	Priority  string
 }
 
 type ContainerDeviceRequest struct {
@@ -104,14 +102,14 @@ type DeviceInfo struct {
 	AliasId        string
 	RegistrationID string
 	Index          uint
-	Count   int32
-	Devmem  int32
-	Devcore int32
-	Type    string
-	Numa    int
-	Mode    string
-	Health  bool
-	Driver  string
+	Count          int32
+	Devmem         int32
+	Devcore        int32
+	Type           string
+	Numa           int
+	Mode           string
+	Health         bool
+	Driver         string
 	// MIG profiles the device plugin registered, with the placements NVML allows.
 	MigProfiles []MigProfile
 	// Registered by a device plugin but absent from HAMi's device configuration.

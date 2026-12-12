@@ -20,11 +20,11 @@ export const getAllocationPercent = (used, total) => {
 };
 
 export const computeAllocationPercent = card =>
-  card.isExternal || card.unconfigured || card.coreUsedKnown === false
+  card.isExternal || card.unconfigured || card.nodeAllocationComplete === false || card.coreUsedKnown === false
     ? undefined : getAllocationPercent(card.coreUsed, card.coreTotal);
 
 export const memoryAllocationPercent = card =>
-  card.isExternal || card.unconfigured
+  card.isExternal || card.unconfigured || card.nodeAllocationComplete === false
     ? undefined : getAllocationPercent(card.memoryUsed, card.memoryTotal);
 
 export const getRemainingTotalText = ({ total, used, unit = '', divisor = 1, digits = 1 }) => {

@@ -112,6 +112,11 @@ func (a Allocations) Err() error {
 	return a.err
 }
 
+// RegisteredMode returns the node-registered mode for uuid, or "" when unread or absent.
+func (a Allocations) RegisteredMode(uuid string) string {
+	return a.deviceModes[uuid]
+}
+
 // Why an allocated GPU's mode cannot be told.
 const (
 	ReasonMigReservationInvalid  = "mig_reservation_invalid"

@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/big"
 	"testing"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
 
 	pb "vgpu/api/observability/v1"
+	apiv1 "vgpu/api/v1"
 	"vgpu/internal/resourceview"
 )
 
@@ -400,4 +403,84 @@ func TestOverviewServiceBoundedTransientRetry(t *testing.T) {
 			t.Fatalf("Snapshot calls = %d, want 1", src.calls)
 		}
 	})
+}
+
+func TestAscend910ARepeatingTemplateFractionsSumExactly(t *testing.T) {
+	node := testNode("ascend-910a-0", proto.Bool(true))
+	dev := testCard(node, "Ascend", "npu-910a-0", "npu-910a-0", "Ascend910A")
+	dev.Configured = proto.Bool(true)
+	dev.ComputeCapacityShare = resourceview.NewRatQuantity(big.NewRat(30, 30), "share", &pb.FieldState{State: resourceview.Known, Source: "node_registration", Scope: "device"})
+	dev.MemoryCapacityBytes = configuredQuantity("32Gi")
+	dev.AllocationCoverage = completeOverviewCov("occupancy", "shared_pod_informer", 4)
+
+	// Ascend 910A vir02 (2/30), vir04 (4/30), vir08 (8/30), vir16 (16/30) are all repeating decimals
+	// that sum to 30/30 = 1.000000 exactly.
+	slices := []struct {
+		podUID string
+		cores  int64
+		mem    string
+	}{
+		{"pod-vir02", 2, "2Gi"},
+		{"pod-vir04", 4, "4Gi"},
+		{"pod-vir08", 8, "8Gi"},
+		{"pod-vir16", 16, "16Gi"},
+	}
+	for _, s := range slices {
+		dev.EffectiveOccupancies = append(dev.EffectiveOccupancies, resourceview.EffectiveOccupancy{
+			Source:                "hami_annotation:Ascend910A",
+			PodUID:                types.UID(s.podUID),
+			Device:                dev.Identity,
+			SlotsAllocated:        configuredQuantity("1"),
+			ComputeAllocatedShare: resourceview.NewRatQuantity(big.NewRat(s.cores, 30), "share", &pb.FieldState{State: resourceview.Known, Source: "device_catalog", Scope: "container"}),
+			MemoryAllocatedBytes:  configuredQuantity(s.mem),
+			Complete:              true,
+		})
+	}
+	snap := resourceview.Snapshot{
+		At:             time.Unix(600, 0).UTC(),
+		NodeCoverage:   completeOverviewCov("node", "shared_node_informer", 1),
+		DeviceCoverage: completeOverviewCov("device", "shared_node_informer", 1),
+		Nodes:          []resourceview.Node{node},
+		Devices:        []resourceview.Device{dev},
+	}
+
+	overviewSvc := &OverviewService{source: &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{snap}}}
+	reply, err := overviewSvc.GetInventory(context.Background(), &pb.InventoryRequest{})
+	if err != nil {
+		t.Fatalf("GetInventory() error = %v", err)
+	}
+	if reply.Summary == nil || reply.Summary.ComputeAllocatedRatio == nil || reply.Summary.ComputeCapacityRatio == nil {
+		t.Fatalf("Summary missing Ascend 910A compute ratios: %+v", reply.Summary)
+	}
+	if got := reply.Summary.GetComputeAllocatedRatio(); got != 1.0 {
+		t.Fatalf("Overview ComputeAllocatedRatio = %v, want exact 1.0", got)
+	}
+	if got := reply.Summary.GetComputeCapacityRatio(); got != 1.0 {
+		t.Fatalf("Overview ComputeCapacityRatio = %v, want exact 1.0", got)
+	}
+
+	nodeSvc := &NodeService{source: &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{snap}}}
+	nodesReply, err := nodeSvc.GetAllNodes(context.Background(), &apiv1.GetAllNodesReq{UseResourceInventory: true})
+	if err != nil || len(nodesReply.List) != 1 {
+		t.Fatalf("GetAllNodes() = (%+v, %v)", nodesReply, err)
+	}
+	n := nodesReply.List[0]
+	if n.GetCoreUsed() != 100 || n.GetCoreTotal() != 100 || n.GetCoreAllocationPercent() != 100.0 {
+		t.Fatalf("Node 910A full sum = used:%v total:%v pct:%v, want 100/100/100.0", n.CoreUsed, n.CoreTotal, n.CoreAllocationPercent)
+	}
+
+	// Single vir02 (2/30) slice must stay known and report exact 200/30 = 6.666666...% on Node & Overview.
+	devSingle := dev
+	devSingle.EffectiveOccupancies = dev.EffectiveOccupancies[:1]
+	devSingle.AllocationCoverage = completeOverviewCov("occupancy", "shared_pod_informer", 1)
+	snapSingle := snap
+	snapSingle.Devices = []resourceview.Device{devSingle}
+	nodeSvcSingle := &NodeService{source: &sequenceSnapshotSource{snapshots: []resourceview.Snapshot{snapSingle}}}
+	singleReply, err := nodeSvcSingle.GetAllNodes(context.Background(), &apiv1.GetAllNodesReq{UseResourceInventory: true})
+	if err != nil || len(singleReply.List) != 1 {
+		t.Fatalf("GetAllNodes(single vir02) = (%+v, %v)", singleReply, err)
+	}
+	if pct := singleReply.List[0].GetCoreAllocationPercent(); math.Abs(pct-(200.0/30.0)) > 1e-12 {
+		t.Fatalf("Node single vir02 CoreAllocationPercent = %v, want %v", pct, 200.0/30.0)
+	}
 }

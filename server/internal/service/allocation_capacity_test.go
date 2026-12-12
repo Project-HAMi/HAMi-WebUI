@@ -12,7 +12,7 @@ import (
 	"vgpu/internal/biz"
 )
 
-func TestAllocationCapacityUsesDeterministicPhysicalCoreBaseline(t *testing.T) {
+func TestAllocationCapacityUsesDeviceDevcoreDenominator(t *testing.T) {
 	device1 := &biz.DeviceInfo{
 		Id:       "GPU-1",
 		AliasId:  "GPU-1",
@@ -51,13 +51,13 @@ func TestAllocationCapacityUsesDeterministicPhysicalCoreBaseline(t *testing.T) {
 	if len(nodes.List) != 1 {
 		t.Fatalf("GetAllNodes returned %d nodes, want 1", len(nodes.List))
 	}
-	assertCapacity(t, "node list", nodes.List[0].GetCoreTotal(), nodes.List[0].GetMemoryTotal(), 200, 98304)
+	assertCapacity(t, "node list", nodes.List[0].GetCoreTotal(), nodes.List[0].GetMemoryTotal(), 500, 98304)
 
 	node, err := nodeService.GetNode(context.Background(), &pb.GetNodeReq{Uid: "node-uid-a"})
 	if err != nil {
 		t.Fatalf("GetNode: %v", err)
 	}
-	assertCapacity(t, "node detail", node.GetCoreTotal(), node.GetMemoryTotal(), 200, 98304)
+	assertCapacity(t, "node detail", node.GetCoreTotal(), node.GetMemoryTotal(), 500, 98304)
 
 	cards, err := cardService.GetAllGPUs(
 		context.Background(),
@@ -69,14 +69,14 @@ func TestAllocationCapacityUsesDeterministicPhysicalCoreBaseline(t *testing.T) {
 	if len(cards.List) != 2 {
 		t.Fatalf("GetAllGPUs returned %d cards, want 2", len(cards.List))
 	}
-	assertCapacity(t, "first card list", cards.List[0].CoreTotal, cards.List[0].MemoryTotal, 100, 65536)
-	assertCapacity(t, "second card list", cards.List[1].CoreTotal, cards.List[1].MemoryTotal, 100, 32768)
+	assertCapacity(t, "first card list", cards.List[0].CoreTotal, cards.List[0].MemoryTotal, 200, 65536)
+	assertCapacity(t, "second card list", cards.List[1].CoreTotal, cards.List[1].MemoryTotal, 300, 32768)
 
 	card, err := cardService.GetGPU(context.Background(), &pb.GetGpuReq{Uid: "GPU-2"})
 	if err != nil {
 		t.Fatalf("GetGPU: %v", err)
 	}
-	assertCapacity(t, "card detail", card.CoreTotal, card.MemoryTotal, 100, 32768)
+	assertCapacity(t, "card detail", card.CoreTotal, card.MemoryTotal, 300, 32768)
 }
 
 func assertCapacity(t *testing.T, scope string, core, memory, wantCore, wantMemory int32) {
@@ -212,5 +212,60 @@ func TestGetGPUValidationNotFoundAndLargeScaleAggregation(t *testing.T) {
 	podRepo.err = errors.New("container store failed")
 	if _, err := cardService.GetGPU(context.Background(), &pb.GetGpuReq{Uid: "GPU-LARGE"}); err == nil {
 		t.Fatal("expected GetGPU to propagate ListAll error")
+	}
+}
+
+type initReservationPodRepo struct {
+	holders biz.NodeHolders
+}
+
+func (r *initReservationPodRepo) NodeHolders(_ context.Context, _, _ string) (biz.NodeHolders, error) {
+	return r.holders, nil
+}
+func (*initReservationPodRepo) ListAll(context.Context) ([]*biz.Container, error) { return nil, nil }
+func (*initReservationPodRepo) FindOne(context.Context, string, string) (*biz.Container, error) {
+	return nil, nil
+}
+
+func TestCardListIncludesInitContainerReservationsLikeCardDetail(t *testing.T) {
+	dev := &biz.DeviceInfo{
+		Id:       "GPU-INIT",
+		AliasId:  "GPU-INIT",
+		Count:    4,
+		Devmem:   16384,
+		Devcore:  200,
+		NodeName: "node-init",
+		NodeUid:  "uid-init",
+		Provider: biz.NvidiaGPUDevice,
+	}
+	nodeRepo := &capacityTestNodeRepo{
+		nodes:   []*biz.Node{{Name: "node-init", Uid: "uid-init", Devices: []*biz.DeviceInfo{dev}}},
+		devices: []*biz.DeviceInfo{dev},
+	}
+	podRepo := &initReservationPodRepo{
+		holders: biz.NodeHolders{
+			Reservations: map[string]biz.DeviceReservation{
+				"GPU-INIT": {Slots: 1, Cores: 50, MemoryMiB: 8192, HasInit: true},
+			},
+		},
+	}
+	cardService := NewCardService(
+		biz.NewNodeUsecase(nodeRepo, log.DefaultLogger),
+		biz.NewPodUseCase(podRepo, log.DefaultLogger),
+		nil,
+	)
+
+	list, err := cardService.GetAllGPUs(context.Background(), &pb.GetAllGpusReq{})
+	if err != nil || len(list.List) != 1 {
+		t.Fatalf("GetAllGPUs() = (%+v, %v), want 1 card", list, err)
+	}
+	detail, err := cardService.GetGPU(context.Background(), &pb.GetGpuReq{Uid: "GPU-INIT"})
+	if err != nil {
+		t.Fatalf("GetGPU() error = %v", err)
+	}
+	item := list.List[0]
+	if item.VgpuUsed != detail.VgpuUsed || item.CoreUsed != detail.CoreUsed || item.MemoryUsed != detail.MemoryUsed ||
+		item.CoreTotal != detail.CoreTotal || item.GetHasInitReservation() != detail.GetHasInitReservation() || !item.GetHasInitReservation() {
+		t.Fatalf("card list (%+v) diverged from card detail (%+v)", item, detail)
 	}
 }

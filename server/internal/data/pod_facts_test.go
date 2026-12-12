@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -279,7 +280,7 @@ func TestFactAdapterAscendModesAndExactShares(t *testing.T) {
 		{"ENPU stays unknown", "ENPU", "", "8", 3, 1, "", ""},
 		{"blank recorded is not whole", "template", "", "8", 3, 1, "", ""},
 		{"named exact fraction", "template", "vir", "8", 32, 1, "template", "3.125"},
-		{"named repeating fraction", "template", "vir", "8", 3, 1, "template", ""},
+		{"named repeating fraction", "template", "vir", "8", 3, 1, "template", "100/3"},
 		{"whole capacity", "template", "", "64", 32, 1, "whole", "100"},
 		{"soft percentage", "hami-core", "", "8", 32, 1, "soft", "10"},
 	} {
@@ -302,6 +303,12 @@ func TestFactAdapterAscendModesAndExactShares(t *testing.T) {
 			if tc.wantCompute == "" {
 				if q.Value != nil || q.State.State != resourceview.Unknown {
 					t.Fatalf("unknown became a number: %+v", q)
+				}
+			} else if strings.Contains(tc.wantCompute, "/") {
+				wantRat, _ := new(big.Rat).SetString(tc.wantCompute)
+				gotRat, ok := q.Rat()
+				if !ok || gotRat.Cmp(wantRat) != 0 {
+					t.Fatalf("compute rat=(%v, %v) want=%s", gotRat, ok, tc.wantCompute)
 				}
 			} else if q.Value == nil || q.Value.Cmp(resource.MustParse(tc.wantCompute)) != 0 {
 				t.Fatalf("compute=%+v want=%s", q, tc.wantCompute)
