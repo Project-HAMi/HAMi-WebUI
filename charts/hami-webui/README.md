@@ -135,7 +135,7 @@ The command removes all the Kubernetes components associated with the chart and 
 | kube-prometheus-stack.prometheus.prometheusSpec.serviceMonitorSelector.matchLabels.jobRelease | string | `"hami-webui-prometheus"`                                                          |  |
 | kube-prometheus-stack.prometheusOperator.enabled | bool | `false`                                                                            |  |
 | metricsExporter.interval | string | `"30s"` | Interval between background metric refreshes. |
-| metricsExporter.timeout | string | `"60s"` | Hard timeout for one background metric refresh. |
+| metricsExporter.timeout | string | `"60s"` | Per-phase timeout for resource-snapshot refresh and metrics generation in each background cycle. |
 | nameOverride | string | `""`                                                                               |  |
 | namespaceOverride | string | `""`                                                                               |  |
 | nodeSelector | object | `{}`                                                                               |  |

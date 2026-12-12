@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-kratos/kratos/v2/log"
 	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 
@@ -41,33 +40,13 @@ func (q *telemetryTestQuerier) Range(_ context.Context, expr prom.Expr, _ promv1
 	return prom.Result{Value: model.Matrix{}}, nil
 }
 
-func TestTelemetryServiceGetTrendsEnforcesContainerExpectedAllocation(t *testing.T) {
+func TestTelemetryServiceGetTrendsValidatesHistoricalDeviceSetPerTimestamp(t *testing.T) {
 	querier := &telemetryTestQuerier{}
-	containers := NewContainerService(
-		biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger),
-		biz.NewPodUseCase(&telemetryTestPodRepo{
-			containerTestPodRepo: containerTestPodRepo{
-				containers: []*biz.Container{
-					{
-						Name:      "worker",
-						PodName:   "trainer-0",
-						PodUID:    "pod-shared",
-						Namespace: "ml",
-						ContainerDevices: biz.ContainerDevices{
-							{UUID: "gpu-0"},
-							{UUID: "gpu-0"},
-						},
-					},
-				},
-			},
-		}, log.DefaultLogger),
-	)
 	svc := &TelemetryService{
-		reader:     telemetry.NewHistoricalObservationReaderWithQuerier(querier),
-		containers: containers,
+		reader: telemetry.NewHistoricalObservationReaderWithQuerier(querier),
 	}
 
-	if _, err := svc.GetTrends(context.Background(), &obsv1.TrendsRequest{
+	reply, err := svc.GetTrends(context.Background(), &obsv1.TrendsRequest{
 		Scope:     "container",
 		Namespace: "ml",
 		Pod:       "trainer-0",
@@ -75,32 +54,23 @@ func TestTelemetryServiceGetTrendsEnforcesContainerExpectedAllocation(t *testing
 		PodUid:    "pod-shared",
 		Start:     "2026-01-01T10:00:00Z",
 		End:       "2026-01-01T11:00:00Z",
-	}); err != nil {
-		t.Fatalf("GetTrends(live shared container) error = %v", err)
+	})
+	if err != nil {
+		t.Fatalf("GetTrends(container) error = %v", err)
 	}
-	if len(querier.queries) != 2 {
-		t.Fatalf("live shared container queries = %d, want 2", len(querier.queries))
+	if len(reply.GetSeries()) != 6 || len(querier.queries) != 6 {
+		t.Fatalf("container trend series/queries = (%d, %d), want (6, 6)", len(reply.GetSeries()), len(querier.queries))
 	}
-	for _, query := range querier.queries {
-		if !strings.Contains(query, ") == (1))") || !strings.Contains(query, ") == (2))") {
-			t.Fatalf("shared device container should enforce unique device count 1 and vGPU sum 2: %s", query)
+	if !strings.Contains(querier.queries[0], "hami_webui_container_compute_quota_ratio") ||
+		!strings.Contains(querier.queries[0], "hami_webui_container_compute_activity_ratio") {
+		t.Fatalf("quota utilization query missing schema-2 metrics: %s", querier.queries[0])
+	}
+	if strings.Contains(querier.queries[0], "hami_container_core_util") {
+		t.Fatalf("quota utilization query must not fall back to legacy core_util: %s", querier.queries[0])
+	}
+	for i, q := range querier.queries {
+		if !strings.Contains(q, "== (count(") {
+			t.Fatalf("query[%d] missing per-timestamp device-set count guard: %s", i, q)
 		}
-	}
-
-	// Historical/unmatched containers fall back to device-set matching cleanly.
-	querier.queries = nil
-	if _, err := svc.GetTrends(context.Background(), &obsv1.TrendsRequest{
-		Scope:     "container",
-		Namespace: "ml",
-		Pod:       "trainer-0",
-		Container: "worker",
-		PodUid:    "pod-historical",
-		Start:     "2026-01-01T10:00:00Z",
-		End:       "2026-01-01T11:00:00Z",
-	}); err != nil {
-		t.Fatalf("GetTrends(historical container) error = %v", err)
-	}
-	if len(querier.queries) != 2 || !strings.Contains(querier.queries[0], "== (count(") {
-		t.Fatalf("historical fallback queries = %v, want count == count guard", querier.queries)
 	}
 }

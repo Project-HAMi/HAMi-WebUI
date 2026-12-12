@@ -58,39 +58,32 @@ const (
 	CmpLte CmpOp = "<="
 )
 
-// VectorMatch specifies optional on()/ignoring() and group_right modifiers on
-// binary PromQL expressions.
+type vectorMatchKind uint8
+
+const (
+	vectorMatchNone vectorMatchKind = iota
+	vectorMatchOn
+	vectorMatchIgnoring
+)
+
+// VectorMatch specifies optional on()/ignoring() modifiers on binary PromQL expressions.
 type VectorMatch struct {
-	hasOn         bool
-	hasIgnoring   bool
-	labels        []string
-	hasGroupRight bool
-	groupLabels   []string
+	kind   vectorMatchKind
+	labels []string
 }
 
 // On constructs an on(<labels...>) vector-matching modifier (empty labels yields "on ()").
 func On(labels ...string) VectorMatch {
-	return VectorMatch{hasOn: true, labels: slices.Clone(labels)}
+	return VectorMatch{kind: vectorMatchOn, labels: slices.Clone(labels)}
 }
 
 // Ignoring constructs an ignoring(<labels...>) vector-matching modifier.
 func Ignoring(labels ...string) VectorMatch {
-	return VectorMatch{hasIgnoring: true, labels: slices.Clone(labels)}
-}
-
-// OnGroupRight constructs an on(<on...>) group_right(<extra...>) modifier.
-func OnGroupRight(on []string, extra ...string) VectorMatch {
-	return VectorMatch{hasOn: true, labels: slices.Clone(on), hasGroupRight: true, groupLabels: slices.Clone(extra)}
+	return VectorMatch{kind: vectorMatchIgnoring, labels: slices.Clone(labels)}
 }
 
 func (m VectorMatch) render() (string, error) {
-	if m.hasOn && m.hasIgnoring {
-		return "", errors.New("vector matching cannot combine on and ignoring")
-	}
-	if !m.hasOn && !m.hasIgnoring {
-		if m.hasGroupRight {
-			return "", errors.New("group modifier requires on or ignoring")
-		}
+	if m.kind == vectorMatchNone {
 		return "", nil
 	}
 	for _, label := range m.labels {
@@ -98,24 +91,17 @@ func (m VectorMatch) render() (string, error) {
 			return "", fmt.Errorf("invalid vector matching label %q", label)
 		}
 	}
-	for _, label := range m.groupLabels {
-		if !isValidLabelName(label) {
-			return "", fmt.Errorf("invalid group matching label %q", label)
-		}
-	}
 	var b strings.Builder
-	if m.hasOn {
+	switch m.kind {
+	case vectorMatchOn:
 		b.WriteString("on (")
-	} else {
+	case vectorMatchIgnoring:
 		b.WriteString("ignoring (")
+	default:
+		return "", fmt.Errorf("invalid vector matching modifier %d", m.kind)
 	}
 	b.WriteString(strings.Join(m.labels, ", "))
 	b.WriteByte(')')
-	if m.hasGroupRight {
-		b.WriteString(" group_right (")
-		b.WriteString(strings.Join(m.groupLabels, ", "))
-		b.WriteByte(')')
-	}
 	return b.String(), nil
 }
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -963,7 +962,22 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 		return s.recordFatalError(fmt.Errorf("list containers: %w", err))
 	}
 
-	observations := s.DeviceObservations()
+	var now time.Time
+	cycleNow := func() time.Time {
+		if now.IsZero() {
+			now = s.clockNow()
+		}
+		return now
+	}
+	nodeUIDByName := make(map[string]string, len(deviceInfos))
+	for _, device := range deviceInfos {
+		if device.NodeName != "" && device.NodeUid != "" {
+			nodeUIDByName[device.NodeName] = device.NodeUid
+		}
+	}
+	matched := make([][]bool, len(containers))
+	matchedNodeName := make([]string, len(containers))
+	matchedNodeUID := make([]string, len(containers))
 	for _, device := range deviceInfos {
 		if err := ctx.Err(); err != nil {
 			return s.recordFatalError(err)
@@ -971,7 +985,7 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 		if device.AliasId == "" {
 			continue
 		}
-		for _, c := range containers {
+		for ci, c := range containers {
 			if err := ctx.Err(); err != nil {
 				return s.recordFatalError(err)
 			}
@@ -991,10 +1005,15 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			var memory int32 = 0
 			var provider string = ""
 			coreAllocationKnown := true
-			for _, cd := range c.ContainerDevices {
+			isMig := device.Mode == "mig"
+			for di, cd := range c.ContainerDevices {
 				if cd.UUID != device.AliasId && (device.Provider != biz.HygonHCUDevice || device.RegistrationID == "" || cd.UUID != device.RegistrationID) {
 					continue
 				}
+				if matched[ci] == nil {
+					matched[ci] = make([]bool, len(c.ContainerDevices))
+				}
+				matched[ci][di] = true
 				vGPU = vGPU + 1
 				core = core + cd.Usedcores
 				memory = memory + cd.Usedmem
@@ -1005,6 +1024,17 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 				if cd.CoreAllocationUnknown {
 					coreAllocationKnown = false
 				}
+				if cd.Shape == biz.SplitShapeMig {
+					isMig = true
+				}
+			}
+			if vGPU > 0 {
+				if matchedNodeName[ci] == "" && device.NodeName != "" {
+					matchedNodeName[ci] = device.NodeName
+				}
+				if matchedNodeUID[ci] == "" && device.NodeUid != "" {
+					matchedNodeUID[ci] = device.NodeUid
+				}
 			}
 			if provider == "" || provider == metax.MetaxGPUDevice {
 				continue
@@ -1012,6 +1042,8 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			podUIDLabel := fmt.Sprintf("%s:%s", c.Name, c.PodUID)
 			s.set(HamiContainerVgpuAllocated, float64(vGPU), device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace, podUIDLabel)
 			s.set(HamiContainerVmemoryAllocated, float64(memory), device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace, podUIDLabel)
+			canonicalDeviceID := containerCanonicalDeviceID(provider, device.NodeName, device.Id)
+			s.set(HamiWebUIContainerAllocatedSlots, float64(vGPU), device.NodeUid, provider, canonicalDeviceID, c.PodUID, c.Name, device.NodeName, c.Namespace, c.PodName)
 			allocationKnown := float64(1)
 			if !coreAllocationKnown {
 				allocationKnown = 0
@@ -1019,19 +1051,43 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			s.set(HamiContainerVcoreAllocationKnown, allocationKnown, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace, podUIDLabel)
 			if coreAllocationKnown {
 				s.set(HamiContainerVcoreAllocated, float64(core), device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace, podUIDLabel)
-				used, hasUsed, util, err := s.containerCoreMetrics(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, device.Id, device.NodeName, device.NodeUid, device.AliasId, core, observations)
-				if err == nil {
-					if hasUsed {
-						s.set(HamiContainerCoreUsed, used, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
-					}
-					s.set(HamiContainerCoreUtil, util, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
+			}
+			if provider == biz.NvidiaGPUDevice && coreAllocationKnown && core > 0 && !isMig {
+				s.set(HamiWebUIContainerComputeQuotaRatio, float64(core)/100, device.NodeUid, provider, canonicalDeviceID, c.PodUID, c.Name, device.NodeName, c.Namespace, c.PodName)
+			}
+			// Never attribute parent-GPU container telemetry to MIG containers.
+			if provider == biz.NvidiaGPUDevice && isMig {
+				continue
+			}
+			evalNow := now
+			if !c.CreateTime.IsZero() && evalNow.IsZero() {
+				evalNow = cycleNow()
+			}
+			res, err := s.containerCoreMetrics(ctx, containerCoreQuery{
+				provider:            provider,
+				namespace:           c.Namespace,
+				pod:                 c.PodName,
+				container:           c.Name,
+				deviceUUID:          device.Id,
+				hostname:            device.NodeName,
+				allocatedCore:       core,
+				coreAllocationKnown: coreAllocationKnown,
+				isMig:               isMig,
+				now:                 evalNow,
+				createTime:          c.CreateTime,
+			})
+			if err == nil {
+				s.set(HamiWebUIContainerComputeActivityRatio, res.activityRatio, device.NodeUid, provider, canonicalDeviceID, c.PodUID, c.Name, res.basis, device.NodeName, c.Namespace, c.PodName)
+				if res.hasUsed {
+					s.set(HamiContainerCoreUsed, res.used, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
+				}
+				if res.hasUtil {
+					s.set(HamiContainerCoreUtil, res.util, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
 				}
 			}
-			taskMemoryUsed, err := s.taskMemoryUsed(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, device.Id, device.NodeName)
+			taskMemoryUsed, err := s.containerMemoryUsed(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, []string{device.Id}, device.NodeName, evalNow, c.CreateTime)
 			if err == nil {
 				switch provider {
-				case biz.CambriconGPUDevice:
-					taskMemoryUsed = float32((taskMemoryUsed/100)*float32(memory)) * 1024 * 1024
 				case metax.MetaxSGPUDevice:
 					taskMemoryUsed = float32(taskMemoryUsed) * 1024 // KB->Byte
 				default:
@@ -1041,6 +1097,72 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 					s.set(HamiContainerMemoryUtil, roundToOneDecimal(100*float64(taskMemoryUsed/1024/1024)/float64(memory)), device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
 				}
 			}
+		}
+	}
+	// Preserve full per-container allocation completeness D(t) even when one
+	// allocated device disappears from node registration; omitting telemetry for
+	// the unregistered device causes historical trends to withhold partial averages.
+	type unmatchedKey struct {
+		provider string
+		rawID    string
+	}
+	type unmatchedAlloc struct {
+		vGPU       int32
+		deviceType string
+	}
+	for ci, c := range containers {
+		if err := ctx.Err(); err != nil {
+			return s.recordFatalError(err)
+		}
+		nodeName := c.NodeName
+		if nodeName == "" {
+			nodeName = matchedNodeName[ci]
+		}
+		nodeUID := c.NodeUID
+		if nodeUID == "" {
+			nodeUID = matchedNodeUID[ci]
+		}
+		if nodeUID == "" && nodeName != "" {
+			nodeUID = nodeUIDByName[nodeName]
+		}
+		if nodeName == "" && nodeUID == "" {
+			continue
+		}
+		var unmatched map[unmatchedKey]*unmatchedAlloc
+		for di, cd := range c.ContainerDevices {
+			if matched[ci] != nil && matched[ci][di] {
+				continue
+			}
+			provider := cd.Vendor
+			if provider == "" {
+				provider = providerutil.VendorOf(cd.Type)
+			}
+			if provider == "" || provider == metax.MetaxGPUDevice {
+				continue
+			}
+			rawID := cd.UUID
+			if rawID == "" {
+				rawID = fmt.Sprintf("unregistered-%d", di)
+			}
+			if unmatched == nil {
+				unmatched = make(map[unmatchedKey]*unmatchedAlloc)
+			}
+			key := unmatchedKey{provider: provider, rawID: rawID}
+			acc := unmatched[key]
+			if acc == nil {
+				acc = &unmatchedAlloc{deviceType: cd.Type}
+				unmatched[key] = acc
+			}
+			acc.vGPU++
+		}
+		if len(unmatched) == 0 {
+			continue
+		}
+		podUIDLabel := fmt.Sprintf("%s:%s", c.Name, c.PodUID)
+		for key, acc := range unmatched {
+			s.set(HamiContainerVgpuAllocated, float64(acc.vGPU), nodeName, key.provider, acc.deviceType, key.rawID, c.PodName, c.Name, c.Namespace, podUIDLabel)
+			canonicalDeviceID := containerCanonicalDeviceID(key.provider, nodeName, key.rawID)
+			s.set(HamiWebUIContainerAllocatedSlots, float64(acc.vGPU), nodeUID, key.provider, canonicalDeviceID, c.PodUID, c.Name, nodeName, c.Namespace, c.PodName)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -1054,7 +1176,37 @@ func (s *MetricsGenerator) queryInstantVector(ctx context.Context, expr prom.Exp
 	if q == nil {
 		return nil, errNoMetricData
 	}
-	res, err := q.Instant(ctx, expr, at)
+	queryCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		const minCommitMargin = 15 * time.Millisecond
+		commitMargin := 50 * time.Millisecond
+		if s.timeout > 0 && s.timeout/5 < commitMargin {
+			commitMargin = s.timeout / 5
+		}
+		if rem <= minCommitMargin {
+			err := context.DeadlineExceeded
+			s.recordTelemetryError(ctx, fmt.Errorf("prometheus query budget exhausted: %w", err))
+			return nil, err
+		}
+		var budget time.Duration
+		if rem > commitMargin {
+			budget = (rem - commitMargin) / 4
+		} else {
+			budget = (rem - minCommitMargin) / 2
+		}
+		if budget < minCommitMargin {
+			budget = rem - minCommitMargin
+		}
+		perQuery := s.telemetryChunkTimeout()
+		if budget < perQuery {
+			perQuery = budget
+		}
+		queryCtx, cancel = context.WithTimeout(ctx, perQuery)
+		defer cancel()
+	}
+	res, err := q.Instant(queryCtx, expr, at)
 	if err != nil {
 		rendered, _ := expr.Render(q.Scope())
 		s.recordTelemetryError(ctx, fmt.Errorf("prometheus query %q: %w", rendered, err))
@@ -1125,225 +1277,10 @@ func (s *MetricsGenerator) deviceMemTotal(ctx context.Context, provider, deviceU
 }
 
 func (s *MetricsGenerator) deviceCoreUtil(ctx context.Context, provider, deviceUUID string) (float32, error) {
-	var expr prom.Expr
-	switch provider {
-	case biz.CambriconGPUDevice:
-		expr = prom.Avg(prom.Series("mlu_utilization", prom.Eq("uuid", deviceUUID)))
-	case biz.HygonGPUDevice:
-		expr = prom.Avg(prom.Series("dcu_utilizationrate", prom.Eq("device_id", deviceUUID)))
-	case biz.MetaxGPUDevice, metax.MetaxGPUDevice:
-		expr = prom.Avg(prom.Series("mx_gpu_usage", prom.Eq("uuid", deviceUUID)))
-	default:
+	if provider != biz.HygonGPUDevice {
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	return s.queryRequiredInstantVal(ctx, expr)
-}
-
-func (s *MetricsGenerator) taskCoreUsed(ctx context.Context, provider, namespace, pod, container, podUUID, deviceUUID, hostname string) (float32, error) {
-	var expr prom.Expr
-	switch provider {
-	case biz.NvidiaGPUDevice:
-		expr = nvidiaTaskCoreUsedQuery(deviceUUID, namespace, pod, container)
-	case biz.CambriconGPUDevice:
-		expr = prom.Avg(prom.Mul(
-			prom.Series("mlu_utilization"),
-			prom.Series("mlu_container",
-				prom.Eq("namespace", namespace),
-				prom.Eq("pod", pod),
-				prom.Eq("container", container),
-				prom.Re("type", ".+[.]smlu[.]vcore"),
-			),
-			prom.OnGroupRight([]string{"uuid"}),
-		))
-	case biz.AscendGPUDevice:
-		return 0, errWorkloadTelemetryUnsupported
-	case biz.HygonGPUDevice:
-		expr = prom.Avg(prom.Series("vdcu_percent", prom.Eq("pod_uuid", podUUID), prom.Eq("container_name", container)))
-	case biz.HygonHCUDevice:
-		// hcu-exporter reads an instantaneous busy percent; average the last
-		// minute like NVIDIA container utilization.
-		expr = hcuTaskQuery("utilizationrate", time.Minute, deviceUUID, hostname, namespace, pod, container)
-	case biz.MetaxGPUDevice, metax.MetaxGPUDevice:
-		expr = prom.Avg(prom.Series("mx_gpu_usage",
-			prom.Eq("uuid", deviceUUID),
-			prom.Eq("exported_namespace", namespace),
-			prom.Eq("exported_pod", pod),
-			prom.Eq("exported_container", container),
-		))
-	case metax.MetaxSGPUDevice:
-		expr = metaxSGPUTaskQuery("mx_sgpu_usage", hostname, deviceUUID, namespace, pod, container)
-	default:
-		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
-	}
-	return s.queryRequiredInstantVal(ctx, expr)
-}
-
-// Resolve the physical UUID from current exporter samples. A Node update is not
-// required when an sGPU's metrics arrive after its registration.
-func metaxSGPUTaskQuery(metric, hostname, deviceUUID, namespace, pod, container string) prom.Expr {
-	return prom.Avg(prom.And(
-		prom.Series(metric,
-			prom.Eq("Hostname", hostname),
-			prom.Eq("exported_namespace", namespace),
-			prom.Eq("exported_pod", pod),
-			prom.Eq("exported_container", container),
-		),
-		prom.Series("mx_gpu_state",
-			prom.Eq("Hostname", hostname),
-			prom.Eq("uuid", deviceUUID),
-		),
-		prom.On("Hostname", "deviceId"),
-	))
-}
-
-func nvidiaTaskCoreUsedQuery(deviceUUID, namespace, pod, container string) prom.Expr {
-	selector := prom.Series("hami_container_device_utilization_ratio",
-		prom.Eq("device_uuid", deviceUUID),
-		prom.Eq("namespace", namespace),
-		prom.Eq("pod", pod),
-		prom.Eq("container", container),
-	)
-	return prom.Avg(prom.AvgOverTime(selector, time.Minute))
-}
-
-func hcuTaskQuery(metric string, window time.Duration, deviceUUID, node, namespace, pod, container string) prom.Expr {
-	workload := []prom.Matcher{
-		prom.Eq("device_id", deviceUUID),
-		prom.Eq("node", node),
-		prom.Eq("hcu_pod_namespace", namespace),
-		prom.Eq("hcu_pod_name", pod),
-	}
-	// hcu-exporter prefixes its namespace and Pod labels, but its container
-	// label is bare and collides with the target label Prometheus Operator
-	// attaches. Without honor_labels the workload value is kept as
-	// exported_container, so accept either spelling.
-	containerMatchers := []prom.Matcher{
-		prom.Eq("container", container),
-		prom.Eq("exported_container", container),
-	}
-	// Dynamic vHCU allocations use vhcu_*. Whole-card allocations have explicit
-	// workload labels on hcu_* instead. Never use an unlabelled physical-card
-	// sample as a substitute for a missing container sample.
-	parts := make([]prom.Expr, 0, 2*len(containerMatchers))
-	for _, family := range []string{"vhcu_", "hcu_"} {
-		for _, cm := range containerMatchers {
-			matchers := append(slices.Clone(workload), cm)
-			series := prom.Series(family+metric, matchers...)
-			if window > 0 {
-				series = prom.AvgOverTime(series, window)
-			}
-			parts = append(parts, prom.Avg(series))
-		}
-	}
-	return prom.Or(parts...)
-}
-
-// containerCoreMetrics preserves each provider's existing task-compute conversion.
-// For NVIDIA and HCU, used estimates active allocated compute in vCore percentage points
-// and excludes elastic borrowing; util is allocated-compute activity (0-100), not
-// physical-card utilization.
-func (s *MetricsGenerator) containerCoreMetrics(
-	ctx context.Context,
-	provider, namespace, pod, container, podUUID, deviceUUID, hostname, nodeUID, aliasID string,
-	allocatedCore int32,
-	observations resourceview.DeviceObservations,
-) (float64, bool, float64, error) {
-	if allocatedCore < 0 || (allocatedCore == 0 && provider != biz.NvidiaGPUDevice) {
-		return 0, false, 0, errInvalidCoreCapacity
-	}
-
-	taskCoreUsed, err := s.taskCoreUsed(ctx, provider, namespace, pod, container, podUUID, deviceUUID, hostname)
-	if err != nil {
-		return 0, false, 0, err
-	}
-
-	used := float64(0)
-	util := float64(0)
-	switch provider {
-	case biz.NvidiaGPUDevice, biz.HygonHCUDevice:
-		rawActivity := float64(taskCoreUsed)
-		if math.IsNaN(rawActivity) || math.IsInf(rawActivity, 0) {
-			return 0, false, 0, errNoMetricData
-		}
-		activity := math.Max(0, math.Min(100, rawActivity))
-		util = roundToOneDecimal(activity)
-		if allocatedCore == 0 {
-			return 0, false, util, nil
-		}
-		used = roundToTwoDecimal(math.Min(100, activity*float64(allocatedCore)/100))
-		return used, true, util, nil
-	case biz.CambriconGPUDevice:
-		used = float64(taskCoreUsed) / 100 * float64(allocatedCore)
-		util = float64(taskCoreUsed)
-	case biz.HygonGPUDevice, metax.MetaxSGPUDevice:
-		used = float64(taskCoreUsed)
-		util = roundToOneDecimal(100 * float64(taskCoreUsed) / float64(allocatedCore))
-	}
-
-	// Keep the legacy fallback for providers whose task-level metrics still need it.
-	// It must not be used for NVIDIA or HCU: physical-card activity cannot be
-	// attributed to one container when several workloads share the same card.
-	var cardCoreUtil float32
-	cardErr := errNoMetricData
-	if provider == biz.CambriconGPUDevice {
-		cardCoreUtil, cardErr = s.deviceCoreUtil(ctx, provider, deviceUUID)
-	} else if obs, observed := lookupDeviceObservation(observations, provider, hostname, nodeUID, deviceUUID, aliasID); observed {
-		if ratio, known := obs.UtilizationRatio.KnownValue(); known {
-			cardCoreUtil, cardErr = float32(ratio*100), nil
-		}
-	} else if provider == biz.HygonGPUDevice && isLegacyNumericDCU(hostname, deviceUUID, aliasID) {
-		cardCoreUtil, cardErr = s.deviceCoreUtil(ctx, provider, deviceUUID)
-	}
-	if cardErr == nil && used != 0 && cardCoreUtil > 95 {
-		used = float64(cardCoreUtil) / 100 * float64(allocatedCore)
-		util = float64(cardCoreUtil)
-	} else if ctx.Err() != nil {
-		return 0, false, 0, ctx.Err()
-	}
-	return used, true, util, nil
-}
-
-func (s *MetricsGenerator) taskMemoryUsed(ctx context.Context, provider, namespace, pod, container, podUUID, deviceUUID, hostname string) (float32, error) {
-	var expr prom.Expr
-	switch provider {
-	case biz.NvidiaGPUDevice:
-		expr = prom.Avg(prom.Series("hami_vgpu_memory_used_bytes",
-			prom.Eq("device_uuid", deviceUUID),
-			prom.Eq("namespace", namespace),
-			prom.Eq("pod", pod),
-			prom.Eq("container", container),
-		))
-	case biz.CambriconGPUDevice:
-		expr = prom.Avg(prom.Mul(
-			prom.Series("mlu_memory_utilization"),
-			prom.Series("mlu_container",
-				prom.Eq("namespace", namespace),
-				prom.Eq("pod", pod),
-				prom.Eq("container", container),
-				prom.Re("type", ".+[.]smlu[.]vmemory"),
-			),
-			prom.OnGroupRight([]string{"uuid"}),
-		))
-	case biz.AscendGPUDevice:
-		return 0, errWorkloadTelemetryUnsupported
-	case biz.HygonGPUDevice:
-		expr = prom.Avg(prom.Series("vdcu_usage_memory_size", prom.Eq("pod_uuid", podUUID), prom.Eq("container_name", container)))
-	case biz.HygonHCUDevice:
-		expr = hcuTaskQuery("usedmemory_bytes", 0, deviceUUID, hostname, namespace, pod, container)
-	case metax.MetaxGPUDevice:
-		expr = prom.Avg(prom.Series("mx_memory_used",
-			prom.Eq("uuid", deviceUUID),
-			prom.Eq("exported_namespace", namespace),
-			prom.Eq("exported_pod", pod),
-			prom.Eq("exported_container", container),
-			prom.Eq("type", "vram"),
-		))
-	case metax.MetaxSGPUDevice:
-		expr = metaxSGPUTaskQuery("mx_sgpu_used_memory", hostname, deviceUUID, namespace, pod, container)
-	default:
-		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
-	}
-	return s.queryRequiredInstantVal(ctx, expr)
+	return s.queryRequiredInstantVal(ctx, prom.Avg(prom.Series("dcu_utilizationrate", prom.Eq("device_id", deviceUUID))))
 }
 
 func ascendDeviceMatchers(nodeName, deviceUUID string) []prom.Matcher {

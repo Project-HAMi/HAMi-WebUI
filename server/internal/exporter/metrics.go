@@ -35,6 +35,9 @@ func init() {
 	prometheus.MustRegister(HamiContainerMemoryUtil)
 	prometheus.MustRegister(HamiContainerCoreUsed)
 	prometheus.MustRegister(HamiContainerCoreUtil)
+	prometheus.MustRegister(HamiWebUIContainerAllocatedSlots)
+	prometheus.MustRegister(HamiWebUIContainerComputeActivityRatio)
+	prometheus.MustRegister(HamiWebUIContainerComputeQuotaRatio)
 
 	// Resource pool metrics.
 	prometheus.MustRegister(HamiPoolVcoreSize)
@@ -177,13 +180,28 @@ var (
 
 	HamiContainerCoreUsed = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "hami_container_core_used",
-		Help: "task compute usage in provider-specific core units; NVIDIA estimates active allocated vCore percentage points and excludes elastic borrowing",
+		Help: "task compute usage in provider-specific core units; NVIDIA reports whole-card-scale container process SM activity (percent, may exceed 100)",
 	}, []string{"node", "provider", "device_type", "device_uuid", "pod_name", "container_name", "namespace_name"})
 
 	HamiContainerCoreUtil = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "hami_container_core_util",
-		Help: "task compute utilization percent; NVIDIA reports allocated-compute activity 0-100, not physical-card utilization",
+		Help: "task compute utilization percent; NVIDIA reports uncapped activity relative to positive compute quota (100 * activity / quota) and omits unlimited allocations",
 	}, []string{"node", "provider", "device_type", "device_uuid", "pod_name", "container_name", "namespace_name"})
+
+	HamiWebUIContainerAllocatedSlots = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "hami_webui_container_allocated_slots",
+		Help: "Allocated virtual device slot count per container and canonical device identity for historical pairing.",
+	}, []string{"node_uid", "provider", "device_id", "pod_uid", "container_name", "node", "namespace_name", "pod_name"})
+
+	HamiWebUIContainerComputeActivityRatio = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "hami_webui_container_compute_activity_ratio",
+		Help: "Measured container compute activity as a ratio (1.0 = 100%) scoped by basis (board_process_sm, virtual_device_busy); process SM sums may exceed 1.0.",
+	}, []string{"node_uid", "provider", "device_id", "pod_uid", "container_name", "basis", "node", "namespace_name", "pod_name"})
+
+	HamiWebUIContainerComputeQuotaRatio = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "hami_webui_container_compute_quota_ratio",
+		Help: "Confirmed positive container compute quota as a share of one device (0.20 = 20%); omitted for unlimited, unknown, or MIG allocations.",
+	}, []string{"node_uid", "provider", "device_id", "pod_uid", "container_name", "node", "namespace_name", "pod_name"})
 
 	HamiPoolVgpuCount = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "hami_pool_vgpu_count",

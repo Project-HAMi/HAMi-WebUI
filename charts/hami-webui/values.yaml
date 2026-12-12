@@ -280,13 +280,16 @@ probes:
     timeoutSeconds: 3
     failureThreshold: 6
 
-# Background /metrics collector. The collector runs independently of Prometheus scrape;
-# scrapes only serialize the in-memory registry, so they are O(1) and immune to scrape
-# timeouts. Tune interval if you need fresher data or want to reduce upstream load further.
+# Background /metrics collector. Upstream Prometheus / VictoriaMetrics queries run
+# asynchronously in the background rather than during /metrics scrapes; scrapes
+# serialize the in-memory registry and current resource snapshot, which scales with
+# exported series count rather than upstream query latency. Tune interval if you need
+# fresher data or want to reduce upstream load further.
 metricsExporter:
-  # How often the collector refreshes hami_* metrics from the upstream Prometheus / VictoriaMetrics.
+  # How often the collector triggers a background refresh from upstream Prometheus / VictoriaMetrics.
   interval: "30s"
-  # Hard cap on a single refresh cycle. Should be >= externalPrometheus.timeout and < interval * 2.
+  # Per-phase timeout applied independently to the resource-snapshot refresh and the
+  # metrics generation phase within a cycle (a slow cycle can use up to 2 * timeout).
   timeout: "60s"
 
 # Controller-level workload grouping. Bounded metadata-only GETs climb from Pods through

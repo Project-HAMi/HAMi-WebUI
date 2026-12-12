@@ -63,12 +63,13 @@ func NewAPIHandler(
 
 // NewHTTPServer builds the internal :8000 HTTP server exposing /metrics and /readyz only.
 //
-// The /metrics endpoint here only serializes the in-memory Prometheus registry.
-// The registry is refreshed in the background by exporter.MetricsGenerator, which
-// is registered as its own kratos transport.Server in main.go. This is what keeps
-// scrape latency O(1) and decouples /metrics from server.http.timeout — at customer
-// scale a single refresh can fan out ~1800 PromQL queries, which previously raced
-// the 1s request deadline and starved vmselect.
+// The /metrics endpoint here does not synchronously query upstream Prometheus;
+// it serializes the in-memory Prometheus registry and latest resource snapshot
+// (work proportional to exported devices and series). The registry is refreshed
+// in the background by exporter.MetricsGenerator, registered as its own kratos
+// transport.Server in main.go, with independent per-phase timeouts for the
+// resource snapshot and metrics generation passes. This decouples /metrics
+// scrapes from upstream PromQL fanout and server.http.timeout.
 //
 // /readyz answers 200 once this HTTP server is accepting requests. The backend only
 // starts listening after the k8s informer caches have synced (see data.NewNodeRepo /
