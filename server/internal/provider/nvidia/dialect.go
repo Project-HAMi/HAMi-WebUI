@@ -67,6 +67,7 @@ func (inventoryDialect) ExtractNode(node *corev1.Node, catalog *devicecatalog.Sn
 						provider.KnownState("node_registration", "device"),
 					)
 					dev.ComputeSlicesTotal = spec.TotalSlices
+					dev.ComputeProfileSlices = spec.ByProfile
 				} else {
 					dev.ComputeCapacityShare = provider.UnknownQuantity("share", "node_registration", "device", "mig_mode")
 				}

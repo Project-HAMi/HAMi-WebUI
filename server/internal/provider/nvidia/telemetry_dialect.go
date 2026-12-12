@@ -269,7 +269,22 @@ func selectDCGMPhysical(
 }
 
 // Virtual-GPU / per-container identity labels that distinguish derived rows from physical device samples.
-var dcgmVirtualIdentityLabels = []string{"vgpu", "exported_vgpu", "pod_uid", "exported_pod_uid"}
+var dcgmVirtualIdentityLabels = [4]string{"vgpu", "exported_vgpu", "pod_uid", "exported_pod_uid"}
+
+// VirtualIdentityLabelKeys returns the canonical DCGM virtual-GPU and
+// per-container identity label keys shared across physical and MIG filters.
+func VirtualIdentityLabelKeys() [4]string {
+	return dcgmVirtualIdentityLabels
+}
+
+func dcgmHasVirtualIdentityLabel(labels map[string]string) bool {
+	for _, key := range dcgmVirtualIdentityLabels {
+		if labels[key] != "" {
+			return true
+		}
+	}
+	return false
+}
 
 func dcgmIsVirtualGPURow(labels map[string]string, evidence provider.TelemetryTargetEvidence) bool {
 	for _, key := range dcgmVirtualIdentityLabels {

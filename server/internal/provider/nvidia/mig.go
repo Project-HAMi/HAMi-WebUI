@@ -129,11 +129,22 @@ const (
 type Device struct {
 	UUID string
 	// ModeHamiCore or ModeMig; empty with a Reason when it cannot be told.
-	Mode    string
-	Reason  string
-	Profile string
-	Start   int32
-	Size    int32
+	Mode              string
+	Reason            string
+	Profile           string
+	Start             int32
+	Size              int32
+	MigUUID           string
+	GPUInstanceID     *uint32
+	ComputeInstanceID *uint32
+}
+
+func cloneUint32(v *uint32) *uint32 {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
 }
 
 // Device resolves the GPU at a container slot and device index. It names a
@@ -155,11 +166,14 @@ func (a Allocations) Device(container, index int, uuid string) Device {
 		return Device{UUID: uuid, Reason: ReasonMigReservationInvalid}
 	case reserved && reservation.GPUUUID == uuid && (mode == ModeMig || mode == ""):
 		return Device{
-			UUID:    uuid,
-			Mode:    ModeMig,
-			Profile: reservation.Profile,
-			Start:   int32(reservation.Placement.Start),
-			Size:    int32(reservation.Placement.Size),
+			UUID:              uuid,
+			Mode:              ModeMig,
+			Profile:           reservation.Profile,
+			Start:             int32(reservation.Placement.Start),
+			Size:              int32(reservation.Placement.Size),
+			MigUUID:           reservation.MigUUID,
+			GPUInstanceID:     cloneUint32(reservation.GPUInstanceID),
+			ComputeInstanceID: cloneUint32(reservation.ComputeInstanceID),
 		}
 	case reserved:
 		// A reservation for another GPU, or on one not in MIG mode: HAMi's

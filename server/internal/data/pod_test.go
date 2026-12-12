@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"vgpu/internal/biz"
 	"vgpu/internal/devicecatalog"
@@ -700,4 +701,54 @@ func mustDecodePodDevices(t *testing.T, pod *corev1.Pod) util.PodDevices {
 		t.Fatal(failures)
 	}
 	return decoded
+}
+
+func TestFetchContainerInfoPopulatesStartedAtOnlyWhenRunning(t *testing.T) {
+	scheduledAt := time.Unix(1_760_000_032, 0).UTC()
+	startedAt := time.Unix(1_760_000_034, 0).UTC()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mig-pod", UID: "pod-1", Namespace: "ml"},
+		Spec: corev1.PodSpec{
+			NodeName: "node-1",
+			Containers: []corev1.Container{
+				{Name: "running-ctr", Image: "img"},
+				{Name: "waiting-ctr", Image: "img"},
+			},
+		},
+		Status: corev1.PodStatus{
+			Conditions: []corev1.PodCondition{{
+				Type:               corev1.PodScheduled,
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(scheduledAt),
+			}},
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:        "running-ctr",
+					ContainerID: "containerd://run-1",
+					State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(startedAt)}},
+				},
+				{
+					Name:        "waiting-ctr",
+					ContainerID: "containerd://wait-1",
+					State:       corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+				},
+			},
+		},
+	}
+	repo := &podRepo{}
+	ctrs := repo.fetchContainerInfo(pod, biz.PodDevices{
+		biz.NvidiaGPUDevice: {
+			{{UUID: "GPU-0", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice}},
+			{{UUID: "GPU-0", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice}},
+		},
+	}, "uid-1")
+	if len(ctrs) != 2 {
+		t.Fatalf("len(ctrs) = %d, want 2", len(ctrs))
+	}
+	if !ctrs[0].StartedAt.Equal(startedAt) {
+		t.Fatalf("running container StartedAt = %v, want %v", ctrs[0].StartedAt, startedAt)
+	}
+	if !ctrs[1].StartedAt.IsZero() {
+		t.Fatalf("waiting container StartedAt = %v, want zero (never PodScheduled)", ctrs[1].StartedAt)
+	}
 }

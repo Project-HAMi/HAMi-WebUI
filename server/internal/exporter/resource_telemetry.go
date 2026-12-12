@@ -770,10 +770,6 @@ func applyTargetUnavailable(r *provider.PhysicalReadings, err error) {
 	}
 }
 
-func (s *MetricsGenerator) boundInstanceBindings(context.Context, []resourceview.Device) deviceInstanceBindings {
-	return deviceInstanceBindings{}
-}
-
 func instanceMatchers(instances []string) []prom.Matcher {
 	escaped := make([]string, len(instances))
 	for i, inst := range instances {

@@ -355,6 +355,9 @@ func bizPodDevices(gpus nvidia.Allocations, migSpecs map[string]nvidia.MigComput
 					allocated.ShapeReason = gpu.Reason
 					allocated.Template = gpu.Profile
 					allocated.MigPlacement = biz.MigPlacement{Start: gpu.Start, Size: gpu.Size}
+					allocated.MigUUID = gpu.MigUUID
+					allocated.MigGPUInstanceID = gpu.GPUInstanceID
+					allocated.MigComputeInstanceID = gpu.ComputeInstanceID
 					_, legacyMIG := nvidia.LegacyMigUUID(device.UUID)
 					isMigContext := gpu.Mode == nvidia.ModeMig ||
 						gpus.RegisteredMode(gpu.UUID) == nvidia.ModeMig ||
@@ -602,8 +605,12 @@ func (r *podRepo) fetchContainerInfo(pod *corev1.Pod, pdevices biz.PodDevices, n
 		observed := containerStatuses[ctr.Name]
 		status, statusDetail := classifyContainerStatus(pod, observed)
 		containerID := ""
+		var startedAt time.Time
 		if observed != nil {
 			containerID = observed.ContainerID
+			if observed.State.Running != nil && !observed.State.Running.StartedAt.IsZero() {
+				startedAt = observed.State.Running.StartedAt.Time
+			}
 		}
 		deviceIdx := initContainerOffset + i
 		var containerDevices biz.ContainerDevices
@@ -624,6 +631,7 @@ func (r *podRepo) fetchContainerInfo(pod *corev1.Pod, pdevices biz.PodDevices, n
 			NodeUID:          nodeUID,
 			Namespace:        pod.Namespace,
 			CreateTime:       r.GetCreateTime(pod),
+			StartedAt:        startedAt,
 			ContainerDevices: containerDevices,
 			CPULimitCores:    cpuLimit,
 			MemoryLimitBytes: memoryLimit,

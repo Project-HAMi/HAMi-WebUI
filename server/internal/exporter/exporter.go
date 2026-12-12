@@ -134,6 +134,9 @@ type MetricsGenerator struct {
 	lastDeviceTargets        map[resourceview.DeviceIdentity]provider.TelemetryTarget
 	deviceExtras             map[resourceview.DeviceIdentity]deviceTelemetryExtras
 	instanceProfiling        map[resourceview.DeviceIdentity]provider.DeviceInstanceProfiling
+	migBindingMinAt          map[migBindingKey]time.Time
+	migContainerSeen         map[migOwnerRef]time.Time
+	migSlotLastOccupied      map[migSlotKey]migSlotLastOwner
 	supplementalObservations resourceview.DeviceObservations
 }
 
@@ -429,6 +432,9 @@ func (s *MetricsGenerator) pinCycleHeaders(ctx context.Context) (context.Context
 		s.lastDeviceTargets = nil
 		s.deviceExtras = nil
 		s.instanceProfiling = nil
+		s.migBindingMinAt = nil
+		s.migContainerSeen = nil
+		s.migSlotLastOccupied = nil
 		s.supplementalObservations = nil
 	}
 	s.hasHeaderFP = true
@@ -720,11 +726,14 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 			}
 		}
 		if provider == biz.NvidiaGPUDevice && device.Mode == "mig" && (!hasMemUsed || !hasMemSize) {
+			// DCGM 3.x emits MIG FB metrics with GPU_I_ID and empty GPU_CI_ID, while
+			// DCGM 4.8+ emits them on compute instances with GPU_CI_ID set. Query all
+			// MIG instance rows and let sumMigInstanceMemory prefer GI-level rows and
+			// deduplicate CI-level rows per GPU_I_ID.
 			migExpr := prom.Families(
 				"DCGM_FI_DEV_FB_(USED|FREE)(_BYTES)?",
 				prom.Eq("UUID", device.Id),
 				prom.Neq("GPU_I_ID", ""),
-				prom.Eq("GPU_CI_ID", ""),
 			)
 			if migRows, err := s.queryInstantVector(ctx, migExpr, now.Truncate(time.Millisecond)); err == nil {
 				if usedBytes, totalBytes, ok := sumMigInstanceMemory(migRows, device.Id); ok {
@@ -795,161 +804,6 @@ func supplementalBytesQuantity(bytes int64, at time.Time) resourceview.Quantity 
 	}
 }
 
-type migSourceKey struct {
-	cluster, job, instance string
-}
-
-type migMemoryAcc struct {
-	hasLegacy bool
-	legacyMiB float64
-	hasBytes  bool
-	bytesVal  int64
-}
-
-func (a *migMemoryAcc) record(isBytes bool, raw float64) bool {
-	if isBytes {
-		if math.IsNaN(raw) || math.IsInf(raw, 0) || raw < 0 || raw >= 0x1p63 || math.Trunc(raw) != raw {
-			return false
-		}
-		bytesVal := int64(raw)
-		if a.hasBytes && a.bytesVal != bytesVal {
-			return false
-		}
-		a.bytesVal = bytesVal
-		a.hasBytes = true
-		return true
-	}
-	scaled := math.Round(raw * bytesPerMiB)
-	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled < 0 || scaled >= 0x1p63 {
-		return false
-	}
-	if a.hasLegacy && a.legacyMiB != raw {
-		return false
-	}
-	a.legacyMiB = raw
-	a.hasLegacy = true
-	return true
-}
-
-func (a migMemoryAcc) resolve() (int64, bool, bool) {
-	if !a.hasBytes && !a.hasLegacy {
-		return 0, false, true
-	}
-	if a.hasBytes && a.hasLegacy {
-		legacyBytes := int64(math.Round(a.legacyMiB * bytesPerMiB))
-		if legacyBytes != a.bytesVal && a.legacyMiB != float64(a.bytesVal/bytesPerMiB) {
-			return 0, false, false
-		}
-		return a.bytesVal, true, true
-	}
-	if a.hasBytes {
-		return a.bytesVal, true, true
-	}
-	return int64(math.Round(a.legacyMiB * bytesPerMiB)), true, true
-}
-
-type migInstanceAcc struct {
-	used migMemoryAcc
-	free migMemoryAcc
-}
-
-func sumMigInstanceMemory(samples model.Vector, uuid string) (int64, *int64, bool) {
-	instances := map[string]*migInstanceAcc{}
-	var (
-		hasSource bool
-		source    migSourceKey
-	)
-	for _, sample := range samples {
-		if sample == nil {
-			continue
-		}
-		if sample.Histogram != nil {
-			return 0, nil, false
-		}
-		m := sample.Metric
-		name := string(m[model.MetricNameLabel])
-		var (
-			kind    string
-			isBytes bool
-		)
-		switch name {
-		case "DCGM_FI_DEV_FB_USED":
-			kind, isBytes = "USED", false
-		case "DCGM_FI_DEV_FB_USED_BYTES":
-			kind, isBytes = "USED", true
-		case "DCGM_FI_DEV_FB_FREE":
-			kind, isBytes = "FREE", false
-		case "DCGM_FI_DEV_FB_FREE_BYTES":
-			kind, isBytes = "FREE", true
-		default:
-			continue
-		}
-		id := string(m["GPU_I_ID"])
-		if id == "" || m["GPU_CI_ID"] != "" || string(m["UUID"]) != uuid {
-			continue
-		}
-		src := migSourceKey{cluster: string(m["cluster"]), job: string(m["job"]), instance: string(m["instance"])}
-		if hasSource && src != source {
-			return 0, nil, false
-		}
-		source = src
-		hasSource = true
-
-		acc := instances[id]
-		if acc == nil {
-			acc = &migInstanceAcc{}
-			instances[id] = acc
-		}
-		// DCGM emits a separate FB_USED with Pod UID for each process-attributed Pod.
-		// FREE stays instance-wide even when DCGM copies it onto multiple Pods.
-		if kind == "USED" && (m["pod_uid"] != "" || m["exported_pod_uid"] != "" || m["vgpu"] != "" || m["exported_vgpu"] != "") {
-			continue
-		}
-		val := float64(sample.Value)
-		if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
-			return 0, nil, false
-		}
-		if kind == "USED" {
-			if !acc.used.record(isBytes, val) {
-				return 0, nil, false
-			}
-		} else {
-			if !acc.free.record(isBytes, val) {
-				return 0, nil, false
-			}
-		}
-	}
-	if len(instances) == 0 {
-		return 0, nil, false
-	}
-	var (
-		used        int64
-		free        int64
-		hasCapacity = true
-	)
-	for _, acc := range instances {
-		usedBytes, hasUsed, ok := acc.used.resolve()
-		if !ok || !hasUsed {
-			return 0, nil, false
-		}
-		used += usedBytes
-		freeBytes, hasFree, ok := acc.free.resolve()
-		if !ok {
-			return 0, nil, false
-		}
-		if !hasFree {
-			hasCapacity = false
-		} else {
-			free += freeBytes
-		}
-	}
-	if hasCapacity {
-		total := used + free
-		return used, &total, true
-	}
-	return used, nil, true
-}
-
 // GenerateContainerMetrics refreshes workload-level allocation and usage metrics.
 func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 	var pinErr error
@@ -979,6 +833,7 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			nodeUIDByName[device.NodeName] = device.NodeUid
 		}
 	}
+	migAttr := s.prepareMigContainerAttribution(deviceInfos, containers, nodeUIDByName, cycleNow)
 	matched := make([][]bool, len(containers))
 	matchedNodeName := make([]string, len(containers))
 	matchedNodeUID := make([]string, len(containers))
@@ -1010,6 +865,7 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			var provider string = ""
 			coreAllocationKnown := true
 			isMig := device.Mode == "mig"
+			var matchedDevs []biz.ContainerDevice
 			for di, cd := range c.ContainerDevices {
 				if cd.UUID != device.AliasId && (device.Provider != biz.HygonHCUDevice || device.RegistrationID == "" || cd.UUID != device.RegistrationID) {
 					continue
@@ -1018,6 +874,7 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 					matched[ci] = make([]bool, len(c.ContainerDevices))
 				}
 				matched[ci][di] = true
+				matchedDevs = append(matchedDevs, cd)
 				vGPU = vGPU + 1
 				core = core + cd.Usedcores
 				memory = memory + cd.Usedmem
@@ -1059,37 +916,48 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			if provider == biz.NvidiaGPUDevice && coreAllocationKnown && core > 0 && !isMig {
 				s.set(HamiWebUIContainerComputeQuotaRatio, float64(core)/100, device.NodeUid, provider, canonicalDeviceID, c.PodUID, c.Name, device.NodeName, c.Namespace, c.PodName)
 			}
-			// Never attribute parent-GPU container telemetry to MIG containers.
-			if provider == biz.NvidiaGPUDevice && isMig {
+			queryUUIDs := []string{device.Id}
+			canQueryTelemetry := true
+			if provider == biz.NvidiaGPUDevice {
+				queryUUIDs, canQueryTelemetry = nvidiaContainerQueryUUIDs(device.Id, matchedDevs, isMig, migAttr.containerMigUUIDCounts[ci])
+			}
+			if !canQueryTelemetry {
 				continue
 			}
 			evalNow := now
 			if !c.CreateTime.IsZero() && evalNow.IsZero() {
 				evalNow = cycleNow()
 			}
-			res, err := s.containerCoreMetrics(ctx, containerCoreQuery{
-				provider:            provider,
-				namespace:           c.Namespace,
-				pod:                 c.PodName,
-				container:           c.Name,
-				deviceUUID:          device.Id,
-				hostname:            device.NodeName,
-				allocatedCore:       core,
-				coreAllocationKnown: coreAllocationKnown,
-				isMig:               isMig,
-				now:                 evalNow,
-				createTime:          c.CreateTime,
-			})
-			if err == nil {
-				s.set(HamiWebUIContainerComputeActivityRatio, res.activityRatio, device.NodeUid, provider, canonicalDeviceID, c.PodUID, c.Name, res.basis, device.NodeName, c.Namespace, c.PodName)
-				if res.hasUsed {
-					s.set(HamiContainerCoreUsed, res.used, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
+			if provider == biz.NvidiaGPUDevice && isMig {
+				if ratio, ok := migAttr.resolveActivity(device, c, matchedDevs, cycleNow()); ok {
+					s.set(HamiWebUIContainerComputeActivityRatio, ratio, device.NodeUid, provider, canonicalDeviceID, c.PodUID, c.Name, computeBasisMigInstanceDCGM, device.NodeName, c.Namespace, c.PodName)
+					s.set(HamiContainerCoreUsed, roundToTwoDecimal(ratio*100), device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
 				}
-				if res.hasUtil {
-					s.set(HamiContainerCoreUtil, res.util, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
+			} else {
+				res, err := s.containerCoreMetrics(ctx, containerCoreQuery{
+					provider:            provider,
+					namespace:           c.Namespace,
+					pod:                 c.PodName,
+					container:           c.Name,
+					deviceUUID:          device.Id,
+					hostname:            device.NodeName,
+					allocatedCore:       core,
+					coreAllocationKnown: coreAllocationKnown,
+					isMig:               isMig,
+					now:                 evalNow,
+					createTime:          c.CreateTime,
+				})
+				if err == nil {
+					s.set(HamiWebUIContainerComputeActivityRatio, res.activityRatio, device.NodeUid, provider, canonicalDeviceID, c.PodUID, c.Name, res.basis, device.NodeName, c.Namespace, c.PodName)
+					if res.hasUsed {
+						s.set(HamiContainerCoreUsed, res.used, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
+					}
+					if res.hasUtil {
+						s.set(HamiContainerCoreUtil, res.util, device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
+					}
 				}
 			}
-			taskMemoryUsed, err := s.containerMemoryUsed(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, []string{device.Id}, device.NodeName, evalNow, c.CreateTime)
+			taskMemoryUsed, err := s.containerMemoryUsed(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, queryUUIDs, device.NodeName, evalNow, c.CreateTime)
 			if err == nil {
 				switch provider {
 				case metax.MetaxSGPUDevice:

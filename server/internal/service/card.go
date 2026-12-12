@@ -305,6 +305,8 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 		obs := phys.obs
 		if util, ok := obs.UtilizationRatio.KnownValue(); ok {
 			reply.UtilizationRatio = &util
+		} else {
+			reply.UtilizationReason = telemetryFailureReason(obs.UtilizationRatio)
 		}
 		if usedQ, physQ := obs.MemoryUsedBytes, obs.MemoryPhysicalBytes; usedQ.State.GetState() == resourceview.Known && physQ.State.GetState() == resourceview.Known && usedQ.Value != nil && physQ.Value != nil && physQ.Value.Sign() > 0 {
 			usedBytes := usedQ.Value.Value()
@@ -326,8 +328,26 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 			}
 			reply.MigInstanceMemory = mig
 		}
+		if reply.MemoryUsedBytes == nil && reply.MigInstanceMemory == nil {
+			if reason := telemetryFailureReason(obs.MemoryUsedBytes); reason != nil {
+				reply.MemoryUsageReason = reason
+			} else {
+				reply.MemoryUsageReason = telemetryFailureReason(obs.MemoryPhysicalBytes)
+			}
+		}
 	}
 	return reply, nil
+}
+
+func telemetryFailureReason(q resourceview.Quantity) *string {
+	if q.State == nil {
+		return nil
+	}
+	reason := strings.TrimSpace(q.State.Reason)
+	if reason == "" || reason == "sample_missing" || reason == "unverified" {
+		return nil
+	}
+	return &reason
 }
 
 func (s *CardService) loadOptionalSnapshot(ctx context.Context) (*resourceview.Snapshot, *resourceview.PhysicalInventory) {
