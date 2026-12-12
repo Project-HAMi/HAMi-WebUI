@@ -166,7 +166,7 @@ vnpus:
     aiCore: 4
     templates: [{name: "", memory: 1}]
 `))
-	if err != nil || !current.HamiVnpuCore || current.Ascend["A"].MemoryAllocatable != 100 || len(current.Ascend) != 2 {
+	if err != nil || current.HamiVnpuMode != "hami-core" || current.HamiVnpuModeInvalid || current.Ascend["A"].MemoryAllocatable != 100 || len(current.Ascend) != 2 {
 		t.Fatalf("current layout = %+v, %v", current, err)
 	}
 	joined := strings.Join(current.Issues, "\n")
@@ -177,6 +177,73 @@ vnpus:
 	}
 	if _, ok := current.Ascend["A"].ComputeShare(current.Ascend["A"].Templates[0]); ok {
 		t.Fatal("a share was invented without aiCore")
+	}
+}
+
+func TestParseHamiVnpuModePrecedenceAndValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		yaml        string
+		wantMode    string
+		wantInvalid bool
+		wantDefault string
+	}{
+		{
+			name:        "legacy hamiVnpuCore true resolves to hami-core",
+			yaml:        "vnpus:\n  hamiVnpuCore: true\n  configs: []\n",
+			wantMode:    "hami-core",
+			wantDefault: "hami-core",
+		},
+		{
+			name:        "enpu mode",
+			yaml:        "vnpus:\n  hamiVnpuMode: enpu\n  configs: []\n",
+			wantMode:    "enpu",
+			wantDefault: "enpu",
+		},
+		{
+			name:        "hamiCore camel alias",
+			yaml:        "vnpus:\n  hamiVnpuMode: hamiCore\n  configs: []\n",
+			wantMode:    "hami-core",
+			wantDefault: "hami-core",
+		},
+		{
+			name:        "explicit template overrides deprecated hamiVnpuCore",
+			yaml:        "vnpus:\n  hamiVnpuMode: template\n  hamiVnpuCore: true\n  configs: []\n",
+			wantMode:    "template",
+			wantDefault: "template",
+		},
+		{
+			name:        "invalid mode reports issue and clears default",
+			yaml:        "vnpus:\n  hamiVnpuMode: unsupported\n  hamiVnpuCore: true\n  configs: []\n",
+			wantMode:    "",
+			wantInvalid: true,
+			wantDefault: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parsed, err := Parse([]byte(tt.yaml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parsed.HamiVnpuMode != tt.wantMode || parsed.HamiVnpuModeInvalid != tt.wantInvalid {
+				t.Fatalf("parsed = (%q, invalid=%v), want (%q, invalid=%v)",
+					parsed.HamiVnpuMode, parsed.HamiVnpuModeInvalid,
+					tt.wantMode, tt.wantInvalid)
+			}
+			if tt.wantInvalid && len(parsed.Issues) == 0 {
+				t.Fatal("expected parse issue for invalid hamiVnpuMode")
+			}
+			var snap Snapshot
+			snap.LoadParsed(parsed)
+			if got := snap.DefaultAscendVNPUMode(); got != tt.wantDefault {
+				t.Fatalf("DefaultAscendVNPUMode() = %q, want %q", got, tt.wantDefault)
+			}
+		})
+	}
+	var unloaded Snapshot
+	if got := unloaded.DefaultAscendVNPUMode(); got != "" {
+		t.Fatalf("unloaded DefaultAscendVNPUMode() = %q, want empty", got)
 	}
 }
 

@@ -94,19 +94,20 @@ type ResourceMeta struct {
 
 // Snapshot is an immutable view of the catalog.
 type Snapshot struct {
-	ResourceNames   map[string]DeviceResourceNames
-	ResourceMeta    map[string]ResourceMeta
-	ResourceVendors map[string]string
-	State           State
-	Reason          string
-	Ref             Ref
-	ResourceVersion string
-	ObservedAt      time.Time
-	HamiVnpuCore    bool
-	HygonPrefix     string
-	Cambricon       *CambriconConfig
-	Ascend          map[string]AscendModel
-	Issues          []string
+	ResourceNames       map[string]DeviceResourceNames
+	ResourceMeta        map[string]ResourceMeta
+	ResourceVendors     map[string]string
+	State               State
+	Reason              string
+	Ref                 Ref
+	ResourceVersion     string
+	ObservedAt          time.Time
+	HamiVnpuMode        string
+	HamiVnpuModeInvalid bool
+	HygonPrefix         string
+	Cambricon           *CambriconConfig
+	Ascend              map[string]AscendModel
+	Issues              []string
 
 	// NodeResourceNames contains node capacity keys for providers without a registration decoder.
 	NodeResourceNames map[string]bool
@@ -119,11 +120,25 @@ type Snapshot struct {
 
 // LoadParsed installs a configuration returned by Parse before publishing the snapshot.
 func (s *Snapshot) LoadParsed(p Parsed) {
-	s.State, s.HamiVnpuCore, s.HygonPrefix, s.Ascend, s.Issues = StateLoaded, p.HamiVnpuCore, p.HygonPrefix, p.Ascend, p.Issues
+	s.State, s.HamiVnpuMode, s.HamiVnpuModeInvalid = StateLoaded, p.HamiVnpuMode, p.HamiVnpuModeInvalid
+	s.HygonPrefix, s.Ascend, s.Issues = p.HygonPrefix, p.Ascend, p.Issues
 	s.ResourceNames, s.ResourceMeta, s.ResourceVendors = p.ResourceNames, p.ResourceMeta, p.ResourceVendors
 	s.Cambricon, s.NodeResourceNames = p.Cambricon, p.NodeResourceNames
 	s.completeResourceIndex = true
 	s.PrimeCache()
+}
+
+// DefaultAscendVNPUMode returns the configured global Ascend VNPU default
+// ("template", "hami-core", or "enpu"), or "" when the snapshot is unloaded or
+// carries an invalid hamiVnpuMode.
+func (s *Snapshot) DefaultAscendVNPUMode() string {
+	if !s.Loaded() || s.HamiVnpuModeInvalid {
+		return ""
+	}
+	if s.HamiVnpuMode != "" {
+		return s.HamiVnpuMode
+	}
+	return "template"
 }
 
 // validHygonResourcePrefix mirrors HAMi's hygon resourcePrefix validation:

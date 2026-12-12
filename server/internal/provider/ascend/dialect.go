@@ -86,6 +86,7 @@ func (d inventoryDialect) ExtractNode(node *corev1.Node, catalog *devicecatalog.
 	if err != nil {
 		source.State, source.Reason = resourceview.Unknown, "unverified"
 	}
+	caps := ResolveNodeCapabilities(node, catalog)
 	devices := make([]resourceview.Device, 0, len(regs))
 	for _, reg := range regs {
 		dev := provider.NewRegistrationDevice(node, catalog, AscendDevice, "huawei", "", reg)
@@ -100,8 +101,19 @@ func (d inventoryDialect) ExtractNode(node *corev1.Node, catalog *devicecatalog.
 				Compute: model.ResourceCoreName,
 			})
 		}
-		if reg.Device.Mode == VNPUModeHamiCore {
-			provider.SetPercentCompute(&dev, reg)
+		if caps.SoftSlice() {
+			if reg.Known["devcore"] {
+				if reg.Device.Devcore > 0 {
+					budget := hamiCorePercentBudget(int64(reg.Device.Devcore))
+					if q, ok := provider.ExactRatQuantity(budget, hamiCorePercentBase, "share", "node_registration", "device"); ok {
+						dev.ComputeCapacityShare = q
+					} else {
+						dev.ComputeCapacityShare = provider.UnknownQuantity("share", "allocation", "device", "unverified")
+					}
+				} else {
+					dev.ComputeCapacityShare = provider.UnknownQuantity("share", "allocation", "device", "unverified")
+				}
+			}
 		} else {
 			dev.ComputeCapacityShare = provider.UnknownQuantity("share", "node_registration_and_device_config", "device", "unverified")
 			if exists && reg.Device.Mode == ModeTemplate && reg.Known["devcore"] && model.AICore > 0 {

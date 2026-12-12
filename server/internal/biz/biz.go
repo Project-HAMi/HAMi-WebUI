@@ -66,19 +66,24 @@ const (
 	SplitShapeTemplate = "template"
 	// HAMi-core, whether on NVIDIA or Ascend.
 	SplitShapeSoft    = "soft"
+	SplitShapeENPU    = "enpu"
 	SplitShapeMig     = "mig"
 	SplitShapeUnknown = "unknown"
 )
 
 type AscendFacts struct {
-	AnnotatedCore int32
-	Template      string
-	Recorded      bool
-	CardMemory    int64
-	NodeRead      bool
-	Mode          string
-	ModeReason    string
-	RawMode       string
+	AnnotatedCore   int32
+	Template        string
+	Recorded        bool
+	CardMemory      int64
+	NodeRead        bool
+	NodeHamiCore    string
+	NodeHamiCoreSet bool
+	NodeENPU        string
+	NodeENPUSet     bool
+	Mode            string
+	ModeReason      string
+	RawMode         string
 }
 
 // ExactDeviceCoreRat returns the exact rational core percentage for d, falling

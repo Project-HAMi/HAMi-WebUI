@@ -136,7 +136,7 @@ func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.Device
 		if isMIG {
 			_, migComputeVerified = nvidia.VerifiedBizMigComputeSlices(device.MigProfiles, device.Count)
 		}
-		includeCompute := !isMIG || migComputeVerified
+		includeCompute := (!isMIG || migComputeVerified) && !device.CoreCapacityUnavailable
 		if !device.Unconfigured {
 			vgpuTotal += device.Count
 			if includeCompute {

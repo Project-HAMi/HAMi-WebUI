@@ -33,7 +33,7 @@ func (d inventoryDialect) ExtractPodAllocations(ctx provider.PodAllocationContex
 	nodeName := ctx.Pod.Annotations[provider.AssignedNodeAnnotation]
 	configuredMode := ""
 	if ctx.Node != nil {
-		configuredMode = NodeSplitMode(ctx.Node)
+		configuredMode = ResolveNodeCapabilities(ctx.Node, ctx.Catalog).SplitMode()
 	}
 	for _, word := range words {
 		key := allocationKey(word)
@@ -91,25 +91,17 @@ func (d inventoryDialect) ExtractPodAllocations(ctx provider.PodAllocationContex
 }
 
 func applySafeAscendInterpretation(record *podfacts.Allocation, catalog *devicecatalog.Snapshot, facts Facts, policy string) {
-	raw := record.RawMode
-	// The legacy ResolveMode treats arbitrary nonempty modes as template.
-	// Preserve ENPU/other aliases as raw evidence until their semantics are proven.
-	if raw != "" && raw != VNPUModeHamiCore && raw != ModeTemplate {
-		return
-	}
-	if facts.Mode == ModeSoft && facts.Template != "" {
+	result := Interpret(catalog, facts, policy)
+	if result.Shape == ShapeUnknown || result.Shape == "" {
 		return
 	}
 	model, configured := catalog.AscendModel(facts.CommonWord)
 	wholeCapacity := facts.Memory > 0 && ((configured && facts.Memory == model.MemoryAllocatable) || facts.Memory == facts.CardMemory)
-	if facts.Template == "" && facts.Mode != ModeSoft && !wholeCapacity {
+	if facts.Template == "" && result.Shape != ShapeSoft && result.Shape != ShapeENPU && !wholeCapacity {
 		return
 	}
-	result := Interpret(catalog, facts, policy)
-	if result.Shape != ShapeUnknown && result.Shape != "" {
-		record.AllocationMode = provider.FactString(result.Shape)
-		record.States["allocationMode"] = provider.KnownState("hami_annotation", "container")
-	}
+	record.AllocationMode = provider.FactString(result.Shape)
+	record.States["allocationMode"] = provider.KnownState("hami_annotation", "container")
 	if !result.Known {
 		return
 	}

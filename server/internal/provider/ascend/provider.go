@@ -130,14 +130,8 @@ func decodeRegisteredDevices(node *corev1.Node, snapshot *devicecatalog.Snapshot
 		key       string
 	}
 	candidates := make(map[string]candidate)
-	mode := NodeSplitMode(node)
-	// As in HAMi's scheduler, a node without the annotation follows the configured default.
-	if mode == "" && snapshot.Loaded() {
-		mode = ModeTemplate
-		if snapshot.HamiVnpuCore {
-			mode = VNPUModeHamiCore
-		}
-	}
+	caps := ResolveNodeCapabilities(node, snapshot)
+	mode := caps.SplitMode()
 	words := map[string]bool{}
 	for _, word := range snapshot.AscendCommonWords() {
 		if _, ok := node.Annotations[registerAnnotationPrefix+word]; ok {
@@ -171,11 +165,22 @@ func decodeRegisteredDevices(node *corev1.Node, snapshot *devicecatalog.Snapshot
 			if device.ID == "" || device.Type != commonWord {
 				return nil, fmt.Errorf("decode %s on node %s: device id/type does not match commonWord %q", annotationKey, node.Name, commonWord)
 			}
-			// The plugin reports physical AI Core count in hard mode (for
-			// example 20), while WebUI's allocation contract is a normalized
-			// whole-card percentage. Keep the inventory denominator consistent
-			// with template shares and hami-core mode.
-			device.Devcore = 100
+			// Soft-slice backends (hami-core and ENPU) normalize positive physical
+			// AI Core counts (<= 100) to 100% while preserving oversell budgets (> 100);
+			// non-positive values mark compute capacity explicitly unavailable so
+			// downstream readers never backfill them to 100.
+			if caps.SoftSlice() {
+				if device.Devcore > 0 {
+					device.Devcore = int32(hamiCorePercentBudget(int64(device.Devcore)))
+					device.CoreCapacityUnavailable = false
+				} else {
+					device.Devcore = 0
+					device.CoreCapacityUnavailable = true
+				}
+			} else {
+				device.Devcore = hamiCorePercentBase
+				device.CoreCapacityUnavailable = false
+			}
 			device.Mode = mode
 			device.Unconfigured = snapshot.Loaded() && !configured
 			incoming := candidate{device: device, reported: reported, hasReport: hasReport, key: annotationKey}
