@@ -356,25 +356,37 @@ export function createMockBackend({ host = '127.0.0.1' } = {}) {
       }
       const points = [{ at: start, value: 20 }, { at: end, value: 42 }]
       const state = { state: 'known', reason: '', params: {}, source: 'prometheus', scope: 'device', observedAt: end }
+      const missingState = { state: 'unknown', reason: 'sample_missing', params: {}, source: 'prometheus', scope: 'container', observedAt: end }
+      const containerSeries = [
+        { metric: 'compute_quota_utilization_percent', unit: 'percent', state, points: [{ at: start, value: 175 }, { at: end, value: 100 }] },
+        { metric: 'compute_board_activity_percent', unit: 'percent', state, points: [{ at: start, value: 35 }, { at: end, value: 35 }] },
+        { metric: 'compute_instance_activity_percent', unit: 'percent', state: missingState, points: [] },
+        { metric: 'compute_utilization_percent', unit: 'percent', state: missingState, points: [] },
+        { metric: 'memory_utilization_percent', unit: 'percent', state, points: [{ at: start, value: 40 }, { at: end, value: 50 }] },
+        { metric: 'memory_used_bytes', unit: 'bytes', state, points: [{ at: start, value: 4 * 1024 ** 3 }, { at: end, value: 5 * 1024 ** 3 }] },
+        { metric: 'memory_allocated_bytes', unit: 'bytes', state, points: [{ at: start, value: 10 * 1024 ** 3 }, { at: end, value: 10 * 1024 ** 3 }] },
+      ]
       payload = {
         scope,
         start,
         end,
         stepSeconds: 60,
-        series: [
-          ...[
-            'compute_allocation_percent',
-            'memory_allocation_percent',
-            'compute_utilization_percent',
-            'memory_utilization_percent',
-          ].map((metric) => ({ metric, unit: 'percent', state, points })),
-          ...(scope === 'device'
-            ? [
-                { metric: 'temperature_celsius', unit: 'celsius', state, points },
-                { metric: 'power_watts', unit: 'watts', state, points },
-              ]
-            : []),
-        ],
+        series: scope === 'container'
+          ? containerSeries
+          : [
+              ...[
+                'compute_allocation_percent',
+                'memory_allocation_percent',
+                'compute_utilization_percent',
+                'memory_utilization_percent',
+              ].map((metric) => ({ metric, unit: 'percent', state, points })),
+              ...(scope === 'device'
+                ? [
+                    { metric: 'temperature_celsius', unit: 'celsius', state, points },
+                    { metric: 'power_watts', unit: 'watts', state, points },
+                  ]
+                : []),
+            ],
       }
     }
 

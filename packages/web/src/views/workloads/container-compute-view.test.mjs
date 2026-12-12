@@ -15,6 +15,7 @@ const translations = {
   'task.compute.avgBoardActivity': 'Avg Card Compute Activity',
   'task.compute.computeUsage': 'Utilization',
   'task.compute.avgComputeUsage': 'Avg utilization',
+  'task.compute.migInstanceActivity': 'MIG instance utilization',
   'task.compute.neutralLabel': 'Utilization',
   'task.compute.computeQuota': 'Quota',
   'task.memoryTrend.cardTitle': 'GPU Memory',
@@ -325,4 +326,72 @@ test('trailing null sample displays -- for current readout while preserving hist
     { key: 'memory-util', emphasis: 'primary', label: 'Utilization', value: '--' },
     { key: 'memory-bytes', emphasis: 'secondary', label: 'Used / Quota', value: '--' },
   ]);
+});
+
+test('MIG containers render DCGM instance utilization without a 100% quota reference line', () => {
+  const t0 = 1760000000000;
+  const t1 = t0 + 30000;
+  const view = buildContainerComputeView({
+    detail: {
+      vendor: 'NVIDIA',
+      allocationShape: 'mig',
+      allocatedDevices: 1,
+      deviceIds: ['GPU-MIG-0'],
+      devices: [{ allocationShape: 'mig', type: 'NVIDIA-A100' }],
+    },
+    seriesByMetric: {
+      compute_instance_activity_percent: readySeries([[t0, 59.3], [t1, 79.54]]),
+    },
+    t,
+  });
+  assert.equal(view.mode, 'migInstance');
+  assert.equal(view.legendName, 'MIG instance utilization');
+  assert.equal(view.referenceLine, null);
+  assert.equal(view.tooltipExtraRows, null);
+  assert.deepEqual(view.readouts, [
+    { key: 'mig-instance', emphasis: 'primary', label: 'MIG instance utilization', value: '79.5%' },
+  ]);
+
+  const trailingNullMig = buildContainerComputeView({
+    detail: { vendor: 'NVIDIA', allocationShape: 'mig', deviceIds: ['GPU-MIG-0'] },
+    seriesByMetric: {
+      compute_instance_activity_percent: readySeries([[t0, 49.6], [t1, null]]),
+    },
+    t,
+  });
+  assert.equal(trailingNullMig.mode, 'migInstance');
+  assert.equal(trailingNullMig.readouts[0].value, '--');
+});
+
+test('quota view handles null, 100%, and 175% endpoints with same-timestamp board activity across 1 and 8 cards', () => {
+  const t0 = 1760000000000;
+  const t1 = t0 + 30000;
+  for (const [cardCount, activityLabel] of [[1, 'Card Compute Activity'], [8, 'Avg Card Compute Activity']]) {
+    const detail = {
+      vendor: 'NVIDIA',
+      allocationShape: 'soft',
+      allocatedCores: 20 * cardCount,
+      allocatedCoresKnown: true,
+      allocatedDevices: cardCount,
+      deviceIds: Array.from({ length: cardCount }, (_, i) => `GPU-${i}`),
+    };
+    for (const [endQuota, wantPrimary] of [[null, '--'], [100, '100.0%'], [175, '175.0%']]) {
+      const view = buildContainerComputeView({
+        detail,
+        seriesByMetric: {
+          compute_quota_utilization_percent: readySeries([[t0, 175], [t1, endQuota]]),
+          compute_board_activity_percent: readySeries([[t0, 35], [t1, 35]]),
+        },
+        t,
+      });
+      assert.equal(view.mode, 'quota');
+      assert.deepEqual(view.readouts, [
+        { key: 'quota', emphasis: 'primary', label: 'Quota Utilization', value: wantPrimary },
+        { key: 'board-activity', emphasis: 'secondary', label: activityLabel, value: '35.0%' },
+      ]);
+      assert.deepEqual(view.tooltipExtraRows(t1).map((r) => [r.name, r.value]), [
+        [activityLabel, '35.0%'],
+      ]);
+    }
+  }
 });

@@ -778,6 +778,11 @@ const CONTAINER_TREND_METRICS = Object.freeze([
     sectionIndex: 'compute',
   },
   {
+    key: 'computeInstance',
+    metric: 'compute_instance_activity_percent',
+    sectionIndex: 'compute',
+  },
+  {
     key: 'computeVdev',
     metric: 'compute_utilization_percent',
     sectionIndex: 'compute',

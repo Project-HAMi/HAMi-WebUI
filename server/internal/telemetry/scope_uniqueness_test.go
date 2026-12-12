@@ -50,8 +50,8 @@ func TestHistoricalTrendQueriesInjectScopeIntoEverySelectorLeaf(t *testing.T) {
 		}
 	}
 
-	if len(seen) != 4+4+6+6 {
-		t.Fatalf("recorded queries = %d, want 20", len(seen))
+	if len(seen) != 4+4+6+7 {
+		t.Fatalf("recorded queries = %d, want 21", len(seen))
 	}
 	for i, q := range seen {
 		promtest.AssertEveryLeafScoped(t, "historical-trend", q, 1, `env="prod"`, `k8s_cluster="sh-01"`)
@@ -65,7 +65,7 @@ func TestHistoricalTrendQueriesInjectScopeIntoEverySelectorLeaf(t *testing.T) {
 			if !strings.Contains(q, ") == (1)") {
 				t.Fatalf("physical/sensor query[%d] missing single-producer uniqueness guard: %s", i, q)
 			}
-		} else if i < 17 {
+		} else if i < 18 {
 			if !strings.Contains(q, "count((hami_webui_container_allocated_slots") {
 				t.Fatalf("schema-2 container query[%d] missing allocation producer-count guard: %s", i, q)
 			}
@@ -98,6 +98,39 @@ func TestContainerMemoryTrendQueryStaysCompactUnderLargeExternalScope(t *testing
 		if len(rendered) >= 12_000 {
 			t.Fatalf("%s rendered query length %d >= 12000 bytes (must stay well below VM 16384 limit)", spec.metric, len(rendered))
 		}
+	}
+}
+
+func TestContainerMigInstanceTrendUsesDCGMBasisAndSlotWeighting(t *testing.T) {
+	specs := buildContainerTrendSpecs("ml", "mig-worker", "trainer", "pod-uid-mig")
+	var migSpec *namedTrendSpec
+	for i := range specs {
+		if specs[i].metric == "compute_instance_activity_percent" {
+			migSpec = &specs[i]
+			break
+		}
+	}
+	if migSpec == nil {
+		t.Fatal("missing compute_instance_activity_percent trend spec")
+	}
+	rendered, err := migSpec.query.Render(prom.Scope{})
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	if !strings.Contains(rendered, `basis="mig_instance_dcgm"`) {
+		t.Fatalf("MIG container trend must query basis=\"mig_instance_dcgm\", got:\n%s", rendered)
+	}
+	if strings.Contains(rendered, `basis="mig_instance"`) {
+		t.Fatalf("MIG container trend must not query legacy basis=\"mig_instance\", got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "* on (node_uid, provider, device_id)") {
+		t.Fatalf("MIG container trend must slot-weight parent cards by allocated slots, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "count by (node_uid, provider, device_id)") {
+		t.Fatalf("MIG container trend must filter both multiplication operands to unique per-card series before `*` to prevent many-to-many errors, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "sum((hami_webui_container_allocated_slots") {
+		t.Fatalf("MIG container trend missing slot-sum denominator, got:\n%s", rendered)
 	}
 }
 

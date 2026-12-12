@@ -210,6 +210,8 @@ export interface DeviceItem {
   migInstanceMemory?: MigInstanceMemory | null;
   registrationId?: string;
   nodeSchedulable?: boolean;
+  utilizationReason?: string;
+  memoryUsageReason?: string;
 }
 
 export interface MigInstanceMemory {

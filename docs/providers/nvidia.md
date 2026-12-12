@@ -55,4 +55,46 @@ The layout is built from the workload list, so it has that list's limits:
 - HAMi v2.10.0 records the container slot of an allocation incorrectly when a
   Pod has init or sidecar containers that request no GPU
   ([HAMi#2723](https://github.com/Project-HAMi/HAMi/pull/2723), fixed after
-  that release), so such an allocation can appear under another container.
+  that release). WebUI remaps container slot indices when the Pod's allocation
+  and MIG reservation annotations agree; otherwise such allocations can appear
+  under another container.
+
+## Physical and container telemetry
+
+- **DCGM physical attribution:** WebUI reads physical GPU utilization, memory,
+  temperature, power, and XID error codes from DCGM exporter. Standard
+  Kubernetes PodMapper whole-GPU series (`pod`/`namespace`/`container` labels
+  attached to a physical GPU reading) are accepted when no unlabelled physical
+  copy exists and all copies agree on target, timestamp, and value; virtual-GPU
+  rows (`vgpu`, `pod_uid`) and conflicting multi-target series are rejected.
+  When physical readings are unavailable due to an exporter outage (`up = 0`),
+  stale samples, ambiguity, or query errors, card detail displays the concrete
+  reason instead of a silent `--`.
+- **MIG compute slice allocation:** When a MIG GPU's registered `migProfiles`
+  corroborate its full hardware compute slice denominator (for example 7 slices
+  on A100/H100), WebUI computes exact slice fractions (`n/D`) for each verified
+  reservation across cluster overview, nodes, cards, workloads, and historical
+  trends without rounding intermediate percentages. MIG cards without verified
+  profiles stay excluded from compute allocation ratios.
+- **Dynamic MIG telemetry:** For dynamic MIG reservations, WebUI reads
+  container memory (`hami_vgpu_memory_used_bytes`) from `vGPUmonitor` by each
+  runtime `MIG-...` UUID recorded in `hami.io/vgpu-mig-allocations`, and derives
+  MIG container utilization plus slice-weighted whole-card MIG compute
+  utilization (`sum(sliceCount_i * gr_active_i) / totalSlices`) from external
+  DCGM profiling (`DCGM_FI_PROF_GR_ENGINE_ACTIVE` or
+  `DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO`) across DCGM `3.x` and `4.x`. Container
+  utilization requires unique instance ownership and sample timestamps after the
+  running container's start time; whole-card weighted utilization additionally
+  verifies single-CI-per-GI coverage against the same-target `FB_USED` witness
+  set and active bound Pods so partial drops never under-report. On MIG clusters
+  that also want whole-card temperature and power sensors alongside MIG metrics,
+  use an external `dcgm-exporter` `4.10.0+` (`dcgm-exporter.enabled=false`).
+- **Container compute dual-view:** For HAMi-core containers with a confirmed
+  positive compute quota, WebUI displays both **Quota Utilization**
+  (`100 * activity / quota`, uncapped so elastic borrowing above the quota is
+  visible against a 100% reference line) and **Board SM Activity** (raw
+  container process SM activity on the physical card scale, averaged per card
+  on multi-GPU allocations). Unlimited (`gpucores=0`) containers default to
+  Board SM Activity without fabricating a quota denominator. Historical trends
+  pair observations per timestamp against the container's allocated device set
+  so partial or unregistered cards never produce inflated averages.
