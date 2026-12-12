@@ -122,8 +122,9 @@ func (inventoryDialect) ReadDevice(
 
 // selectDCGMPhysical selects a physical-card observation, not a workload usage
 // source. Multiple scrape targets remain ambiguous even if their values agree.
-// Workload-sensitive families require a physical row; only known copy families
-// may fold workload-labelled copies from the same entity and original sample.
+// Workload-sensitive families reject virtual-GPU/derived rows, prefer unlabelled
+// physical rows when present, and accept verified Kubernetes PodMapper whole-GPU
+// rows when no unlabelled physical row exists.
 func selectDCGMPhysical(
 	spec dcgmMetricSpec,
 	uuid, node string,
@@ -140,10 +141,11 @@ func selectDCGMPhysical(
 	if strings.HasPrefix(uuid, "MIG-") {
 		return provider.TelemetrySelection{}, fmt.Errorf("%w: requested identity is a MIG instance", provider.ErrTelemetryMissing)
 	}
-	var selected *provider.TelemetrySelection
-	var rejected error
-	valuesByName := map[string]float64{}
-	identities := map[string]string{}
+	var (
+		rejected    error
+		unlabelled  []provider.TelemetrySelection
+		podLabelled []provider.TelemetrySelection
+	)
 	for _, sample := range candidates {
 		name := sample.Labels["__name__"]
 		scale := spec.LegacyScale
@@ -185,28 +187,69 @@ func selectDCGMPhysical(
 		if context.Ambiguous {
 			return provider.TelemetrySelection{}, fmt.Errorf("%w: multiple active targets share the source identity", provider.ErrTelemetryAmbiguous)
 		}
-		if spec.WorkloadSensitive && dcgmHasBusinessIdentity(sample.Labels, context) {
+		if spec.WorkloadSensitive && dcgmIsVirtualGPURow(sample.Labels, context) {
 			rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryAmbiguous)
 			continue
 		}
+		hasPodMapper := dcgmHasPodMapperIdentity(sample.Labels, context)
 		// Physical GPU utilization stays within [0, 100]; workload-attributed pod
-		// rows can exceed 1.0 when DCGM sums processes and are excluded above.
+		// rows can exceed 1.0 when DCGM sums processes and are treated as ambiguous.
 		// Fan speed ratio is intentionally unbounded above 1.0 to match NVIDIA DCGM.
-		if (spec.LegacyName == "DCGM_FI_DEV_GPU_UTIL" && value > 100) ||
-			(spec.IntegerCode && math.Trunc(value) != value) {
+		if spec.LegacyName == "DCGM_FI_DEV_GPU_UTIL" && value > 100 {
+			if spec.WorkloadSensitive && hasPodMapper {
+				rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryAmbiguous)
+			} else {
+				rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryInvalid)
+			}
+			continue
+		}
+		if spec.IntegerCode && math.Trunc(value) != value {
 			rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryInvalid)
 			continue
 		}
-		if err := dcgmMergeIdentity(identities, sample.Labels); err != nil {
+		candidate := provider.TelemetrySelection{Value: value, Source: source, Node: node, RawName: name, SampleAt: sample.SampleAt, Labels: sample.Labels}
+		if spec.WorkloadSensitive && hasPodMapper {
+			podLabelled = append(podLabelled, candidate)
+		} else {
+			unlabelled = append(unlabelled, candidate)
+		}
+	}
+
+	pool := unlabelled
+	if len(pool) == 0 && len(podLabelled) > 0 {
+		pool = podLabelled
+	}
+	if len(pool) == 0 {
+		if rejected != nil {
+			return provider.TelemetrySelection{}, rejected
+		}
+		return provider.TelemetrySelection{}, provider.ErrTelemetryMissing
+	}
+	// Even when unlabelled physical rows take precedence over PodMapper copies,
+	// multiple active scrape targets for the same GPU remain ambiguous.
+	if len(unlabelled) > 0 && len(podLabelled) > 0 {
+		primarySource := unlabelled[0].Source
+		for _, extra := range podLabelled {
+			if extra.Source != primarySource {
+				return provider.TelemetrySelection{}, fmt.Errorf("%w: qualified samples disagree in target", provider.ErrTelemetryAmbiguous)
+			}
+		}
+	}
+
+	var selected *provider.TelemetrySelection
+	valuesByName := map[string]float64{}
+	identities := map[string]string{}
+	for i := range pool {
+		candidate := pool[i]
+		if err := dcgmMergeIdentity(identities, candidate.Labels); err != nil {
 			return provider.TelemetrySelection{}, err
 		}
 		// Same-name copies must agree exactly, even if a previously selected
 		// alternate name is within the small unit-conversion rounding tolerance.
-		if previous, ok := valuesByName[name]; ok && previous != value {
+		if previous, ok := valuesByName[candidate.RawName]; ok && previous != candidate.Value {
 			return provider.TelemetrySelection{}, fmt.Errorf("%w: same-name copies disagree", provider.ErrTelemetryAmbiguous)
 		}
-		valuesByName[name] = value
-		candidate := provider.TelemetrySelection{Value: value, Source: source, Node: node, RawName: name, SampleAt: sample.SampleAt, Labels: sample.Labels}
+		valuesByName[candidate.RawName] = candidate.Value
 		if selected == nil {
 			selected = &candidate
 			continue
@@ -219,20 +262,26 @@ func selectDCGMPhysical(
 			selected = &candidate
 		}
 	}
-	if selected != nil {
-		// Retain identity from every equivalent copy, including labels omitted by the preferred alias.
-		selected.Labels = maps.Clone(selected.Labels)
-		maps.Copy(selected.Labels, identities)
-		return *selected, nil
-	}
-	if rejected != nil {
-		return provider.TelemetrySelection{}, rejected
-	}
-	return provider.TelemetrySelection{}, provider.ErrTelemetryMissing
+	// Retain identity from every equivalent copy, including labels omitted by the preferred alias.
+	selected.Labels = maps.Clone(selected.Labels)
+	maps.Copy(selected.Labels, identities)
+	return *selected, nil
 }
 
-func dcgmHasBusinessIdentity(labels map[string]string, evidence provider.TelemetryTargetEvidence) bool {
-	for _, key := range []string{"pod", "exported_pod", "container", "exported_container", "namespace", "exported_namespace", "vgpu", "pod_uid", "exported_pod_uid"} {
+// Virtual-GPU / per-container identity labels that distinguish derived rows from physical device samples.
+var dcgmVirtualIdentityLabels = []string{"vgpu", "exported_vgpu", "pod_uid", "exported_pod_uid"}
+
+func dcgmIsVirtualGPURow(labels map[string]string, evidence provider.TelemetryTargetEvidence) bool {
+	for _, key := range dcgmVirtualIdentityLabels {
+		if value := labels[key]; value != "" && evidence.TargetLabels[key] != value {
+			return true
+		}
+	}
+	return false
+}
+
+func dcgmHasPodMapperIdentity(labels map[string]string, evidence provider.TelemetryTargetEvidence) bool {
+	for _, key := range []string{"pod", "exported_pod", "container", "exported_container", "namespace", "exported_namespace"} {
 		if value := labels[key]; value != "" && evidence.TargetLabels[key] != value {
 			return true
 		}

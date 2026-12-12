@@ -597,16 +597,16 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 			hasMemUsed, hasMemSize, hasCoreUtil          bool
 			obsEntry                                     resourceview.DeviceObservation
 		)
-		if obs, observed := lookupDeviceObservation(observations, provider, device.NodeName, device.NodeUid, device.Id, device.AliasId); observed {
-			if usedBytes, known := obs.MemoryUsedBytes.KnownValue(); known {
+		if hasRawObs && hasPhysicalObservation(rawObs) {
+			if usedBytes, known := rawObs.MemoryUsedBytes.KnownValue(); known {
 				deviceMemUsed = float32(usedBytes / bytesPerMiB)
 				hasMemUsed = true
 			}
-			if totalBytes, known := obs.MemoryPhysicalBytes.KnownValue(); known {
+			if totalBytes, known := rawObs.MemoryPhysicalBytes.KnownValue(); known {
 				deviceMemSize = float32(totalBytes / bytesPerMiB)
 				hasMemSize = true
 			}
-			if utilRatio, known := obs.UtilizationRatio.KnownValue(); known {
+			if utilRatio, known := rawObs.UtilizationRatio.KnownValue(); known {
 				actualCoreUtil = float32(utilRatio * 100)
 				hasCoreUtil = true
 			}

@@ -207,6 +207,85 @@ func TestDCGMTelemetryDialectPodRatioAboveOneAndMIGRows(t *testing.T) {
 		}
 	})
 
+	t.Run("standard PodMapper whole-GPU rows are accepted while vgpu and conflicting pod rows are rejected", func(t *testing.T) {
+		for name, podLabels := range map[string]map[string]string{
+			"direct pod labels":   {"pod": "trainer-0", "namespace": "ml", "container": "worker"},
+			"exported pod labels": {"exported_pod": "trainer-0", "exported_namespace": "ml", "exported_container": "worker"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				rows := provider.TelemetryRawFamilies{
+					"DCGM_FI_DEV_GPU_UTIL": {makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 62, sampled, target, podLabels)},
+					"DCGM_FI_DEV_FB_USED":  {makeDCGMSample("DCGM_FI_DEV_FB_USED", 10240, sampled, target, podLabels)},
+					"DCGM_FI_DEV_FB_FREE":  {makeDCGMSample("DCGM_FI_DEV_FB_FREE", 30720, sampled, target, podLabels)},
+				}
+				got := dialect.ReadDevice(card, rows, at, nil, targets)
+				assertReadingValue(t, "Util", got.Util, 62)
+				assertReadingValue(t, "Used", got.Used, 10240)
+				assertReadingValue(t, "Total", got.Total, 40960)
+			})
+		}
+
+		// Prefer unlabelled physical row over PodMapper copy on the same target.
+		both := provider.TelemetryRawFamilies{
+			"DCGM_FI_DEV_GPU_UTIL": {
+				makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 35, sampled, target, map[string]string{"pod": "trainer-0", "namespace": "ml"}),
+				makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 62, sampled, target, nil),
+			},
+		}
+		assertReadingValue(t, "Util(prefer unlabelled)", dialect.ReadDevice(card, both, at, nil, targets).Util, 62)
+
+		// Virtual-GPU derived rows (vgpu / exported_vgpu / pod_uid / exported_pod_uid) remain rejected.
+		for _, extra := range []map[string]string{
+			{"vgpu": "0", "pod": "trainer-0", "namespace": "ml"},
+			{"exported_vgpu": "guest", "pod": "trainer-0", "namespace": "ml"},
+			{"pod_uid": "uid-1", "pod": "trainer-0", "namespace": "ml"},
+			{"exported_pod_uid": "uid-1", "pod": "trainer-0", "namespace": "ml"},
+		} {
+			rows := provider.TelemetryRawFamilies{
+				"DCGM_FI_DEV_GPU_UTIL": {makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 45, sampled, target, extra)},
+			}
+			if got := dialect.ReadDevice(card, rows, at, nil, targets).Util; !errors.Is(got.Err, provider.ErrTelemetryAmbiguous) {
+				t.Fatalf("vgpu/pod_uid row %v err = %v, want ErrTelemetryAmbiguous", extra, got.Err)
+			}
+		}
+
+		// Target-attached labels matching the scrape target itself stay accepted on physical rows.
+		targetWithVgpu := map[provider.TelemetryTarget]provider.TelemetryTargetEvidence{
+			target: {TargetLabels: map[string]string{"job": target.Job, "instance": target.Instance, "node": "gpu-node-1", "vgpu": "host"}},
+		}
+		targetInherited := provider.TelemetryRawFamilies{
+			"DCGM_FI_DEV_GPU_UTIL": {makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 54, sampled, target, map[string]string{"vgpu": "host"})},
+		}
+		assertReadingValue(t, "Util(target-inherited vgpu)", dialect.ReadDevice(card, targetInherited, at, nil, targetWithVgpu).Util, 54)
+
+		// Conflicting per-pod rows without an unlabelled physical row are rejected.
+		conflicting := provider.TelemetryRawFamilies{
+			"DCGM_FI_DEV_GPU_UTIL": {
+				makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 30, sampled, target, map[string]string{"pod": "pod-a", "namespace": "ml"}),
+				makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 70, sampled, target, map[string]string{"pod": "pod-b", "namespace": "ml"}),
+			},
+		}
+		if got := dialect.ReadDevice(card, conflicting, at, nil, targets).Util; !errors.Is(got.Err, provider.ErrTelemetryAmbiguous) {
+			t.Fatalf("conflicting pod rows err = %v, want ErrTelemetryAmbiguous", got.Err)
+		}
+
+		// Cross-target PodMapper row alongside an unlabelled physical row stays ambiguous.
+		otherTarget := provider.TelemetryTarget{Job: "dcgm-exporter", Instance: "10.0.0.2:9400"}
+		twoTargets := map[provider.TelemetryTarget]provider.TelemetryTargetEvidence{
+			target:      targets[target],
+			otherTarget: {TargetLabels: map[string]string{"job": otherTarget.Job, "instance": otherTarget.Instance, "node": "gpu-node-1"}},
+		}
+		crossTarget := provider.TelemetryRawFamilies{
+			"DCGM_FI_DEV_GPU_UTIL": {
+				makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 62, sampled, target, nil),
+				makeDCGMSample("DCGM_FI_DEV_GPU_UTIL", 62, sampled, otherTarget, map[string]string{"pod": "trainer-0"}),
+			},
+		}
+		if got := dialect.ReadDevice(card, crossTarget, at, nil, twoTargets).Util; !errors.Is(got.Err, provider.ErrTelemetryAmbiguous) {
+			t.Fatalf("cross-target unlabelled+pod err = %v, want ErrTelemetryAmbiguous", got.Err)
+		}
+	})
+
 	t.Run("physical utilization ratio above 1 fails range check", func(t *testing.T) {
 		rows := provider.TelemetryRawFamilies{
 			"DCGM_FI_DEV_GPU_UTIL_RATIO": {
