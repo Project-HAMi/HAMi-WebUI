@@ -102,6 +102,38 @@
           "type": "string",
           "minLength": 1
         },
+        "externalLabelMatchers": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^([A-Za-z][A-Za-z0-9_]*|_([A-Za-z0-9][A-Za-z0-9_]*)?)$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "headers": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["existingSecret", "key"],
+            "properties": {
+              "existingSecret": {
+                "type": "string",
+                "minLength": 1
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9._-]+$"
+              }
+            }
+          }
+        },
         "authorization": {
           "type": "object",
           "additionalProperties": false,

@@ -1,10 +1,10 @@
 package hygon
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
+	"vgpu/internal/data/prom"
 	"vgpu/internal/provider"
 	"vgpu/internal/resourceview"
 )
@@ -24,16 +24,18 @@ func hygonMetricNames(providerName string) (utilization, used, total string) {
 	return prefix + "_utilizationrate", prefix + "_usedmemory_bytes", prefix + "_memorycap_bytes"
 }
 
-func (d inventoryDialect) SourceName() string   { return strings.ToLower(d.Name()) + "_exporter" }
-func (inventoryDialect) MemoryScale() float64   { return 1 }
+func (d inventoryDialect) SourceName() string { return strings.ToLower(d.Name()) + "_exporter" }
+func (inventoryDialect) MemoryScale() float64 { return 1 }
 
 func (inventoryDialect) BatchKey(device resourceview.Device) (string, bool) {
 	return device.Identity.Node, true
 }
 
-func (d inventoryDialect) QuerySpec(escapedKeys []string) ([]string, string) {
+func (d inventoryDialect) QuerySpec(escapedKeys []string) ([]string, []prom.Matcher) {
 	utilName, usedName, totalName := hygonMetricNames(d.Name())
-	return []string{utilName, usedName, totalName}, fmt.Sprintf("node=~%q", strings.Join(escapedKeys, "|"))
+	return []string{utilName, usedName, totalName}, []prom.Matcher{
+		prom.Re("node", strings.Join(escapedKeys, "|")),
+	}
 }
 
 func (d inventoryDialect) SampleKey(labels map[string]string) string {

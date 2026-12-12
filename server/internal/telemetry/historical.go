@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,9 +39,9 @@ const (
 // ErrInvalidTrendsQuery indicates invalid scope, entity identity, time window, or step input.
 var ErrInvalidTrendsQuery = errors.New("invalid telemetry trends query")
 
-// RangeQuerier executes bounded Prometheus range queries.
+// RangeQuerier executes bounded, typed Prometheus range queries.
 type RangeQuerier interface {
-	QueryRange(ctx context.Context, query string, r promv1.Range) (model.Value, error)
+	Range(ctx context.Context, expr prom.Expr, r promv1.Range) (prom.Result, error)
 }
 
 type cachedTrend struct {
@@ -119,7 +120,7 @@ type parsedTrendsQuery struct {
 type namedTrendSpec struct {
 	metric string
 	unit   string
-	query  string
+	query  prom.Expr
 }
 
 func (r *HistoricalObservationReader) clockNow() time.Time {
@@ -181,6 +182,17 @@ func (r *HistoricalObservationReader) trends(
 	}
 
 	key := parsed.cacheKey()
+	reqCtx := ctx
+	if pinner, ok := r.querier.(headerPinner); ok {
+		pinnedCtx, fp, fpErr := pinner.PinHeaders(ctx)
+		if fpErr != nil {
+			return r.unavailableReply(parsed, "prom_unavailable"), nil
+		}
+		reqCtx = pinnedCtx
+		if fp != "" {
+			key += "|hdr=" + fp
+		}
+	}
 	now := r.clockNow()
 
 	var f *trendFlight
@@ -198,7 +210,9 @@ func (r *HistoricalObservationReader) trends(
 		f = existing
 		r.cacheMu.Unlock()
 	} else {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), r.effectiveTimeout())
+		// Preserve pinned routing headers while detaching caller cancellation so
+		// other waiters for the same routing identity are not aborted.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), r.effectiveTimeout())
 		f = &trendFlight{
 			done:    make(chan struct{}),
 			cancel:  cancel,
@@ -233,6 +247,10 @@ func (r *HistoricalObservationReader) trends(
 		r.cacheMu.Unlock()
 		return nil, ctx.Err()
 	}
+}
+
+type headerPinner interface {
+	PinHeaders(context.Context) (context.Context, string, error)
 }
 
 func (r *HistoricalObservationReader) runFlight(fetchCtx context.Context, cancel context.CancelFunc, key string, f *trendFlight, parsed parsedTrendsQuery) {
@@ -316,7 +334,7 @@ func (r *HistoricalObservationReader) fetchTrends(ctx context.Context, q parsedT
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, "circuit_open", grid))
 			continue
 		}
-		value, err := r.querier.QueryRange(ctx, spec.query, promRange)
+		res, err := r.querier.Range(ctx, spec.query, promRange)
 		if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return nil, false
@@ -329,7 +347,12 @@ func (r *HistoricalObservationReader) fetchTrends(ctx context.Context, q parsedT
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, reason, grid))
 			continue
 		}
-		matrix, ok := value.(model.Matrix)
+		if len(res.Warnings) > 0 {
+			cacheable = false
+			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, "partial_response", grid))
+			continue
+		}
+		matrix, ok := res.Value.(model.Matrix)
 		if !ok {
 			cacheable = false
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, "invalid_response", grid))
@@ -667,174 +690,227 @@ func buildTrendSpecs(q parsedTrendsQuery) []namedTrendSpec {
 	if q.scope == "container" {
 		return buildContainerTrendSpecs(q.namespace, q.pod, q.container, q.podUID, q.expectedDeviceCount, q.expectedVgpuCount)
 	}
-	var extraFilter string
+	var extraMatchers []prom.Matcher
 	switch q.scope {
 	case "node":
-		extraFilter = fmt.Sprintf("node=%s,node_uid=%s", strconv.Quote(q.node), strconv.Quote(q.nodeUID))
+		extraMatchers = []prom.Matcher{prom.Eq("node", q.node), prom.Eq("node_uid", q.nodeUID)}
 	case "device":
-		extraFilter = fmt.Sprintf("device_id=%s", strconv.Quote(q.deviceID))
+		extraMatchers = []prom.Matcher{prom.Eq("device_id", q.deviceID)}
 		if q.nodeUID != "" {
-			extraFilter += fmt.Sprintf(",node_uid=%s", strconv.Quote(q.nodeUID))
+			extraMatchers = append(extraMatchers, prom.Eq("node_uid", q.nodeUID))
 		}
 	}
-	specs := buildPhysicalTrendSpecs(extraFilter)
+	specs := buildPhysicalTrendSpecs(extraMatchers)
 	if q.scope == "device" {
 		specs = append(specs, buildDeviceSensorTrendSpecs(q.deviceID)...)
 	}
 	return specs
 }
 
+// uniqueBy keeps only series with a single producer per groupLabels at each
+// evaluation step (or a single series overall when groupLabels is empty).
+// Duplicate exporters or un-deduplicated sources are dropped instead of being
+// averaged or silently taking min/max.
+func uniqueBy(series prom.Expr, groupLabels []string) prom.Expr {
+	return prom.And(
+		series,
+		prom.Cmp(prom.CmpEq, prom.Count(series, groupLabels...), prom.Scalar(1)),
+		prom.On(groupLabels...),
+	)
+}
+
 func buildDeviceSensorTrendSpecs(deviceID string) []namedTrendSpec {
-	selector := fmt.Sprintf("device_uuid=%s", strconv.Quote(deviceID))
+	matchers := []prom.Matcher{prom.Eq("device_uuid", deviceID)}
 	if parts, err := resourceview.ParseDeviceID(deviceID); err == nil {
 		rawUUID := parts[2]
 		if parts[0] == "HCU" {
 			rawUUID = strings.TrimPrefix(rawUUID, "HCU-")
 		}
-		selector = fmt.Sprintf("node=%s,provider=%s,device_uuid=%s", strconv.Quote(parts[1]), strconv.Quote(parts[0]), strconv.Quote(rawUUID))
+		matchers = []prom.Matcher{
+			prom.Eq("node", parts[1]),
+			prom.Eq("provider", parts[0]),
+			prom.Eq("device_uuid", rawUUID),
+		}
 	}
 	return []namedTrendSpec{
 		{
 			metric: "temperature_celsius",
 			unit:   "celsius",
-			query:  fmt.Sprintf("avg(hami_device_temperature{%s})", selector),
+			query:  prom.Avg(uniqueBy(prom.Series("hami_device_temperature", matchers...), nil)),
 		},
 		{
 			metric: "power_watts",
 			unit:   "watts",
-			query:  fmt.Sprintf("avg(hami_device_power{%s})", selector),
+			query:  prom.Avg(uniqueBy(prom.Series("hami_device_power", matchers...), nil)),
 		},
 	}
 }
 
-func buildPhysicalTrendSpecs(extraSelector string) []namedTrendSpec {
-	const groupLabels = "device_id, node, provider"
-	const deviceMatch = "on (device_id, node, provider)"
+func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
+	groupLabels := []string{"provider", "node_uid", "device_id"}
 
-	metricSeries := func(field string, extra ...string) string {
-		parts := []string{`device_kind="physical"`}
-		if extraSelector != "" {
-			parts = append(parts, extraSelector)
-		}
-		for _, item := range extra {
-			if item != "" {
-				parts = append(parts, item)
-			}
-		}
-		return fmt.Sprintf("hami_webui_device_%s{%s}", field, strings.Join(parts, ","))
+	metricSeries := func(field string, extra ...prom.Matcher) prom.Expr {
+		matchers := make([]prom.Matcher, 0, 1+len(extraMatchers)+len(extra))
+		matchers = append(matchers, prom.Eq("device_kind", "physical"))
+		matchers = append(matchers, extraMatchers...)
+		matchers = append(matchers, extra...)
+		return prom.Series("hami_webui_device_"+field, matchers...)
 	}
-	agreed := func(series string) string {
-		return fmt.Sprintf("(min by (%s) (%s) == max by (%s) (%s))", groupLabels, series, groupLabels, series)
+	uniqueSeries := func(series prom.Expr) prom.Expr {
+		return uniqueBy(series, groupLabels)
 	}
-	singleSource := func(series string) string {
-		sources := fmt.Sprintf("group by (%s, source) (%s)", groupLabels, series)
-		return fmt.Sprintf("(count by (%s) (%s) == 1)", groupLabels, sources)
-	}
-	pairedPercent := func(numerator, capacity, eligibility string) string {
-		fullPair := fmt.Sprintf("(%s >= 0) and (%s > 0)", numerator, capacity)
-		if eligibility != "" {
-			fullPair = fullPair + " and " + eligibility
+	pairedPercent := func(numerator, capacity, eligibility prom.Expr, checkLte bool) prom.Expr {
+		uNum := prom.Cmp(prom.CmpGte, uniqueSeries(numerator), prom.Scalar(0))
+		uCap := prom.Cmp(prom.CmpGt, uniqueSeries(capacity), prom.Scalar(0))
+		var validNum prom.Expr
+		if checkLte {
+			validNum = prom.Cmp(prom.CmpLte, uNum, uCap)
+		} else {
+			validNum = prom.And(uNum, uCap)
 		}
-		paired := fmt.Sprintf("group by (%s) (%s)", groupLabels, fullPair)
-		used := fmt.Sprintf("(%s >= 0)", agreed(numerator))
-		total := fmt.Sprintf("(%s > 0)", agreed(capacity))
-		amount := fmt.Sprintf("sum(%s and %s and %s)", used, total, paired)
-		size := fmt.Sprintf("sum(%s and %s and %s)", total, used, paired)
-		return fmt.Sprintf("100 * (%s) / (%s)", amount, size)
+		if !eligibility.IsZero() {
+			validNum = prom.And(validNum, eligibility)
+		}
+		validCap := prom.And(uCap, validNum)
+		return prom.Div(
+			prom.Mul(prom.Scalar(100), prom.Sum(validNum)),
+			prom.Sum(validCap),
+		)
 	}
 
 	unknownOcc := metricSeries("compute_unknown_occupancies")
-	configured := metricSeries("info", `configured="true"`)
-	computeElig := fmt.Sprintf("(%s == 0) and ignoring (configured, mode, resource, device_no, driver_version) %s and %s (%s == 0)",
-		unknownOcc, configured, deviceMatch, agreed(unknownOcc))
+	allInfo := metricSeries("info")
+	configuredInfo := prom.And(
+		metricSeries("info", prom.Eq("configured", "true")),
+		prom.Cmp(prom.CmpEq, prom.Count(allInfo, groupLabels...), prom.Scalar(1)),
+		prom.On(groupLabels...),
+	)
+	computeElig := prom.And(
+		prom.Cmp(prom.CmpEq, uniqueSeries(unknownOcc), prom.Scalar(0)),
+		configuredInfo,
+		prom.Ignoring("configured", "mode", "resource", "device_no", "driver_version"),
+	)
 
-	usage := metricSeries("utilization_ratio")
-	observedUsage := fmt.Sprintf("(%s and %s)", agreed(usage), singleSource(usage))
+	observedUsage := prom.Cmp(prom.CmpGte, uniqueSeries(metricSeries("utilization_ratio")), prom.Scalar(0))
 
 	memUsed := metricSeries("memory_used_bytes")
 	memPhysical := metricSeries("memory_physical_bytes")
-	memElig := fmt.Sprintf("(%s <= %s) and %s %s", memUsed, memPhysical, deviceMatch, singleSource(memUsed+" or "+memPhysical))
 
 	return []namedTrendSpec{
 		{
 			metric: "compute_allocation_percent",
 			unit:   "percent",
-			query:  pairedPercent(metricSeries("compute_allocated_ratio"), metricSeries("compute_capacity_ratio"), computeElig),
+			query:  pairedPercent(metricSeries("compute_allocated_ratio"), metricSeries("compute_capacity_ratio"), computeElig, false),
 		},
 		{
 			metric: "memory_allocation_percent",
 			unit:   "percent",
-			query:  pairedPercent(metricSeries("memory_allocated_bytes"), metricSeries("memory_capacity_bytes"), ""),
+			query:  pairedPercent(metricSeries("memory_allocated_bytes"), metricSeries("memory_capacity_bytes"), prom.Expr{}, false),
 		},
 		{
 			metric: "compute_utilization_percent",
 			unit:   "percent",
-			query:  fmt.Sprintf("100 * avg(%s)", observedUsage),
+			query:  prom.Mul(prom.Scalar(100), prom.Avg(observedUsage)),
 		},
 		{
 			metric: "memory_utilization_percent",
 			unit:   "percent",
-			query:  pairedPercent(memUsed, memPhysical, memElig),
+			query:  pairedPercent(memUsed, memPhysical, prom.Expr{}, true),
 		},
 	}
 }
 
 func buildContainerTrendSpecs(namespace, pod, container, podUID string, expectedDeviceCount, expectedVgpuCount int) []namedTrendSpec {
-	const groupLabels = "node, provider, device_uuid"
+	groupLabels := []string{"node", "provider", "device_uuid"}
 
-	baseSel := fmt.Sprintf("namespace_name=%s,pod_name=%s,container_name=%s",
-		strconv.Quote(namespace), strconv.Quote(pod), strconv.Quote(container))
-	allocSel := fmt.Sprintf("%s,container_pod_uuid=%s", baseSel, strconv.Quote(container+":"+podUID))
+	baseMatchers := []prom.Matcher{
+		prom.Eq("namespace_name", namespace),
+		prom.Eq("pod_name", pod),
+		prom.Eq("container_name", container),
+	}
+	allocMatchers := append(slices.Clone(baseMatchers), prom.Eq("container_pod_uuid", container+":"+podUID))
 
-	allocVgpu := fmt.Sprintf("(hami_container_vgpu_allocated{%s} > 0)", allocSel)
-	allocMem := fmt.Sprintf("(hami_container_vmemory_allocated{%s} and %s)", allocSel, allocVgpu)
-	pairedCore := fmt.Sprintf("(hami_container_core_util{%s} and ignoring (container_pod_uuid) %s)", baseSel, allocVgpu)
-	pairedMemUsed := fmt.Sprintf("(hami_container_memory_used{%s} and ignoring (container_pod_uuid) %s)", baseSel, allocMem)
+	posVgpu := prom.Cmp(prom.CmpGt, prom.Series("hami_container_vgpu_allocated", allocMatchers...), prom.Scalar(0))
+	posMemAlloc := prom.Cmp(prom.CmpGt, prom.Series("hami_container_vmemory_allocated", allocMatchers...), prom.Scalar(0))
+	allocMem := prom.And(posMemAlloc, posVgpu)
+	pairedCore := prom.And(
+		prom.Series("hami_container_core_util", baseMatchers...),
+		posVgpu,
+		prom.Ignoring("container_pod_uuid"),
+	)
+	pairedMemUsed := prom.And(
+		prom.Series("hami_container_memory_used", baseMatchers...),
+		posVgpu,
+		prom.Ignoring("container_pod_uuid"),
+	)
+	devices := prom.Max(posVgpu, groupLabels...)
 
-	devices := fmt.Sprintf("max by (%s) (%s)", groupLabels, allocVgpu)
-	compute := fmt.Sprintf("avg by (%s) (%s)", groupLabels, pairedCore)
-	memAlloc := fmt.Sprintf("max by (%s) (%s)", groupLabels, allocMem)
-	memUsed := fmt.Sprintf("avg by (%s) (%s)", groupLabels, pairedMemUsed)
+	// Gate memory ratio strictly on a positive allocation denominator rather
+	// than clamping zero denominators to 1 MiB. Because count(posVgpu) == count(devices)
+	// guarantees a single unique producer per (node, provider, device_uuid), each
+	// label-matched series in allocMem, pairedCore, and pairedMemUsed has at most
+	// one producer per device without nesting duplicate selectors.
+	memRatio := prom.Div(
+		prom.Mul(prom.Scalar(100), prom.Sum(pairedMemUsed)),
+		prom.Cmp(prom.CmpGt, prom.Sum(allocMem), prom.Scalar(0)),
+	)
 
 	if expectedDeviceCount > 0 && expectedVgpuCount >= expectedDeviceCount {
-		completeDevices := fmt.Sprintf("and on () (count(%s) == %d) and on () (sum(%s) == %d)",
-			devices, expectedDeviceCount, devices, expectedVgpuCount)
+		expDevices := prom.Scalar(float64(expectedDeviceCount))
+		expVgpu := prom.Scalar(float64(expectedVgpuCount))
+		withCompleteDevices := func(base prom.Expr) prom.Expr {
+			e := prom.And(base, prom.Cmp(prom.CmpEq, prom.Count(devices), expDevices), prom.On())
+			e = prom.And(e, prom.Cmp(prom.CmpEq, prom.Count(posVgpu), expDevices), prom.On())
+			return prom.And(e, prom.Cmp(prom.CmpEq, prom.Sum(posVgpu), expVgpu), prom.On())
+		}
+		computeQuery := prom.And(
+			withCompleteDevices(prom.Avg(pairedCore)),
+			prom.Cmp(prom.CmpEq, prom.Count(pairedCore), expDevices),
+			prom.On(),
+		)
+		memQuery := prom.And(
+			prom.And(
+				prom.And(
+					withCompleteDevices(memRatio),
+					prom.Cmp(prom.CmpEq, prom.Count(posMemAlloc), expDevices),
+					prom.On(),
+				),
+				prom.Cmp(prom.CmpEq, prom.Count(allocMem), expDevices),
+				prom.On(),
+			),
+			prom.Cmp(prom.CmpEq, prom.Count(pairedMemUsed), expDevices),
+			prom.On(),
+		)
 		return []namedTrendSpec{
-			{
-				metric: "compute_utilization_percent",
-				unit:   "percent",
-				query: fmt.Sprintf(
-					"(avg(%s)) %s and on () (count(%s) == %d)",
-					compute, completeDevices, compute, expectedDeviceCount,
-				),
-			},
-			{
-				metric: "memory_utilization_percent",
-				unit:   "percent",
-				query: fmt.Sprintf(
-					"(100 * sum(%s) / clamp_min(sum(%s), 1)) %s and on () (count(%s) == %d) and on () (count(%s) == %d)",
-					memUsed, memAlloc, completeDevices, memAlloc, expectedDeviceCount, memUsed, expectedDeviceCount,
-				),
-			},
+			{metric: "compute_utilization_percent", unit: "percent", query: computeQuery},
+			{metric: "memory_utilization_percent", unit: "percent", query: memQuery},
 		}
 	}
 
+	deviceCount := prom.Count(devices)
+	withUniqueDevices := func(base prom.Expr) prom.Expr {
+		return prom.And(base, prom.Cmp(prom.CmpEq, prom.Count(posVgpu), deviceCount), prom.On())
+	}
+	computeQuery := prom.And(
+		withUniqueDevices(prom.Avg(pairedCore)),
+		prom.Cmp(prom.CmpEq, prom.Count(pairedCore), deviceCount),
+		prom.On(),
+	)
+	memQuery := prom.And(
+		prom.And(
+			prom.And(
+				withUniqueDevices(memRatio),
+				prom.Cmp(prom.CmpEq, prom.Count(posMemAlloc), deviceCount),
+				prom.On(),
+			),
+			prom.Cmp(prom.CmpEq, prom.Count(allocMem), deviceCount),
+			prom.On(),
+		),
+		prom.Cmp(prom.CmpEq, prom.Count(pairedMemUsed), deviceCount),
+		prom.On(),
+	)
 	return []namedTrendSpec{
-		{
-			metric: "compute_utilization_percent",
-			unit:   "percent",
-			query: fmt.Sprintf(
-				"(avg(%s)) and on () (count(%s) == count(%s))",
-				compute, compute, devices,
-			),
-		},
-		{
-			metric: "memory_utilization_percent",
-			unit:   "percent",
-			query: fmt.Sprintf(
-				"(100 * sum(%s) / clamp_min(sum(%s), 1)) and on () (count(%s) == count(%s)) and on () (count(%s) == count(%s))",
-				memUsed, memAlloc, memAlloc, devices, memUsed, devices,
-			),
-		},
+		{metric: "compute_utilization_percent", unit: "percent", query: computeQuery},
+		{metric: "memory_utilization_percent", unit: "percent", query: memQuery},
 	}
 }

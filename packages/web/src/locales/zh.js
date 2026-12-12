@@ -278,7 +278,7 @@ export default {
     searchKeyword: '搜索关键词',
   },
   about: {
-    sources: { vendor: '按设备厂商筛选', scrollPrev: '向左滚动厂商标签', scrollNext: '向右滚动厂商标签', all: '全部厂商', plugins: '设备插件', exporters: '指标采集器', ready: '{ready}/{pods} Pod 就绪', up: '{ready}/{pods} 目标可采集', unidentifiedTargets: '无法确认这些目标对应的采集器', noMatch: '未发现匹配组件', unavailable: '未取得组件清单', connection: '连接状态', collapse: '收起', more: '再看 {count} 个', ascend: '昇腾', metax: '沐曦', hygon: '海光', mlu: '寒武纪' },
+    sources: { vendor: '按设备厂商筛选', scrollPrev: '向左滚动厂商标签', scrollNext: '向右滚动厂商标签', all: '全部厂商', plugins: '设备插件', exporters: '指标采集器', ready: '{ready}/{pods} Pod 就绪', up: '{ready}/{pods} 目标可采集', unidentifiedTargets: '无法确认这些目标对应的采集器', skippedShared: '共享监控端已跳过抓取目标发现', noMatch: '未发现匹配组件', unavailable: '未取得组件清单', connection: '连接状态', collapse: '收起', more: '再看 {count} 个', ascend: '昇腾', metax: '沐曦', hygon: '海光', mlu: '寒武纪' },
     topology: {
       viewReason: '查看原因',
       hideReason: '收起',
@@ -306,6 +306,11 @@ export default {
     refreshed: 'WebUI 指标 {age}刷新',
     notRefreshed: '没有 WebUI 导出的指标',
     refreshFailed: '读不到 WebUI 指标的刷新时间',
+    scopeNotice: {
+      mismatch: '集群标签过滤器未命中任何采集目标，请核对 externalLabelMatchers 配置或采集端 external_labels。',
+      metricsWithoutUp: '已收到本集群指标，但未收到 up 序列；请检查 remote-write 是否保留 up。',
+      indeterminate: '暂时无法确认集群标签过滤器的命中状态（可能遇到权限受限、超时或后端部分响应）。',
+    },
     component: { scheduler: 'HAMi 调度器', devicePlugin: 'HAMi 设备插件' },
     ready: '找到 {pods} 个 Pod，就绪 {ready} 个',
     podCountsHint: '只统计找到的 Pod，未检查期望副本数。',

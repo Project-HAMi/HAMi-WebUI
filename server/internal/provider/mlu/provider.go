@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"strings"
+	"time"
 	"vgpu/internal/data/prom"
 	"vgpu/internal/provider/util"
 )
@@ -42,15 +43,22 @@ type DeviceMeta struct {
 }
 
 func (c *Cambricon) GetDevicesFromPrometheus(node *corev1.Node) map[string]*util.DeviceInfo {
+	return c.getDevicesFromPrometheusContext(context.Background(), node)
+}
+
+func (c *Cambricon) getDevicesFromPrometheusContext(ctx context.Context, node *corev1.Node) map[string]*util.DeviceInfo {
 	device := make(map[string]*util.DeviceInfo)
-	queryString := fmt.Sprintf("mlu_health{node=\"%s\"}", node.Name)
-	vs, err := c.prom.Query(context.Background(), queryString)
+	if c.prom == nil || ctx.Err() != nil {
+		return device
+	}
+	expr := prom.Series("mlu_health", prom.Eq("node", node.Name))
+	res, err := c.prom.Instant(ctx, expr, time.Now())
 	if err != nil {
-		c.log.Warnf("query %s failed", queryString)
+		c.log.Warnf("query mlu_health for node %s failed: %v", node.Name, err)
 	} else {
-		ds, ok := vs.(model.Vector)
+		ds, ok := res.Value.(model.Vector)
 		if !ok {
-			c.log.Warnf("vectorValue: %v, failed", vs)
+			c.log.Warnf("vectorValue: %v, failed", res.Value)
 		} else {
 			for _, d := range ds {
 				id := d.Metric["mlu"]
@@ -107,6 +115,10 @@ func smluCapacity(node *corev1.Node) (smluResources, error) {
 }
 
 func (c *Cambricon) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
+	return c.FetchDevicesContext(context.Background(), node)
+}
+
+func (c *Cambricon) FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*util.DeviceInfo, error) {
 	nodedevices := []*util.DeviceInfo{}
 	i := 0
 	capacity, err := smluCapacity(node)
@@ -114,7 +126,7 @@ func (c *Cambricon) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) 
 		return nil, err
 	}
 	cards, memoryTotal := capacity.cards, capacity.memoryTotal
-	tmpDevice := c.GetDevicesFromPrometheus(node)
+	tmpDevice := c.getDevicesFromPrometheusContext(ctx, node)
 	for int64(i)*100 < cards {
 		index := fmt.Sprintf("%d", i)
 		if _, ok := tmpDevice[index]; !ok {

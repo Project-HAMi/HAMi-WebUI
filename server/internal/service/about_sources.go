@@ -71,6 +71,9 @@ func readDeviceSources(components biz.ClusterComponents, podsChecked bool, walkT
 		}
 	}
 
+	if walkTargets == nil {
+		return result, nil
+	}
 	rows := map[string]*pb.DeviceExporter{}
 	// An unattributed scrape can hide a vendor. Report matches, but leave missing exporters unchecked.
 	inspected := true

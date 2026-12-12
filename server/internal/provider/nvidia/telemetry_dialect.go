@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"vgpu/internal/data/prom"
 	"vgpu/internal/provider"
 	"vgpu/internal/resourceview"
 )
@@ -22,10 +23,6 @@ type dcgmMetricSpec struct {
 	FloorLegacyMiB    bool
 	IntegerCode       bool
 }
-
-// DCGM reports MIG instances under the parent UUID. Whole-GPU readings have
-// neither an instance ID nor a compute-instance ID.
-const dcgmWholeGPUMatchers = `GPU_I_ID="",GPU_CI_ID=""`
 
 // Values retain the existing hami_* units. FB_CAPACITY is deliberately absent:
 // its reserved-memory semantics must be verified before changing the denominator.
@@ -52,13 +49,19 @@ func (inventoryDialect) BatchKey(device resourceview.Device) (string, bool) {
 	return device.Identity.DeviceID, true
 }
 
-func (inventoryDialect) QuerySpec(escapedKeys []string) ([]string, string) {
+func (inventoryDialect) QuerySpec(escapedKeys []string) ([]string, []prom.Matcher) {
 	families := make([]string, 0, len(dcgmPhysicalMetrics)*2)
 	for _, spec := range dcgmPhysicalMetrics {
 		families = append(families, spec.LegacyName, spec.CurrentName)
 	}
 	sort.Strings(families)
-	return families, fmt.Sprintf("UUID=~%q,%s", strings.Join(escapedKeys, "|"), dcgmWholeGPUMatchers)
+	// DCGM reports MIG instances under the parent UUID. Whole-GPU readings have
+	// neither an instance ID nor a compute-instance ID.
+	return families, []prom.Matcher{
+		prom.Re("UUID", strings.Join(escapedKeys, "|")),
+		prom.Eq("GPU_I_ID", ""),
+		prom.Eq("GPU_CI_ID", ""),
+	}
 }
 
 func (inventoryDialect) SampleKey(labels map[string]string) string {
@@ -161,7 +164,7 @@ func selectDCGMPhysical(
 			rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryStale)
 			continue
 		}
-		source := provider.TelemetryTarget{Cluster: sample.Labels["cluster"], Job: sample.Labels["job"], Instance: sample.Labels["instance"]}
+		source := provider.TelemetryTarget{Job: sample.Labels["job"], Instance: sample.Labels["instance"]}
 		if source.Job == "" || source.Instance == "" {
 			rejected = provider.TelemetryRejectReason(rejected, provider.ErrTelemetryInvalid)
 			continue

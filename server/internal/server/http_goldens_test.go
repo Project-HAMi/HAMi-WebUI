@@ -204,19 +204,19 @@ type goldenRangeQuerier struct {
 	circuitOpen bool
 }
 
-func (q goldenRangeQuerier) QueryRange(_ context.Context, _ string, _ promv1.Range) (model.Value, error) {
+func (q goldenRangeQuerier) Range(_ context.Context, _ prom.Expr, _ promv1.Range) (prom.Result, error) {
 	if q.circuitOpen {
-		return nil, prom.ErrCircuitOpen
+		return prom.Result{}, prom.ErrCircuitOpen
 	}
 	end := q.at.Truncate(time.Minute)
-	return model.Matrix{
+	return prom.Result{Value: model.Matrix{
 		&model.SampleStream{
 			Values: []model.SamplePair{
 				{Timestamp: model.Time(end.Add(-time.Minute).UnixMilli()), Value: 42.5},
 				{Timestamp: model.Time(end.UnixMilli()), Value: 50},
 			},
 		},
-	}, nil
+	}}, nil
 }
 
 func newGoldenHTTPHandler(empty bool) (nethttp.Handler, func()) {

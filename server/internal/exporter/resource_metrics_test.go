@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	viewv1 "vgpu/api/observability/v1"
+	"vgpu/internal/data/prom"
 	"vgpu/internal/provider"
 	"vgpu/internal/resourceview"
 )
@@ -153,31 +154,33 @@ func TestInterruptedInventoryIsRetriedAndIncompleteBatchWithdrawn(t *testing.T) 
 	relistingWithDerived.DeviceCoverage = derivedDeviceCov("relisting")
 	f := &sequenceFacts{available: []resourceview.Snapshot{pendingWithDerived, partial, relistingWithDerived, good}}
 	g := &MetricsGenerator{resourceSource: f, now: func() time.Time { return at }}
-	if err := g.refreshResourceSnapshot(context.Background(), nil); err != nil || f.reads != 4 || g.resourceSnapshot == nil {
+	if err := g.refreshResourceSnapshot(context.Background(), nil, prom.Scope{}); err != nil || f.reads != 4 || g.resourceSnapshot == nil {
 		t.Fatalf("did not recover from transient retry: reads=%d err=%v snap=%v", f.reads, err, g.resourceSnapshot)
 	}
 
 	// 2. Transient Pod AllocationCoverage interruption triggers retry even when NodeCoverage is complete.
 	f = &sequenceFacts{available: []resourceview.Snapshot{allocTransient, good}}
 	g.resourceSource = f
-	if err := g.refreshResourceSnapshot(context.Background(), nil); err != nil || f.reads != 2 || g.resourceSnapshot == nil {
+	if err := g.refreshResourceSnapshot(context.Background(), nil, prom.Scope{}); err != nil || f.reads != 2 || g.resourceSnapshot == nil {
 		t.Fatalf("did not recover Pod allocation transient continuity: reads=%d err=%v", f.reads, err)
 	}
 
 	// 3. Tight exporter timeout during allocation-only retry preserves healthy physical inventory.
 	tightCtx, tightCancel := context.WithTimeout(context.Background(), snapshotRetryDelay*2)
 	defer tightCancel()
-	noopQuery := func(context.Context, string, time.Time) (model.Value, error) { return model.Vector{}, nil }
+	noopQuery := func(context.Context, prom.Expr, time.Time) (prom.Result, error) {
+		return prom.Result{Value: model.Vector{}}, nil
+	}
 	f = &sequenceFacts{available: []resourceview.Snapshot{allocTransient, allocTransient}}
 	g.resourceSource = f
-	if err := g.refreshResourceSnapshot(tightCtx, noopQuery); err != nil || f.reads != 1 || g.resourceSnapshot == nil {
+	if err := g.refreshResourceSnapshot(tightCtx, noopQuery, prom.Scope{}); err != nil || f.reads != 1 || g.resourceSnapshot == nil {
 		t.Fatalf("allocation-only tight deadline cleared healthy physical inventory: reads=%d err=%v snap=%v", f.reads, err, g.resourceSnapshot)
 	}
 
 	// 3b. Persistent allocation-only churn caps retries cleanly and preserves healthy physical inventory.
 	f = &sequenceFacts{available: []resourceview.Snapshot{allocTransient, allocTransient, allocTransient, allocTransient}}
 	g.resourceSource = f
-	if err := g.refreshResourceSnapshot(context.Background(), noopQuery); err != nil || f.reads != allocSnapshotRetryAttempts+1 || g.resourceSnapshot == nil {
+	if err := g.refreshResourceSnapshot(context.Background(), noopQuery, prom.Scope{}); err != nil || f.reads != allocSnapshotRetryAttempts+1 || g.resourceSnapshot == nil {
 		t.Fatalf("allocation-only retry budget unexpected: reads=%d err=%v snap=%v", f.reads, err, g.resourceSnapshot)
 	}
 
@@ -188,7 +191,7 @@ func TestInterruptedInventoryIsRetriedAndIncompleteBatchWithdrawn(t *testing.T) 
 	}
 	f = &sequenceFacts{available: persistent}
 	g.resourceSource = f
-	if err := g.refreshResourceSnapshot(context.Background(), nil); err == nil || f.reads != len(persistent) || g.resourceSnapshot != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), nil, prom.Scope{}); err == nil || f.reads != len(persistent) || g.resourceSnapshot != nil {
 		t.Fatalf("republished persistently unstable inventory: reads=%d err=%v snap=%v", f.reads, err, g.resourceSnapshot)
 	}
 
@@ -205,14 +208,14 @@ func TestInterruptedInventoryIsRetriedAndIncompleteBatchWithdrawn(t *testing.T) 
 	}}}
 	g.resourceSource = f
 	g.resourceSnapshot = &good
-	if err := g.refreshResourceSnapshot(context.Background(), nil); err == nil || f.reads != 1 || g.resourceSnapshot != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), nil, prom.Scope{}); err == nil || f.reads != 1 || g.resourceSnapshot != nil {
 		t.Fatalf("lost watch published an apparently fresh inventory: reads=%d err=%v snap=%v", f.reads, err, g.resourceSnapshot)
 	}
 
 	// 6. Direct snapshot source error withdraws immediately.
 	g.resourceSource = &sequenceFacts{}
 	g.resourceSnapshot = &good
-	if err := g.refreshResourceSnapshot(context.Background(), nil); err == nil || g.resourceSnapshot != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), nil, prom.Scope{}); err == nil || g.resourceSnapshot != nil {
 		t.Fatal("cache outage republished earlier allocation")
 	}
 }
@@ -267,8 +270,8 @@ func TestMetricIdentitiesMatchPhysicalInventoryWhenProvidersShareAnUUID(t *testi
 // Each server owns the resource collector; legacy and process metrics remain
 // available from the same gatherer. Constructing another server is independent.
 func TestMetricsGatherersAreIsolated(t *testing.T) {
-	first := NewMetricsGenerator(nil, nil, nil, nil, nil, log.DefaultLogger, nil)
-	second := NewMetricsGenerator(nil, nil, nil, nil, nil, log.DefaultLogger, nil)
+	first := NewMetricsGenerator(nil, nil, nil, nil, log.DefaultLogger, nil)
+	second := NewMetricsGenerator(nil, nil, nil, nil, log.DefaultLogger, nil)
 	first.resourceSnapshot = &resourceview.Snapshot{At: time.Now()}
 	for _, generator := range []*MetricsGenerator{first, second} {
 		families, err := NewMetricsGatherer(generator).Gather()

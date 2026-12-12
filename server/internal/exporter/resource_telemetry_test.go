@@ -133,7 +133,7 @@ func TestPhysicalExporterObservationsEndToEnd(t *testing.T) {
 		}
 		return rows, nil
 	}
-	if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
 		t.Fatal(err)
 	}
 	obs := g.DeviceObservations()
@@ -160,7 +160,7 @@ func TestPhysicalExporterObservationsEndToEnd(t *testing.T) {
 		t.Fatal("caller mutated published telemetry")
 	}
 	unavailable = true
-	if err := g.refreshResourceSnapshot(context.Background(), query); !errors.Is(err, errTelemetryQuery) {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); !errors.Is(err, errTelemetryQuery) {
 		t.Fatal("wrong query outage", err)
 	}
 	for id, d := range g.DeviceObservations() {
@@ -184,7 +184,7 @@ func TestPhysicalExporterObservationsEndToEnd(t *testing.T) {
 	}
 	unavailable = false
 	targetUp = 0
-	if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, d := range g.DeviceObservations() {
@@ -193,6 +193,17 @@ func TestPhysicalExporterObservationsEndToEnd(t *testing.T) {
 		}
 	}
 }
+func wrapRawQuery(scope prom.Scope, fn func(context.Context, string, time.Time) (model.Value, error)) queryAtFunc {
+	return func(ctx context.Context, expr prom.Expr, at time.Time) (prom.Result, error) {
+		rendered, err := expr.Render(scope)
+		if err != nil {
+			return prom.Result{}, err
+		}
+		v, err := fn(ctx, rendered, at)
+		return prom.Result{Value: v}, err
+	}
+}
+
 func TestTimestampMismatchAndDuplicateTargets(t *testing.T) {
 	now := time.Now().UTC()
 	target := provider.TelemetrySample{Labels: map[string]string{"job": "j", "instance": "i"}, Value: 1, SampleAt: now}
@@ -206,7 +217,7 @@ func TestTimestampMismatchAndDuplicateTargets(t *testing.T) {
 			{Metric: model.Metric{sampleRoleLabel: sampleTimePrefix + "up", "instance": "b"}, Value: 1794661258},
 		}, nil
 	}
-	_, err := queryFamilies(context.Background(), query, []string{"up"}, "", now)
+	_, err := queryFamilies(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}, []string{"up"}, nil, now)
 	if !errors.Is(err, provider.ErrTelemetryInvalid) {
 		t.Fatalf("mismatched original timestamp (%v)", err)
 	}
@@ -239,7 +250,7 @@ func TestTelemetryTimestampsAreTakenAtTheRawSelector(t *testing.T) {
 			{Metric: model.Metric{sampleRoleLabel: sampleTimePrefix + "util", "node": "test"}, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000)},
 		}, nil
 	}
-	got, err := queryFamilies(context.Background(), query, names, filter, at)
+	got, err := queryFamilies(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}, names, []prom.Matcher{prom.Eq("node", "test")}, at)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +288,7 @@ func TestTelemetryEvaluationSharesPrometheusMillisecondBoundary(t *testing.T) {
 		ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
 		return model.Vector{{Metric: labels, Value: 1}, {Metric: ts, Value: model.SampleValue(float64(sampled.UnixMilli()) / 1000)}}, nil
 	}
-	if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
 		t.Fatal(err)
 	}
 	row := g.DeviceObservations()[id].UtilizationRatio
@@ -285,7 +296,7 @@ func TestTelemetryEvaluationSharesPrometheusMillisecondBoundary(t *testing.T) {
 		t.Fatalf("valid boundary sample lost: %v", row)
 	}
 	sampleAt = boundary.Add(time.Millisecond)
-	if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
 		t.Fatal(err)
 	}
 	if q := g.DeviceObservations()[id].UtilizationRatio; q.Value != nil || q.State.GetReason() != "invalid_sample" {
@@ -449,7 +460,7 @@ func TestTelemetryBatchSplits64To16OnOverflowSeriesLimitAndChunkTimeout(t *testi
 				return rows, nil
 			}
 			// Seed first cycle via sub-batches only, then check a failing second sub-chunk turns Stale.
-			if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+			if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
 				t.Fatalf("first refresh error = %v", err)
 			}
 			wantSizes := []int{20, 16, 4}
@@ -469,7 +480,7 @@ func TestTelemetryBatchSplits64To16OnOverflowSeriesLimitAndChunkTimeout(t *testi
 				}
 				return query(ctx, expr, evalAt)
 			}
-			if err := g.refreshResourceSnapshot(context.Background(), failTailQuery); err == nil {
+			if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, failTailQuery), prom.Scope{}); err == nil {
 				t.Fatal("expected partial tail error")
 			}
 			obs := g.DeviceObservations()
@@ -542,7 +553,7 @@ func TestTelemetryUpQueryIsScopedToObservedInstancesAndChunked(t *testing.T) {
 		}
 		return rows, nil
 	}
-	if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
 		t.Fatalf("initial refresh error = %v", err)
 	}
 	if len(upExprs) != 2 {
@@ -551,7 +562,7 @@ func TestTelemetryUpQueryIsScopedToObservedInstancesAndChunked(t *testing.T) {
 
 	upExprs = nil
 	failSecondUp = true
-	if err := g.refreshResourceSnapshot(context.Background(), query); err == nil {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err == nil {
 		t.Fatal("expected error from failed 2nd up chunk")
 	}
 	obs := g.DeviceObservations()
@@ -609,7 +620,7 @@ func TestTelemetryUpQueryIsScopedToObservedInstancesAndChunked(t *testing.T) {
 		}
 		return rows, nil
 	}
-	if err := coalesceGen.refreshResourceSnapshot(context.Background(), coalesceQuery); err != nil {
+	if err := coalesceGen.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, coalesceQuery), prom.Scope{}); err != nil {
 		t.Fatalf("coalesced refresh error = %v", err)
 	}
 	if coalesceUpQueries != 1 {
@@ -662,12 +673,12 @@ func TestTelemetryCircuitOpenShortCircuitsRemainingBatches(t *testing.T) {
 		}
 		return rows, nil
 	}
-	if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
 		t.Fatal(err)
 	}
 	calls.Store(0)
 	openCircuit = true
-	if err := g.refreshResourceSnapshot(context.Background(), query); !errors.Is(err, prom.ErrCircuitOpen) {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); !errors.Is(err, prom.ErrCircuitOpen) {
 		t.Fatalf("expected ErrCircuitOpen, got %v", err)
 	}
 	if calls.Load() != 1 {
@@ -766,7 +777,15 @@ func TestTelemetryBatchStaysWithinQueryLengthBudget(t *testing.T) {
 				}
 				return rows, nil
 			}
-			if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+			scope, err := prom.NewScope(map[string]string{
+				"env":         "production-" + strings.Repeat("x", 96) + `"\` + "\n" + `quoted`,
+				"k8s_cluster": "shared-east-" + strings.Repeat("y", 96),
+				"tenant_pool": "ai-platform-" + strings.Repeat("z", 96),
+			})
+			if err != nil {
+				t.Fatalf("NewScope() error = %v", err)
+			}
+			if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(scope, query), scope); err != nil {
 				t.Fatalf("refreshResourceSnapshot() error = %v", err)
 			}
 			t.Logf("%s: %d queries, max query length = %d bytes", tc.name, exprCount, maxLen)
@@ -780,5 +799,29 @@ func TestTelemetryBatchStaysWithinQueryLengthBudget(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSplitFamilyQueriesSplitsSingleOversizedFamilyPair(t *testing.T) {
+	scope, err := prom.NewScope(map[string]string{
+		"env":         strings.Repeat("a", 4096),
+		"k8s_cluster": strings.Repeat("b", 4096),
+	})
+	if err != nil {
+		t.Fatalf("NewScope() error = %v", err)
+	}
+	matchers := []prom.Matcher{prom.Re("UUID", "GPU-0000")}
+	exprs := splitFamilyQueries([]string{"DCGM_FI_DEV_GPU_UTIL_RATIO"}, matchers, scope, telemetryMaxQueryBytes)
+	if len(exprs) != 2 {
+		t.Fatalf("splitFamilyQueries returned %d queries, want 2 (separate value and timestamp clauses)", len(exprs))
+	}
+	for i, expr := range exprs {
+		rendered, err := expr.Render(scope)
+		if err != nil {
+			t.Fatalf("expr[%d].Render() error = %v", i, err)
+		}
+		if len(rendered) > telemetryMaxQueryBytes {
+			t.Fatalf("expr[%d] length %d exceeds budget %d", i, len(rendered), telemetryMaxQueryBytes)
+		}
 	}
 }

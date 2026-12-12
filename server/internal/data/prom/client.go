@@ -257,6 +257,7 @@ type pinnedHeadersKey struct{}
 
 type pinnedHeaders struct {
 	owner  *Client
+	digest string
 	values map[string]string
 }
 
@@ -497,7 +498,7 @@ func NewClient(address string, timeout time.Duration, config HTTPConfig, logger 
 	}
 
 	// WithTimeout only bounds evaluation on the server; this bounds the whole request.
-	// Keep the unwrapped client for Conn() and streaming WalkActiveTargets, and apply
+	// Keep the unwrapped client for streaming WalkActiveTargets, and apply
 	// the query response size limit only to PromQL query calls through queryClient.
 	httpClient := &http.Client{Transport: roundTripper, Timeout: timeout}
 	client, err := api.NewClient(api.Config{
@@ -744,6 +745,9 @@ func (c *Client) PinHeaders(ctx context.Context) (context.Context, string, error
 	if c == nil || len(c.headerFiles) == 0 {
 		return ctx, "", nil
 	}
+	if pinned, ok := ctx.Value(pinnedHeadersKey{}).(*pinnedHeaders); ok && pinned != nil && pinned.owner == c {
+		return ctx, pinned.digest, nil
+	}
 	values := make(map[string]string, len(c.headerFiles))
 	h := sha256.New()
 	for _, entry := range c.headerFiles {
@@ -757,11 +761,13 @@ func (c *Client) PinHeaders(ctx context.Context) (context.Context, string, error
 		_, _ = io.WriteString(h, val)
 		_, _ = h.Write([]byte{0})
 	}
+	digest := hex.EncodeToString(h.Sum(nil))
 	pinnedCtx := context.WithValue(ctx, pinnedHeadersKey{}, &pinnedHeaders{
 		owner:  c,
+		digest: digest,
 		values: values,
 	})
-	return pinnedCtx, hex.EncodeToString(h.Sum(nil)), nil
+	return pinnedCtx, digest, nil
 }
 
 // IsSharedMode reports whether deployment-level external label matchers or
@@ -816,29 +822,6 @@ func (c *Client) ProbeGlobalUpCount(ctx context.Context) (float64, v1.Warnings, 
 		return 0, res.Warnings, errors.New("non-finite or negative global up count")
 	}
 	return val, res.Warnings, nil
-}
-
-// Conn exposes the underlying Prometheus API client until all callers migrate
-// to typed scoped query methods.
-func (c *Client) Conn() (api.Client, error) {
-	return c.client, nil
-}
-
-// Query evaluates query at the current time.
-func (c *Client) Query(ctx context.Context, query string) (model.Value, error) {
-	return c.QueryAt(ctx, query, time.Now())
-}
-
-// QueryAt evaluates a query at a caller-selected instant.
-func (c *Client) QueryAt(ctx context.Context, query string, at time.Time) (model.Value, error) {
-	res, err := c.instantRaw(ctx, query, at)
-	return res.Value, err
-}
-
-// QueryRange evaluates query over the supplied time range.
-func (c *Client) QueryRange(ctx context.Context, query string, r v1.Range) (model.Value, error) {
-	res, err := c.rangeRaw(ctx, query, r)
-	return res.Value, err
 }
 
 func (c *Client) instantRaw(ctx context.Context, query string, at time.Time) (Result, error) {

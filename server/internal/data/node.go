@@ -131,6 +131,29 @@ func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
 	r.mutex.RLock()
 	prevNodes := r.nodes
 	r.mutex.RUnlock()
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if stopCh != nil {
+		go func(done <-chan struct{}) {
+			select {
+			case <-stopCh:
+				cancel()
+			case <-done:
+			}
+		}(baseCtx.Done())
+	}
+	refreshCtx := baseCtx
+	if r.data != nil && r.data.promCl != nil {
+		pinnedCtx, _, pinErr := r.data.promCl.PinHeaders(baseCtx)
+		if pinErr != nil {
+			r.log.Warnw("msg", "skipping Prometheus enrichment for legacy node refresh: unable to pin routing headers", "err", pinErr)
+			cancel()
+		} else {
+			refreshCtx = pinnedCtx
+		}
+	}
+
 	n := map[k8stypes.UID]*biz.Node{}
 	for _, p := range r.providers {
 		select {
@@ -153,7 +176,12 @@ func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
 			if _, ok := n[node.UID]; !ok {
 				n[node.UID] = bizNode
 			}
-			devices, err := p.FetchDevices(node)
+			var devices []*util.DeviceInfo
+			if ctxProvider, ok := p.Provider.(provider.ContextProvider); ok {
+				devices, err = ctxProvider.FetchDevicesContext(refreshCtx, node)
+			} else {
+				devices, err = p.FetchDevices(node)
+			}
 			if err != nil {
 				r.log.Warnf("list devices info error: %s", err)
 				if errors.Is(err, util.ErrTelemetryUnavailable) {

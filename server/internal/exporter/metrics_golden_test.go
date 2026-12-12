@@ -20,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	viewv1 "vgpu/api/observability/v1"
-	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 	"vgpu/internal/resourceview"
 )
@@ -152,11 +151,11 @@ func TestMetricsContractGoldens(t *testing.T) {
 	}
 
 	querier := &fakeInstantQuerier{
-		query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+		query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
 			q := req.GetQuery()
 			switch {
 			case strings.HasPrefix(q, "mlu_power_usage{"):
-				return &pb.InstantResponse{Data: []*pb.Sample{{Metric: map[string]string{
+				return &testInstantResponse{Data: []*testSample{{Metric: map[string]string{
 					"driver": "5.10",
 					"sn":     "mlu-sn-0",
 				}, Value: 120}}}, nil
@@ -165,7 +164,7 @@ func TestMetricsContractGoldens(t *testing.T) {
 				strings.Contains(q, "mlu_fan_speed"):
 				return instantValue(42), nil
 			default:
-				return &pb.InstantResponse{}, nil
+				return &testInstantResponse{}, nil
 			}
 		},
 	}
@@ -174,7 +173,7 @@ func TestMetricsContractGoldens(t *testing.T) {
 	g := &MetricsGenerator{
 		nodeUsecase:      biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{nvidiaDev, cambriconDev}}, logger),
 		podUsecase:       biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{container}}, logger),
-		monitorService:   querier,
+		promQuerier:      querier,
 		timeout:          time.Minute,
 		log:              log.NewHelper(logger),
 		now:              func() time.Time { return at },

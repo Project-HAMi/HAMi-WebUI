@@ -67,6 +67,12 @@ message Prometheus {
   PrometheusTLS tls = 4;
   PrometheusAuthorization authorization = 5;
   PrometheusBasicAuth basic_auth = 6;
+  map<string, string> external_label_matchers = 7;
+  map<string, PrometheusHeader> headers = 8;
+}
+
+message PrometheusHeader {
+  string value_file = 1;
 }
 
 message PrometheusAuthorization {

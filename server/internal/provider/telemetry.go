@@ -9,6 +9,7 @@ import (
 
 	"github.com/prometheus/common/model"
 
+	"vgpu/internal/data/prom"
 	"vgpu/internal/resourceview"
 )
 
@@ -35,7 +36,6 @@ type TelemetrySample struct {
 }
 
 type TelemetryTarget struct {
-	Cluster  string
 	Job      string
 	Instance string
 }
@@ -94,9 +94,9 @@ type TelemetryDialect interface {
 	// BatchKey returns the vendor-specific batch grouping key (e.g. DeviceID or Node)
 	// and true if device should be queried for physical telemetry.
 	BatchKey(device resourceview.Device) (string, bool)
-	// QuerySpec returns the metric families and braced-selector inner filter for
-	// one chunk of escaped batch keys.
-	QuerySpec(escapedKeys []string) (families []string, filter string)
+	// QuerySpec returns the metric families and label matchers for one chunk of
+	// regex-escaped batch keys.
+	QuerySpec(escapedKeys []string) (families []string, matchers []prom.Matcher)
 	// SampleKey extracts the indexing key from a raw Prometheus sample's labels.
 	SampleKey(labels map[string]string) string
 	// DeviceKey computes the matching indexing key from a device's identity.
@@ -130,7 +130,7 @@ func TelemetryRejectReason(previous, next error) error {
 }
 
 func ConfirmTelemetryTargetAndNode(labels, targetLabels map[string]string, source TelemetryTarget, node string) error {
-	for key, expected := range map[string]string{"job": source.Job, "instance": source.Instance, "cluster": source.Cluster} {
+	for key, expected := range map[string]string{"job": source.Job, "instance": source.Instance} {
 		if actual := targetLabels[key]; actual != "" && actual != expected {
 			return fmt.Errorf("%w: target %s conflicts", ErrTelemetryAmbiguous, key)
 		}
@@ -263,7 +263,7 @@ func (s NodeMetricSchema) Reading(
 		if s.SkipSample != nil && s.SkipSample(name, labels) {
 			continue
 		}
-		source := TelemetryTarget{Cluster: labels["cluster"], Job: labels["job"], Instance: labels["instance"]}
+		source := TelemetryTarget{Job: labels["job"], Instance: labels["instance"]}
 		evidence, ok := targets[source]
 		if !ok || source.Job == "" || source.Instance == "" {
 			rejected = TelemetryRejectReason(rejected, ErrTelemetryInvalid)

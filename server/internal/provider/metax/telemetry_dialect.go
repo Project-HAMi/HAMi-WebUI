@@ -1,11 +1,11 @@
 package metax
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"vgpu/internal/data/prom"
 	"vgpu/internal/provider"
 	"vgpu/internal/resourceview"
 )
@@ -44,10 +44,13 @@ func (sgpuDialect) BatchKey(device resourceview.Device) (string, bool) {
 	return device.Identity.DeviceID, true
 }
 
-func (sgpuDialect) QuerySpec(escapedKeys []string) ([]string, string) {
+func (sgpuDialect) QuerySpec(escapedKeys []string) ([]string, []prom.Matcher) {
 	families := []string{metaxState, metaxUtilization, metaxUsed, metaxTotal}
-	filter := fmt.Sprintf("uuid=~%q,type=~%q", strings.Join(escapedKeys, "|"), "|vram")
-	return families, filter
+	matchers := []prom.Matcher{
+		prom.Re("uuid", strings.Join(escapedKeys, "|")),
+		prom.Re("type", "|vram"),
+	}
+	return families, matchers
 }
 
 func (sgpuDialect) SampleKey(labels map[string]string) string {
@@ -106,7 +109,7 @@ func (sgpuDialect) ReadDevice(
 	for _, rows := range samples {
 		for _, sample := range rows {
 			l := sample.Labels
-			target := provider.TelemetryTarget{Cluster: l["cluster"], Job: l["job"], Instance: l["instance"]}
+			target := provider.TelemetryTarget{Job: l["job"], Instance: l["instance"]}
 			if l["uuid"] == device.Identity.DeviceID && target == state.Selection.Source && sample.SampleAt.Equal(state.Selection.SampleAt) && l["die_id"] != "0" {
 				return provider.FailedPhysicalReadings(provider.ErrTelemetryAmbiguous)
 			}

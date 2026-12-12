@@ -191,6 +191,28 @@ externalPrometheus:
   address: ""
   # Single PromQL upstream timeout (sent to Prometheus / VictoriaMetrics as the &timeout= parameter).
   timeout: "1m"
+  # Optional exact-equality cluster-level label matchers appended to every
+  # telemetry, probe, and trend PromQL selector (for example, external_labels
+  # injected by Prometheus or vmagent when querying a shared multi-cluster
+  # Prometheus/VM/Thanos/Mimir). The only exception is a cached unscoped
+  # count(up) About scope self-check (using the same headers) when scoped up
+  # queries return no series. Leave empty ({}) for a dedicated single-cluster
+  # Prometheus. Only exact equality is used; empty values and "__*" labels are
+  # rejected.
+  # See docs/installation/helm/index.md#query-a-shared-multi-cluster-prometheus.
+  externalLabelMatchers: {}
+  # Optional custom HTTP headers (for example, multi-tenant X-Scope-OrgID).
+  # Leave empty ({}) unless your monitoring gateway requires tenant/routing headers.
+  # Each entry must reference an existing Secret and key; values are mounted
+  # as read-only files without subPath so Secret rotation takes effect without
+  # copying values into the ConfigMap or environment.
+  # See docs/installation/helm/index.md#query-a-shared-multi-cluster-prometheus.
+  # Example:
+  # headers:
+  #   X-Scope-OrgID:
+  #     existingSecret: monitoring-query-identity
+  #     key: tenant
+  headers: {}
   # Optional HTTP Authorization credentials. Set existingSecret and
   # credentialsKey together to enable this mode. The Secret value is mounted as
   # a file and is never copied into the ConfigMap or Pod environment.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/prometheus/common/model"
@@ -60,6 +61,10 @@ func (m *Metax) GetProvider() string {
 }
 
 func (m *Metax) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
+	return m.FetchDevicesContext(context.Background(), node)
+}
+
+func (m *Metax) FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*util.DeviceInfo, error) {
 	deviceCnt, _ := node.Status.Capacity.Name(corev1.ResourceName(MeteaxDevice), resource.DecimalSI).AsInt64()
 	if deviceCnt == 0 {
 		// sGPU registrations identify each card before mx-exporter is scraped.
@@ -76,11 +81,11 @@ func (m *Metax) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 			return nil, err
 		}
 
-		labelsByUUID, _ := m.getDeviceLabelsFromPrometheus(node)
+		labelsByUUID, _ := m.getDeviceLabelsFromPrometheus(ctx, node)
 		return m.convertSDevice2Device(sDeviceList, labelsByUUID), nil
 	}
 
-	labelsByUUID, err := m.getDeviceLabelsFromPrometheus(node)
+	labelsByUUID, err := m.getDeviceLabelsFromPrometheus(ctx, node)
 	if err != nil {
 		return nil, err
 	}
@@ -90,8 +95,8 @@ func (m *Metax) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 			ID:      uuid,
 			AliasId: node.Name + "-metax-" + fmt.Sprint(deviceLabels.deviceId),
 			Index:   deviceLabels.deviceId,
-			Count:   1,                                                  // if sgpu is disabled, vgpu is gpu
-			Devmem:  m.getDeviceMemoryFromPrometheus(node, uuid) / 1024, // KB -> MB
+			Count:   1,                                                       // if sgpu is disabled, vgpu is gpu
+			Devmem:  m.getDeviceMemoryFromPrometheus(ctx, node, uuid) / 1024, // KB -> MB
 			Devcore: 100,
 			Type:    deviceLabels.modelName,
 			Health:  deviceLabels.status == DeviceAvaliable,
@@ -139,19 +144,22 @@ func (m *Metax) convertSDevice2Device(sDeviceList []sDeviceInfo, labelsByUUID ma
 	return deviceInfos
 }
 
-func (m *Metax) getDeviceMemoryFromPrometheus(node *corev1.Node, deviceUUID string) int32 {
+func (m *Metax) getDeviceMemoryFromPrometheus(ctx context.Context, node *corev1.Node, deviceUUID string) int32 {
 	var totalMem int32
-
-	query := fmt.Sprintf("mx_memory_total{Hostname=\"%s\", uuid=\"%s\", type=\"vram\"}", node.Name, deviceUUID)
-	res, err := m.prom.Query(context.Background(), query)
-	if err != nil {
-		m.log.Warnf("Failed to query %s: %v", query, err)
+	if m.prom == nil || ctx.Err() != nil {
 		return totalMem
 	}
 
-	resVec, ok := res.(model.Vector)
+	expr := prom.Series("mx_memory_total", prom.Eq("Hostname", node.Name), prom.Eq("uuid", deviceUUID), prom.Eq("type", "vram"))
+	res, err := m.prom.Instant(ctx, expr, time.Now())
+	if err != nil {
+		m.log.Warnf("Failed to query mx_memory_total for node %s device %s: %v", node.Name, deviceUUID, err)
+		return totalMem
+	}
+
+	resVec, ok := res.Value.(model.Vector)
 	if !ok {
-		m.log.Warnf("Unexpect result type: %v", res)
+		m.log.Warnf("Unexpect result type: %v", res.Value)
 		return totalMem
 	}
 
@@ -162,20 +170,26 @@ func (m *Metax) getDeviceMemoryFromPrometheus(node *corev1.Node, deviceUUID stri
 	return totalMem
 }
 
-func (m *Metax) getDeviceLabelsFromPrometheus(node *corev1.Node) (map[string]*deviceLabels, error) {
+func (m *Metax) getDeviceLabelsFromPrometheus(ctx context.Context, node *corev1.Node) (map[string]*deviceLabels, error) {
 	labelsMap := make(map[string]*deviceLabels)
-
-	query := fmt.Sprintf("mx_gpu_state{Hostname=\"%s\"}", node.Name)
-	res, err := m.prom.Query(context.Background(), query)
-	if err != nil {
-		m.log.Warnf("Failed to query %s: %v", query, err)
+	if m.prom == nil {
+		return nil, fmt.Errorf("%w: prometheus client is nil", util.ErrTelemetryUnavailable)
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
 	}
 
-	resVec, ok := res.(model.Vector)
+	expr := prom.Series("mx_gpu_state", prom.Eq("Hostname", node.Name))
+	res, err := m.prom.Instant(ctx, expr, time.Now())
+	if err != nil {
+		m.log.Warnf("Failed to query mx_gpu_state for node %s: %v", node.Name, err)
+		return nil, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
+	}
+
+	resVec, ok := res.Value.(model.Vector)
 	if !ok {
-		m.log.Warnf("Unexpect result type: %v", res)
-		return nil, fmt.Errorf("%w: unexpected prometheus result type %T", util.ErrTelemetryUnavailable, res)
+		m.log.Warnf("Unexpect result type: %v", res.Value)
+		return nil, fmt.Errorf("%w: unexpected prometheus result type %T", util.ErrTelemetryUnavailable, res.Value)
 	}
 
 	for _, sample := range resVec {
