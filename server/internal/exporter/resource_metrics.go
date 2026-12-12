@@ -37,7 +37,7 @@ func newResourceMetricCollector(generator *MetricsGenerator) *resourceMetricColl
 	c := &resourceMetricCollector{generator: generator, descriptors: map[string]*prometheus.Desc{}}
 	for name, help := range map[string]string{
 		"device_slots_capacity":              "Known device allocation slot capacity; not a physical device count.",
-		"device_compute_capacity_ratio":      "Known configured compute capacity in normalized whole-device shares.",
+		"device_compute_capacity_ratio":      "Known configured compute capacity in normalized whole-device shares (may exceed 1.0 under compute overcommit / deviceCoreScaling).",
 		"device_compute_slices_capacity":     "Verified discrete hardware compute slice count for a MIG device.",
 		"device_memory_capacity_bytes":       "Known registered schedulable memory capacity in bytes.",
 		"device_slots_allocated":             "Known observed effective HAMi Pod occupancy in slots; empty incomplete inventory is omitted, not zero.",

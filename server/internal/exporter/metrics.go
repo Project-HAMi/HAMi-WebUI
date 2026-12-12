@@ -110,12 +110,12 @@ var (
 
 	HamiCoreUsedAvg = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "hami_core_used_avg",
-		Help: "Actual Core Used period avg",
+		Help: "Legacy alias of current-snapshot physical device core utilization percent 0-100 (not a rolling period average)",
 	}, []string{"node", "provider", "device_type", "device_uuid", "driver_version", "device_no"})
 
 	HamiCoreUtilAvg = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "hami_core_util_avg",
-		Help: "Actual Core Util percent 0-100 period avg",
+		Help: "Legacy alias of current-snapshot physical device core utilization percent 0-100 (not a rolling period average)",
 	}, []string{"node", "provider", "device_type", "device_uuid", "driver_version", "device_no"})
 
 	HamiDeviceTemperature = prometheus.NewGaugeVec(prometheus.GaugeOpts{

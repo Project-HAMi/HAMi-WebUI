@@ -802,10 +802,13 @@ func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
 	// excludes historical rounded 15%/29%/43% points at the exact timestamp boundary.
 	// Match via ignoring the info-only labels so scrape-producer labels (job, instance,
 	// external labels) must match the same source.
+	// Keep legacy device_no and driver_version in both device_info ignoring clauses
+	// so historical TSDB blocks written before label retirement still join cleanly.
+	deviceInfoIgnoreLabels := []string{"configured", "mode", "resource", "device_no", "driver_version"}
 	verifiedMigInfo := prom.And(
 		metricSeries("info", prom.Eq("configured", "true"), prom.Eq("mode", "mig")),
 		prom.Cmp(prom.CmpGt, uniqueSeries(metricSeries("compute_slices_capacity")), prom.Scalar(0)),
-		prom.Ignoring("configured", "mode", "resource", "device_no", "driver_version"),
+		prom.Ignoring(deviceInfoIgnoreLabels...),
 	)
 	configuredInfo := prom.And(
 		prom.Or(nonMigInfo, verifiedMigInfo),
@@ -815,7 +818,7 @@ func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
 	computeElig := prom.And(
 		prom.Cmp(prom.CmpEq, uniqueSeries(unknownOcc), prom.Scalar(0)),
 		configuredInfo,
-		prom.Ignoring("configured", "mode", "resource", "device_no", "driver_version"),
+		prom.Ignoring(deviceInfoIgnoreLabels...),
 	)
 
 	observedUsage := prom.Cmp(prom.CmpGte, uniqueSeries(metricSeries("utilization_ratio")), prom.Scalar(0))

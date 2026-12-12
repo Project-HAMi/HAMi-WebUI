@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -153,5 +154,52 @@ func TestPhysicalComputeAllocationTrendRequiresSameSourceMigMarker(t *testing.T)
 	wantClause := `(hami_webui_device_info{device_kind="physical",configured="true",mode="mig"}) and ignoring (configured, mode, resource, device_no, driver_version) (((hami_webui_device_compute_slices_capacity`
 	if !strings.Contains(computeQuery, wantClause) {
 		t.Fatalf("compute_allocation_percent query must gate MIG info against compute_slices_capacity with same-source ignoring(...), got:\n%s", computeQuery)
+	}
+	const wantIgnoring = "and ignoring (configured, mode, resource, device_no, driver_version)"
+	totalIgnoring := strings.Count(computeQuery, "and ignoring (")
+	matchedIgnoring := strings.Count(computeQuery, wantIgnoring)
+	if totalIgnoring < 2 || matchedIgnoring != totalIgnoring {
+		t.Fatalf("compute_allocation_percent ignoring joins = (%d matched / %d total), want all >=2 to use %q:\n%s", matchedIgnoring, totalIgnoring, wantIgnoring, computeQuery)
+	}
+	// Verify the shared ignoring set aligns base device metric labels with current
+	// (no device_no/driver_version), legacy-empty, and legacy-nonempty device_info series.
+	ignoreSet := map[string]bool{
+		"configured": true, "mode": true, "resource": true,
+		"device_no": true, "driver_version": true,
+	}
+	joinKey := func(labels map[string]string) string {
+		var keys []string
+		for k, v := range labels {
+			if ignoreSet[k] || v == "" {
+				continue
+			}
+			keys = append(keys, k+"="+v)
+		}
+		sort.Strings(keys)
+		return strings.Join(keys, ",")
+	}
+	baseMetric := map[string]string{
+		"node_uid": "n1", "provider": "NVIDIA", "device_id": "GPU-1",
+		"job": "webui", "instance": "10.0.0.1:8080",
+	}
+	wantKey := joinKey(baseMetric)
+	for _, tc := range []struct {
+		name  string
+		extra map[string]string
+	}{
+		{name: "current schema without retired labels", extra: map[string]string{"configured": "true", "mode": "mig", "resource": "nvidia.com/gpu"}},
+		{name: "legacy empty device_no and driver_version", extra: map[string]string{"configured": "true", "mode": "mig", "resource": "nvidia.com/gpu", "device_no": "", "driver_version": ""}},
+		{name: "legacy non-empty device_no and driver_version", extra: map[string]string{"configured": "true", "mode": "mig", "resource": "nvidia.com/gpu", "device_no": "0", "driver_version": "550.54.15"}},
+	} {
+		infoLabels := make(map[string]string, len(baseMetric)+len(tc.extra))
+		for k, v := range baseMetric {
+			infoLabels[k] = v
+		}
+		for k, v := range tc.extra {
+			infoLabels[k] = v
+		}
+		if gotKey := joinKey(infoLabels); gotKey != wantKey {
+			t.Fatalf("%s join key = %q, want %q", tc.name, gotKey, wantKey)
+		}
 	}
 }
