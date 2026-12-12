@@ -39,13 +39,6 @@ func init() {
 	prometheus.MustRegister(HamiWebUIContainerComputeActivityRatio)
 	prometheus.MustRegister(HamiWebUIContainerComputeQuotaRatio)
 
-	// Resource pool metrics.
-	prometheus.MustRegister(HamiPoolVcoreSize)
-	prometheus.MustRegister(HamiPoolVgpuCount)
-	prometheus.MustRegister(HamiPoolVmemorySize)
-
-	prometheus.MustRegister(HamiSystemComponentHealth)
-
 	// Background cache refresh health.
 	prometheus.MustRegister(HamiWebUIMetricsRefreshSuccess)
 	prometheus.MustRegister(HamiWebUIMetricsRefreshDurationSeconds)
@@ -202,26 +195,6 @@ var (
 		Name: "hami_webui_container_compute_quota_ratio",
 		Help: "Confirmed positive container compute quota as a share of one device (0.20 = 20%); omitted for unlimited, unknown, or MIG allocations.",
 	}, []string{"node_uid", "provider", "device_id", "pod_uid", "container_name", "node", "namespace_name", "pod_name"})
-
-	HamiPoolVgpuCount = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "hami_pool_vgpu_count",
-		Help: "Pool total vGPU count",
-	}, []string{"pool"})
-
-	HamiPoolVmemorySize = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "hami_pool_vmemory_size",
-		Help: "Pool total vMemory size",
-	}, []string{"pool"})
-
-	HamiPoolVcoreSize = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "hami_pool_vcore_size",
-		Help: "Pool total vCore size",
-	}, []string{"pool"})
-
-	HamiSystemComponentHealth = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "hami_system_component_health",
-		Help: "system component health",
-	}, []string{"component"})
 
 	HamiWebUIMetricsRefreshSuccess = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "hami_webui_metrics_refresh_success",

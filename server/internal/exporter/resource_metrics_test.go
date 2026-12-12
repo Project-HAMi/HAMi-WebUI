@@ -338,6 +338,12 @@ func TestDeviceInfoRequiresAgreementAcrossRegistrations(t *testing.T) {
 	if agreed["resource"] != first.Resource || agreed["mode"] != first.Mode || agreed["configured"] != "unknown" {
 		t.Fatalf("agreed aliases: %v", agreed)
 	}
+	if _, hasNo := agreed["device_no"]; hasNo {
+		t.Fatalf("device_info must not carry dead device_no label: %v", agreed)
+	}
+	if _, hasDriver := agreed["driver_version"]; hasDriver {
+		t.Fatalf("device_info must not carry dead driver_version label: %v", agreed)
+	}
 	second.Mode = "hami-core"
 	conflict := scrapePhysicalLabels(t, first, second)[info]
 	if conflict["mode"] != "" || conflict["resource"] != first.Resource {

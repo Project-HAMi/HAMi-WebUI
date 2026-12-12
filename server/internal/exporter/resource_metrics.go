@@ -56,7 +56,7 @@ func newResourceMetricCollector(generator *MetricsGenerator) *resourceMetricColl
 	} {
 		c.descriptors[name] = prometheus.NewDesc("hami_webui_"+name, help, append(append([]string{}, resourceDeviceLabels...), "source"), nil)
 	}
-	c.descriptors["device_info"] = prometheus.NewDesc("hami_webui_device_info", "Known physical device identity. Resource and mode require agreement across registrations.", append(append([]string{}, resourceDeviceLabels...), "resource", "mode", "configured", "device_no", "driver_version"), nil)
+	c.descriptors["device_info"] = prometheus.NewDesc("hami_webui_device_info", "Known physical device identity. Resource and mode require agreement across registrations.", append(append([]string{}, resourceDeviceLabels...), "resource", "mode", "configured"), nil)
 	c.descriptors["metrics_schema_info"] = prometheus.NewDesc("hami_webui_metrics_schema_info", "This target emits schema 2 identities and fields. Presence alone does not validate historical field equivalence.", []string{"schema"}, nil)
 	return c
 }
@@ -94,7 +94,7 @@ func (c *resourceMetricCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 		}
 		resource, mode, configured := registrationLabels(group.Members)
-		emit("device_info", 1, resource, mode, configured, "", "")
+		emit("device_info", 1, resource, mode, configured)
 		isMIG := mode == "mig"
 		migComputeVerified := isMIG && device.ComputeSlicesTotal > 0
 		// Several registrations can identify the same physical hardware while
