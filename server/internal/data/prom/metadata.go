@@ -76,7 +76,7 @@ func (c *Client) BackendInfo(ctx context.Context) (BackendInfo, error) {
 func (c *Client) buildinfoHTTPClient() *http.Client {
 	probe := *c.httpClient
 	probe.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if c.origin == nil || !sameOrigin(c.origin, req.URL) {
+		if c.origin == nil || !sameOriginAndPrefix(c.origin, req.URL) {
 			return http.ErrUseLastResponse
 		}
 		if len(via) >= maxBuildInfoRedirects {

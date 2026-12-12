@@ -42,12 +42,12 @@ func TestQueryAtUsesCallerInstant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	value, err := client.QueryAt(context.Background(), "vector(0)", time.Unix(1700000000, 123000000))
+	res, err := client.Instant(context.Background(), Vector(0), time.Unix(1700000000, 123000000))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vector, ok := value.(model.Vector); !ok || len(vector) != 0 {
-		t.Fatalf("response = %#v, want successful empty vector", value)
+	if vector, ok := res.Value.(model.Vector); !ok || len(vector) != 0 {
+		t.Fatalf("response = %#v, want successful empty vector", res.Value)
 	}
 	form := <-got
 	if form.Get("time") != "1700000000.123" || form.Get("query") != "vector(0)" {
@@ -454,13 +454,13 @@ func TestQueryReturnsSuccessfulResultWithWarnings(t *testing.T) {
 	})
 	client := newTestClientWithLogger(t, server.URL, TLSConfig{}, logger)
 
-	value, err := client.Query(context.Background(), "up")
+	res, err := client.Instant(context.Background(), Series("up"), time.Now())
 	if err != nil {
-		t.Fatalf("Query returned a warning as an error: %v", err)
+		t.Fatalf("Instant returned a warning as an error: %v", err)
 	}
-	vector, ok := value.(model.Vector)
+	vector, ok := res.Value.(model.Vector)
 	if !ok || len(vector) != 1 || vector[0].Value != 42 {
-		t.Fatalf("Query result = %#v, want one sample with value 42", value)
+		t.Fatalf("Instant result = %#v, want one sample with value 42", res.Value)
 	}
 	logger.requireWarning(t, "instant", "partial response")
 }
@@ -476,17 +476,17 @@ func TestQueryRangeReturnsSuccessfulResultWithWarnings(t *testing.T) {
 	})
 	client := newTestClientWithLogger(t, server.URL, TLSConfig{}, logger)
 
-	value, err := client.QueryRange(context.Background(), "up", v1.Range{
+	res, err := client.Range(context.Background(), Series("up"), v1.Range{
 		Start: time.Unix(1788050000, 0),
 		End:   time.Unix(1788050060, 0),
 		Step:  time.Minute,
 	})
 	if err != nil {
-		t.Fatalf("QueryRange returned a warning as an error: %v", err)
+		t.Fatalf("Range returned a warning as an error: %v", err)
 	}
-	matrix, ok := value.(model.Matrix)
+	matrix, ok := res.Value.(model.Matrix)
 	if !ok || len(matrix) != 1 || len(matrix[0].Values) != 2 {
-		t.Fatalf("QueryRange result = %#v, want one series with two samples", value)
+		t.Fatalf("Range result = %#v, want one series with two samples", res.Value)
 	}
 	logger.requireWarning(t, "range", "partial range")
 }
@@ -525,8 +525,8 @@ func TestQueryPreservesPrometheusErrors(t *testing.T) {
 			})
 			client := newTestClient(t, server.URL, TLSConfig{})
 
-			if _, err := client.Query(context.Background(), "invalid("); err == nil || !strings.Contains(err.Error(), tt.wantError) {
-				t.Fatalf("Query error = %v, want error containing %q", err, tt.wantError)
+			if _, err := client.Instant(context.Background(), Series("invalid_query"), time.Now()); err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("Instant error = %v, want error containing %q", err, tt.wantError)
 			}
 		})
 	}
@@ -538,8 +538,8 @@ func TestQueryPreservesTransportErrors(t *testing.T) {
 	server.Close()
 	client := newTestClient(t, address, TLSConfig{})
 
-	if _, err := client.Query(context.Background(), "up"); err == nil {
-		t.Fatal("Query with an unavailable Prometheus endpoint succeeded")
+	if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err == nil {
+		t.Fatal("Instant with an unavailable Prometheus endpoint succeeded")
 	}
 }
 
@@ -560,11 +560,11 @@ func TestQueryTimesOutWhenPrometheusNeverResponds(t *testing.T) {
 
 	for name, query := range map[string]func() error{
 		"instant": func() error {
-			_, err := client.Query(context.Background(), "up")
+			_, err := client.Instant(context.Background(), Series("up"), time.Now())
 			return err
 		},
 		"range": func() error {
-			_, err := client.QueryRange(context.Background(), "up", v1.Range{Start: time.Unix(0, 0), End: time.Unix(60, 0), Step: time.Minute})
+			_, err := client.Range(context.Background(), Series("up"), v1.Range{Start: time.Unix(0, 0), End: time.Unix(60, 0), Step: time.Minute})
 			return err
 		},
 	} {
@@ -645,15 +645,11 @@ func (l *recordingLogger) requireWarning(t *testing.T, operation, warning string
 
 func request(t *testing.T, client *Client, address string) error {
 	t.Helper()
-	connection, err := client.Conn()
-	if err != nil {
-		return err
-	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, address, nil)
 	if err != nil {
 		return err
 	}
-	_, _, err = connection.Do(context.Background(), req)
+	_, _, err = client.client.Do(context.Background(), req)
 	return err
 }
 
@@ -682,7 +678,7 @@ func TestClientEnforcesConcurrencyLimitAndHonorsContextCancellation(t *testing.T
 	errs := make(chan error, 5)
 	for i := 0; i < 4; i++ {
 		go func() {
-			_, err := client.Query(context.Background(), "up")
+			_, err := client.Instant(context.Background(), Series("up"), time.Now())
 			errs <- err
 		}()
 	}
@@ -693,7 +689,7 @@ func TestClientEnforcesConcurrencyLimitAndHonorsContextCancellation(t *testing.T
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	waiterErr := make(chan error, 1)
 	go func() {
-		_, err := client.QueryRange(canceledCtx, "up", v1.Range{Start: time.Unix(0, 0), End: time.Unix(60, 0), Step: time.Minute})
+		_, err := client.Range(canceledCtx, Series("up"), v1.Range{Start: time.Unix(0, 0), End: time.Unix(60, 0), Step: time.Minute})
 		waiterErr <- err
 	}()
 	select {
@@ -715,7 +711,7 @@ func TestClientEnforcesConcurrencyLimitAndHonorsContextCancellation(t *testing.T
 	if maxSeen.Load() != 4 {
 		t.Fatalf("max concurrent queries = %d, want 4", maxSeen.Load())
 	}
-	if _, err := client.Query(context.Background(), "up"); err != nil {
+	if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err != nil {
 		t.Fatalf("canceled waiter tripped breaker: %v", err)
 	}
 }
@@ -755,14 +751,14 @@ func TestClientRejectsOversizedQueryResponseWithoutOpeningCircuit(t *testing.T) 
 	for m := int32(0); m < 2; m++ {
 		mode.Store(m)
 		for i := 0; i < 4; i++ {
-			if _, err := client.Query(context.Background(), "up"); !errors.Is(err, ErrResponseTooLarge) {
+			if _, err := client.Instant(context.Background(), Series("up"), time.Now()); !errors.Is(err, ErrResponseTooLarge) {
 				t.Fatalf("mode %d attempt %d error = %v, want ErrResponseTooLarge", m, i, err)
 			}
 		}
 	}
 
 	mode.Store(2)
-	if _, err := client.Query(context.Background(), "up"); err != nil {
+	if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err != nil {
 		t.Fatalf("oversized responses wrongly opened circuit: %v", err)
 	}
 
@@ -772,16 +768,12 @@ func TestClientRejectsOversizedQueryResponseWithoutOpeningCircuit(t *testing.T) 
 	}
 
 	mode.Store(1)
-	conn, err := client.Conn()
-	if err != nil {
-		t.Fatalf("Conn() error = %v", err)
-	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, server.URL+"/api/v1/query?query=up", nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	if _, body, err := conn.Do(context.Background(), req); err != nil || len(body) <= len(exactPayload) {
-		t.Fatalf("Conn().Do should stay exempt from query byte limit: len=%d err=%v", len(body), err)
+	if _, body, err := client.client.Do(context.Background(), req); err != nil || len(body) <= len(exactPayload) {
+		t.Fatalf("raw client.Do should stay exempt from query byte limit: len=%d err=%v", len(body), err)
 	}
 }
 
@@ -820,7 +812,7 @@ func TestClientCircuitBreakerOpensAfterThreeUpstreamFailuresAndRecoversWithSingl
 	// 4xx bad_data must not count toward breaker failure threshold.
 	failCode.Store(http.StatusBadRequest)
 	for i := 0; i < 4; i++ {
-		if _, err := client.Query(context.Background(), "bad("); err == nil {
+		if _, err := client.Instant(context.Background(), Series("bad_query"), time.Now()); err == nil {
 			t.Fatal("expected bad_data error")
 		}
 	}
@@ -828,16 +820,16 @@ func TestClientCircuitBreakerOpensAfterThreeUpstreamFailuresAndRecoversWithSingl
 	// Two 503 failures keep breaker closed; a third opens it.
 	failCode.Store(http.StatusServiceUnavailable)
 	for i := 0; i < 2; i++ {
-		if _, err := client.Query(context.Background(), "up"); err == nil || errors.Is(err, ErrCircuitOpen) {
+		if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err == nil || errors.Is(err, ErrCircuitOpen) {
 			t.Fatalf("attempt %d unexpectedly opened circuit: %v", i+1, err)
 		}
 	}
-	if _, err := client.Query(context.Background(), "up"); err == nil || errors.Is(err, ErrCircuitOpen) {
+	if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err == nil || errors.Is(err, ErrCircuitOpen) {
 		t.Fatalf("3rd failure should return upstream error, got %v", err)
 	}
 
 	beforeOpenHits := hits.Load()
-	if _, err := client.Query(context.Background(), "up"); !errors.Is(err, ErrCircuitOpen) {
+	if _, err := client.Instant(context.Background(), Series("up"), time.Now()); !errors.Is(err, ErrCircuitOpen) {
 		t.Fatalf("4th call while open = %v, want ErrCircuitOpen", err)
 	}
 	if hits.Load() != beforeOpenHits {
@@ -861,18 +853,18 @@ func TestClientCircuitBreakerOpensAfterThreeUpstreamFailuresAndRecoversWithSingl
 
 	probeDone := make(chan error, 1)
 	go func() {
-		_, err := probeClient.Query(context.Background(), "up")
+		_, err := probeClient.Instant(context.Background(), Series("up"), time.Now())
 		probeDone <- err
 	}()
 	<-probeStarted
-	if _, err := probeClient.Query(context.Background(), "up"); !errors.Is(err, ErrCircuitOpen) {
+	if _, err := probeClient.Instant(context.Background(), Series("up"), time.Now()); !errors.Is(err, ErrCircuitOpen) {
 		t.Fatalf("concurrent caller during half-open probe = %v, want ErrCircuitOpen", err)
 	}
 	close(releaseProbe)
 	if err := <-probeDone; err != nil {
 		t.Fatalf("successful probe error = %v", err)
 	}
-	if _, err := probeClient.Query(context.Background(), "up"); err != nil {
+	if _, err := probeClient.Instant(context.Background(), Series("up"), time.Now()); err != nil {
 		t.Fatalf("breaker did not close after successful probe: %v", err)
 	}
 }
@@ -929,7 +921,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 
 		// Seed 2 failures while closed (threshold = 3).
 		for i := 0; i < 2; i++ {
-			if _, err := client.Query(context.Background(), "up"); err == nil {
+			if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err == nil {
 				t.Fatal("expected upstream 503 failure")
 			}
 		}
@@ -939,7 +931,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 		okErrs := make(chan error, 3)
 		for i := 0; i < 3; i++ {
 			go func() {
-				_, err := client.Query(context.Background(), "up")
+				_, err := client.Instant(context.Background(), Series("up"), time.Now())
 				okErrs <- err
 			}()
 		}
@@ -948,7 +940,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 		}
 		fail3Err := make(chan error, 1)
 		go func() {
-			_, err := client.Query(context.Background(), "fail3")
+			_, err := client.Instant(context.Background(), Series("fail3"), time.Now())
 			fail3Err <- err
 		}()
 		<-failStarted
@@ -956,7 +948,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 		// 5th call queues on c.sem before circuit opens.
 		waiterDone := make(chan error, 1)
 		go func() {
-			_, err := client.Query(context.Background(), "waiter")
+			_, err := client.Instant(context.Background(), Series("waiter"), time.Now())
 			waiterDone <- err
 		}()
 		time.Sleep(25 * time.Millisecond)
@@ -982,7 +974,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 			}
 		}
 		hitsBefore := serverHits.Load()
-		if _, err := client.Query(context.Background(), "up"); !errors.Is(err, ErrCircuitOpen) {
+		if _, err := client.Instant(context.Background(), Series("up"), time.Now()); !errors.Is(err, ErrCircuitOpen) {
 			t.Fatalf("stale in-flight success cleared breaker cooldown: err=%v", err)
 		}
 		if serverHits.Load() != hitsBefore {
@@ -1037,7 +1029,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 
 		staleDone := make(chan error, 1)
 		go func() {
-			_, err := client.Query(context.Background(), "up")
+			_, err := client.Instant(context.Background(), Series("up"), time.Now())
 			staleDone <- err
 		}()
 		<-staleStarted
@@ -1055,7 +1047,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 
 		probeDone := make(chan error, 1)
 		go func() {
-			_, err := client.Query(context.Background(), "up")
+			_, err := client.Instant(context.Background(), Series("up"), time.Now())
 			probeDone <- err
 		}()
 		<-probeStarted
@@ -1066,7 +1058,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 			t.Fatalf("stale call error = %v", err)
 		}
 		// Single half-open probe is still running, so another concurrent caller must be rejected.
-		if _, err := client.Query(context.Background(), "up"); !errors.Is(err, ErrCircuitOpen) {
+		if _, err := client.Instant(context.Background(), Series("up"), time.Now()); !errors.Is(err, ErrCircuitOpen) {
 			t.Fatalf("stale success prematurely closed half-open probe: err=%v", err)
 		}
 
@@ -1085,7 +1077,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 		client := newTestClient(t, server.URL, TLSConfig{})
 		for i := 0; i < 4; i++ {
 			expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-			_, err := client.Query(expiredCtx, "up")
+			_, err := client.Instant(expiredCtx, Series("up"), time.Now())
 			cancel()
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("attempt %d error = %v, want DeadlineExceeded", i, err)
@@ -1094,7 +1086,7 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 		if hits.Load() != 0 {
 			t.Fatalf("pre-expired contexts hit Prometheus %d times", hits.Load())
 		}
-		if _, err := client.Query(context.Background(), "up"); err != nil {
+		if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err != nil {
 			t.Fatalf("pre-expired contexts opened circuit: %v", err)
 		}
 	})
@@ -1125,21 +1117,21 @@ func TestClientQueryStatsTrackOutcomesAndBreakerOpens(t *testing.T) {
 	client.cooldown = 15 * time.Second
 	client.queryClient, _ = newLimitedAPIClient(server.URL, time.Second, int64(len(exactPayload)))
 
-	if _, err := client.Query(context.Background(), "up"); err != nil {
+	if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err != nil {
 		t.Fatalf("ok query failed: %v", err)
 	}
 	mode.Store(1)
-	if _, err := client.Query(context.Background(), "up"); !errors.Is(err, ErrResponseTooLarge) {
+	if _, err := client.Instant(context.Background(), Series("up"), time.Now()); !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("oversized query error = %v", err)
 	}
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := client.Query(canceledCtx, "up"); !errors.Is(err, context.Canceled) {
+	if _, err := client.Instant(canceledCtx, Series("up"), time.Now()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled query error = %v", err)
 	}
 	mode.Store(2)
 	for i := 0; i < 4; i++ {
-		_, _ = client.Query(context.Background(), "up")
+		_, _ = client.Instant(context.Background(), Series("up"), time.Now())
 	}
 
 	got := client.Stats()
@@ -1165,7 +1157,7 @@ func TestClientQueryStatsTrackOutcomesAndBreakerOpens(t *testing.T) {
 	}
 
 	mode.Store(0)
-	if _, err := client.Query(context.Background(), "up"); err != nil {
+	if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err != nil {
 		t.Fatalf("recovery probe error = %v", err)
 	}
 	if recovered := client.Stats(); recovered.CircuitOpen || recovered.QueriesOK != 2 {

@@ -2,11 +2,17 @@ package prom
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,10 +33,10 @@ var (
 )
 
 const (
-	defaultMaxConcurrentQueries    = 4
+	defaultMaxConcurrentQueries          = 4
 	defaultMaxQueryResponseBytes   int64 = 8 << 20
-	defaultCircuitFailureThreshold = 3
-	defaultCircuitCooldown         = 15 * time.Second
+	defaultCircuitFailureThreshold       = 3
+	defaultCircuitCooldown               = 15 * time.Second
 )
 
 type circuitState uint8
@@ -46,6 +52,8 @@ type Client struct {
 	queryClient api.Client
 	httpClient  *http.Client
 	origin      *url.URL
+	scope       Scope
+	headerFiles []headerFileEntry
 	timeout     time.Duration
 	log         *log.Helper
 
@@ -115,11 +123,19 @@ type BasicAuthConfig struct {
 	PasswordFile string
 }
 
+// Result captures a typed PromQL evaluation value alongside any upstream warnings.
+type Result struct {
+	Value    model.Value
+	Warnings v1.Warnings
+}
+
 type HTTPConfig struct {
-	TLS                 TLSConfig
-	Authorization       *AuthorizationConfig
-	BasicAuth           *BasicAuthConfig
-	LegacyAuthorization string
+	TLS                   TLSConfig
+	Authorization         *AuthorizationConfig
+	BasicAuth             *BasicAuthConfig
+	LegacyAuthorization   string
+	Headers               map[string]string
+	ExternalLabelMatchers map[string]string
 }
 
 // authorizationRoundTripper preserves the pre-2.0 raw auth setting for direct
@@ -139,8 +155,11 @@ type credentialOriginRoundTripper struct {
 }
 
 func (t *credentialOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !sameOrigin(t.origin, req.URL) {
+	if t.origin == nil || req.URL == nil || !sameOrigin(t.origin, req.URL) {
 		return nil, errors.New("refusing to send Prometheus credentials to a different origin")
+	}
+	if !samePathPrefix(t.origin, req.URL) {
+		return nil, errors.New("refusing to send Prometheus credentials outside the configured path prefix")
 	}
 	return t.next.RoundTrip(req)
 }
@@ -155,6 +174,179 @@ func sameOrigin(left, right *url.URL) bool {
 	return strings.EqualFold(left.Scheme, right.Scheme) &&
 		strings.EqualFold(left.Hostname(), right.Hostname()) &&
 		effectivePort(left) == effectivePort(right)
+}
+
+func sameOriginAndPrefix(origin, target *url.URL) bool {
+	return origin != nil && target != nil && sameOrigin(origin, target) && samePathPrefix(origin, target)
+}
+
+func samePathPrefix(origin, target *url.URL) bool {
+	if strings.ContainsAny(target.Path, "%\\") ||
+		hasPathTraversalSegment(target.Path) ||
+		(target.RawPath != "" && (hasPathTraversalSegment(target.RawPath) || strings.ContainsAny(target.RawPath, "%\\"))) {
+		return false
+	}
+	prefix := normalizedPathPrefix(origin.Path)
+	if prefix == "" {
+		return true
+	}
+	targetPath := normalizedPathPrefix(target.Path)
+	return targetPath == prefix || strings.HasPrefix(targetPath, prefix+"/")
+}
+
+func normalizedPathPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "/" {
+		return ""
+	}
+	cleaned := path.Clean("/" + trimmed)
+	cleaned = strings.TrimSuffix(cleaned, "/")
+	if cleaned == "" || cleaned == "/" {
+		return ""
+	}
+	return cleaned
+}
+
+func hasPathTraversalSegment(raw string) bool {
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+var blockedCustomHeaders = map[string]struct{}{
+	"Transfer-Encoding": {},
+	"Te":                {},
+	"Trailer":           {},
+	"Upgrade":           {},
+}
+
+func isValidHeaderFieldName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+type headerFileEntry struct {
+	name string
+	path string
+}
+
+type headerFilesRoundTripper struct {
+	owner   *Client
+	headers []headerFileEntry
+	next    http.RoundTripper
+}
+
+type pinnedHeadersKey struct{}
+
+type pinnedHeaders struct {
+	owner  *Client
+	values map[string]string
+}
+
+func (t *headerFilesRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header = req.Header.Clone()
+	if pinned, ok := req.Context().Value(pinnedHeadersKey{}).(*pinnedHeaders); ok && pinned != nil && pinned.owner == t.owner {
+		for _, entry := range t.headers {
+			clone.Header.Set(entry.name, pinned.values[entry.name])
+		}
+		return t.next.RoundTrip(clone)
+	}
+	for _, entry := range t.headers {
+		val, err := readValidatedHeaderFile(entry.name, entry.path)
+		if err != nil {
+			return nil, err
+		}
+		clone.Header.Set(entry.name, val)
+	}
+	return t.next.RoundTrip(clone)
+}
+
+func (t *headerFilesRoundTripper) CloseIdleConnections() {
+	if closeIdler, ok := t.next.(interface{ CloseIdleConnections() }); ok {
+		closeIdler.CloseIdleConnections()
+	}
+}
+
+func readValidatedHeaderFile(canonical, filePath string) (string, error) {
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", fmt.Errorf("unable to read Prometheus HTTP header %q file %s: %w", canonical, filePath, err)
+	}
+	val := strings.TrimSpace(string(raw))
+	if val == "" {
+		return "", fmt.Errorf("prometheus HTTP header %q file %s is empty", canonical, filePath)
+	}
+	if strings.ContainsAny(val, "\r\n") {
+		return "", fmt.Errorf("prometheus HTTP header %q file %s must contain a single line", canonical, filePath)
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x20 || val[i] == 0x7f {
+			return "", fmt.Errorf("prometheus HTTP header %q file %s contains invalid control characters", canonical, filePath)
+		}
+	}
+	return val, nil
+}
+
+func buildPromHeaders(headers map[string]string) ([]headerFileEntry, error) {
+	if len(headers) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	seenCanonical := make(map[string]string, len(names))
+	promHeaders := make(map[string]promconfig.Header, len(names))
+	entries := make([]headerFileEntry, 0, len(names))
+	for _, name := range names {
+		if !isValidHeaderFieldName(name) {
+			return nil, fmt.Errorf("invalid Prometheus HTTP header name %q", name)
+		}
+		canonical := http.CanonicalHeaderKey(name)
+		if prev, dup := seenCanonical[canonical]; dup {
+			return nil, fmt.Errorf("duplicate Prometheus HTTP header %q (conflicts with %q)", name, prev)
+		}
+		seenCanonical[canonical] = name
+		if _, blocked := blockedCustomHeaders[canonical]; blocked {
+			return nil, fmt.Errorf("setting Prometheus HTTP header %q is not allowed", canonical)
+		}
+		filePath := strings.TrimSpace(headers[name])
+		if filePath == "" {
+			return nil, fmt.Errorf("prometheus HTTP header %q value file is required", canonical)
+		}
+		promHeaders[canonical] = promconfig.Header{Files: []string{filePath}}
+		entries = append(entries, headerFileEntry{name: canonical, path: filePath})
+	}
+	// Reuse prometheus/common's reserved-header validation and file-readability check.
+	if err := (&promconfig.Headers{Headers: promHeaders}).Validate(); err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if _, err := readValidatedHeaderFile(entry.name, entry.path); err != nil {
+			return nil, err
+		}
+	}
+	return entries, nil
 }
 
 func effectivePort(address *url.URL) string {
@@ -251,6 +443,15 @@ func NewClient(address string, timeout time.Duration, config HTTPConfig, logger 
 		return nil, errors.New("prometheus basic_auth username and password files are required")
 	}
 
+	scope, err := NewScope(config.ExternalLabelMatchers)
+	if err != nil {
+		return nil, fmt.Errorf("validate Prometheus external label matchers: %w", err)
+	}
+	promHeaders, err := buildPromHeaders(config.Headers)
+	if err != nil {
+		return nil, fmt.Errorf("validate Prometheus HTTP headers: %w", err)
+	}
+
 	httpConfig := promconfig.DefaultHTTPClientConfig
 	httpConfig.TLSConfig = promconfig.TLSConfig{
 		CAFile:             config.TLS.CAFile,
@@ -278,10 +479,20 @@ func NewClient(address string, timeout time.Duration, config HTTPConfig, logger 
 	if err != nil {
 		return nil, fmt.Errorf("create Prometheus HTTP transport: %w", err)
 	}
+	var headerRT *headerFilesRoundTripper
+	if len(promHeaders) > 0 {
+		headerRT = &headerFilesRoundTripper{headers: promHeaders, next: roundTripper}
+		roundTripper = headerRT
+	}
 	if config.LegacyAuthorization != "" {
 		roundTripper = &authorizationRoundTripper{auth: config.LegacyAuthorization, next: roundTripper}
 	}
-	if config.LegacyAuthorization != "" || config.Authorization != nil || config.BasicAuth != nil {
+	if config.LegacyAuthorization != "" ||
+		config.Authorization != nil ||
+		config.BasicAuth != nil ||
+		len(promHeaders) > 0 ||
+		config.TLS.CertFile != "" ||
+		config.TLS.KeyFile != "" {
 		roundTripper = &credentialOriginRoundTripper{origin: parsedAddress, next: roundTripper}
 	}
 
@@ -307,18 +518,24 @@ func NewClient(address string, timeout time.Duration, config HTTPConfig, logger 
 	if err != nil {
 		return nil, fmt.Errorf("create Prometheus query client: %w", err)
 	}
-	return &Client{
+	c := &Client{
 		client:           client,
 		queryClient:      queryClient,
 		httpClient:       httpClient,
 		origin:           parsedAddress,
+		scope:            scope,
+		headerFiles:      promHeaders,
 		timeout:          timeout,
 		log:              log.NewHelper(log.With(logger, "module", "prometheus-client")),
 		sem:              make(chan struct{}, defaultMaxConcurrentQueries),
 		now:              time.Now,
 		failureThreshold: defaultCircuitFailureThreshold,
 		cooldown:         defaultCircuitCooldown,
-	}, nil
+	}
+	if headerRT != nil {
+		headerRT.owner = c
+	}
+	return c, nil
 }
 
 func (c *Client) clockNow() time.Time {
@@ -510,6 +727,99 @@ func (c *Client) runBounded(ctx context.Context, fn func() error) error {
 	return queryErr
 }
 
+// Scope returns the immutable cluster-level label scope enforced on typed queries.
+func (c *Client) Scope() Scope {
+	if c == nil {
+		return Scope{}
+	}
+	return c.scope
+}
+
+// PinHeaders reads and validates all configured file-backed custom HTTP headers
+// once and returns a derived context that pins those exact header values across
+// every outbound request issued with that context, alongside a deterministic
+// SHA-256 digest for cache and singleflight keying. When no custom headers are
+// configured, it returns (ctx, "", nil).
+func (c *Client) PinHeaders(ctx context.Context) (context.Context, string, error) {
+	if c == nil || len(c.headerFiles) == 0 {
+		return ctx, "", nil
+	}
+	values := make(map[string]string, len(c.headerFiles))
+	h := sha256.New()
+	for _, entry := range c.headerFiles {
+		val, err := readValidatedHeaderFile(entry.name, entry.path)
+		if err != nil {
+			return ctx, "", err
+		}
+		values[entry.name] = val
+		_, _ = io.WriteString(h, entry.name)
+		_, _ = h.Write([]byte{0})
+		_, _ = io.WriteString(h, val)
+		_, _ = h.Write([]byte{0})
+	}
+	pinnedCtx := context.WithValue(ctx, pinnedHeadersKey{}, &pinnedHeaders{
+		owner:  c,
+		values: values,
+	})
+	return pinnedCtx, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// IsSharedMode reports whether deployment-level external label matchers or
+// custom request headers (such as tenant headers) are configured, indicating a
+// shared or multi-tenant metrics endpoint where scrape target lists may not
+// represent only this cluster.
+func (c *Client) IsSharedMode() bool {
+	return c != nil && (!c.scope.IsZero() || len(c.headerFiles) > 0)
+}
+
+// Render formats a typed PromQL expression with this client's immutable Scope applied.
+func (c *Client) Render(expr Expr) (string, error) {
+	return expr.Render(c.Scope())
+}
+
+// Instant evaluates a typed PromQL expression at a caller-selected instant with
+// the client's immutable Scope injected into every vector selector leaf.
+func (c *Client) Instant(ctx context.Context, expr Expr, at time.Time) (Result, error) {
+	query, err := c.Render(expr)
+	if err != nil {
+		return Result{}, fmt.Errorf("render PromQL instant query: %w", err)
+	}
+	return c.instantRaw(ctx, query, at)
+}
+
+// Range evaluates a typed PromQL expression over r with the client's immutable
+// Scope injected into every vector selector leaf.
+func (c *Client) Range(ctx context.Context, expr Expr, r v1.Range) (Result, error) {
+	query, err := c.Render(expr)
+	if err != nil {
+		return Result{}, fmt.Errorf("render PromQL range query: %w", err)
+	}
+	return c.rangeRaw(ctx, query, r)
+}
+
+// ProbeGlobalUpCount evaluates the fixed scalar diagnostic query
+// "count(up) or vector(0)" using this client's configured transport and tenant
+// credentials. It exposes only the scalar count and upstream warnings (never
+// arbitrary unscoped PromQL or target labels) so About can distinguish a
+// misconfigured externalLabelMatchers filter from an empty backend.
+func (c *Client) ProbeGlobalUpCount(ctx context.Context) (float64, v1.Warnings, error) {
+	res, err := c.instantRaw(ctx, "count(up) or vector(0)", time.Now())
+	if err != nil {
+		return 0, res.Warnings, err
+	}
+	vec, ok := res.Value.(model.Vector)
+	if !ok || len(vec) != 1 || vec[0] == nil {
+		return 0, res.Warnings, errors.New("unexpected response shape from global up count probe")
+	}
+	val := float64(vec[0].Value)
+	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return 0, res.Warnings, errors.New("non-finite or negative global up count")
+	}
+	return val, res.Warnings, nil
+}
+
+// Conn exposes the underlying Prometheus API client until all callers migrate
+// to typed scoped query methods.
 func (c *Client) Conn() (api.Client, error) {
 	return c.client, nil
 }
@@ -519,53 +829,56 @@ func (c *Client) Query(ctx context.Context, query string) (model.Value, error) {
 	return c.QueryAt(ctx, query, time.Now())
 }
 
-// QueryAt evaluates a query at a caller-selected instant. A collector cycle uses
-// one instant for all of its bounded batches.
+// QueryAt evaluates a query at a caller-selected instant.
 func (c *Client) QueryAt(ctx context.Context, query string, at time.Time) (model.Value, error) {
-	var (
-		result   model.Value
-		warnings v1.Warnings
-	)
-	err := c.runBounded(ctx, func() error {
-		var err error
-		result, warnings, err = v1.NewAPI(c.queryClient).Query(ctx, query, at, v1.WithTimeout(c.timeout))
-		return err
-	})
-	if err != nil {
-		return result, fmt.Errorf("query Prometheus: %w", err)
-	}
-	if len(warnings) > 0 {
-		c.log.WithContext(ctx).Warnw(
-			"msg", "Prometheus query completed with warnings",
-			"operation", "instant",
-			"warning_count", len(warnings),
-			"warnings", []string(warnings),
-		)
-	}
-	return result, nil
+	res, err := c.instantRaw(ctx, query, at)
+	return res.Value, err
 }
 
 // QueryRange evaluates query over the supplied time range.
 func (c *Client) QueryRange(ctx context.Context, query string, r v1.Range) (model.Value, error) {
-	var (
-		result   model.Value
-		warnings v1.Warnings
-	)
+	res, err := c.rangeRaw(ctx, query, r)
+	return res.Value, err
+}
+
+func (c *Client) instantRaw(ctx context.Context, query string, at time.Time) (Result, error) {
+	var res Result
 	err := c.runBounded(ctx, func() error {
 		var err error
-		result, warnings, err = v1.NewAPI(c.queryClient).QueryRange(ctx, query, r, v1.WithTimeout(c.timeout))
+		res.Value, res.Warnings, err = v1.NewAPI(c.queryClient).Query(ctx, query, at, v1.WithTimeout(c.timeout))
 		return err
 	})
 	if err != nil {
-		return result, fmt.Errorf("query Prometheus range: %w", err)
+		return res, fmt.Errorf("query Prometheus: %w", err)
 	}
-	if len(warnings) > 0 {
+	if len(res.Warnings) > 0 && c.log != nil {
+		c.log.WithContext(ctx).Warnw(
+			"msg", "Prometheus query completed with warnings",
+			"operation", "instant",
+			"warning_count", len(res.Warnings),
+			"warnings", []string(res.Warnings),
+		)
+	}
+	return res, nil
+}
+
+func (c *Client) rangeRaw(ctx context.Context, query string, r v1.Range) (Result, error) {
+	var res Result
+	err := c.runBounded(ctx, func() error {
+		var err error
+		res.Value, res.Warnings, err = v1.NewAPI(c.queryClient).QueryRange(ctx, query, r, v1.WithTimeout(c.timeout))
+		return err
+	})
+	if err != nil {
+		return res, fmt.Errorf("query Prometheus range: %w", err)
+	}
+	if len(res.Warnings) > 0 && c.log != nil {
 		c.log.WithContext(ctx).Warnw(
 			"msg", "Prometheus query completed with warnings",
 			"operation", "range",
-			"warning_count", len(warnings),
-			"warnings", []string(warnings),
+			"warning_count", len(res.Warnings),
+			"warnings", []string(res.Warnings),
 		)
 	}
-	return result, nil
+	return res, nil
 }
