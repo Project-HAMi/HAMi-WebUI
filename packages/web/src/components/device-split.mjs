@@ -1,3 +1,4 @@
+import { isModelessVendor, isVendorSharingMode } from './split-mode.mjs';
 import { formatWorkloadName } from '../views/workloads/workload-identity.mjs';
 
 const positive = (value) => {
@@ -213,8 +214,21 @@ export const buildSharedSplit = (device, holders, { truncated = false, incomplet
 export const splitKind = (device, holders) => {
   const placed = holders.every((holder) => holder.placement);
   if ((device.mode === 'mig' || holders.some((holder) => holder.shape === 'mig')) && placed) return 'mig';
+  if (device.mode === 'whole') return 'memory';
   const shared = holders.every((holder) => holder.shape === 'soft');
   if (shared && (holders.length > 0 || device.mode === 'hami-core')) return 'shared';
+  const vendorShared = isVendorSharingMode(device.mode)
+    && holders.every((holder) => holder.shape === 'soft' || holder.shape === '')
+    && positive(device.coreTotal) > 0;
+  if (vendorShared) return 'shared';
+  const modelessShared = !device.mode
+    && isModelessVendor(device.vendor)
+    && holders.every((holder) => holder.shape === 'soft' || holder.shape === '')
+    && positive(device.coreTotal) > 0
+    && (holders.length > 0
+      ? holders.some((holder) => holder.coresKnown && holder.cores > 0) || positive(device.vgpuTotal) > 1
+      : positive(device.vgpuTotal) > 1);
+  if (modelessShared) return 'shared';
   return 'memory';
 };
 

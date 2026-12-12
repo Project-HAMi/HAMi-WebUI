@@ -146,6 +146,19 @@ export const resolveContainerSplitDeviceIds = (detail = {}) => {
   return ordered;
 };
 
+// Whole-card allocations without registered memory capacity serialize allocatedMem as 0
+// over protobuf JSON; treat that as unknown rather than 0 GiB while preserving true 0 on soft splits.
+export const resolveAllocatedMemoryMiB = (row = {}) => {
+  const mem = readNonNegativeNumber(row?.allocatedMem);
+  if (mem === undefined) return null;
+  if (mem > 0) return mem;
+  const devices = Array.isArray(row?.devices) ? row.devices : [];
+  if (devices.length > 0) {
+    return devices.every((d) => d?.allocationShape === 'whole') ? null : mem;
+  }
+  return row?.allocationShape === 'whole' ? null : mem;
+};
+
 // Show per-card memory only when each entry maps to a distinct physical card with identical memory; otherwise show total.
 export const resolveContainerMemoryDisplay = (detail) => {
   if (!detail || typeof detail !== 'object') {
@@ -154,6 +167,9 @@ export const resolveContainerMemoryDisplay = (detail) => {
   const allocatedDevices = readNonNegativeNumber(detail.allocatedDevices);
   const allocatedMem = readNonNegativeNumber(detail.allocatedMem);
   const devices = Array.isArray(detail.devices) ? detail.devices : [];
+  if (detail.allocationShape === 'whole' && resolveAllocatedMemoryMiB(detail) === null) {
+    return { value: '--', labelKey: 'task.singleCardMemory' };
+  }
   const deviceMemories = devices.map((device) => readNonNegativeNumber(device?.allocatedMem));
 
   if (devices.length > 1) {

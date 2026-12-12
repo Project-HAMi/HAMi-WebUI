@@ -510,6 +510,32 @@ test('container helpers build restart tokens, device summaries, and resource dis
       },
     },
   );
+  // Whole-card native allocations with isolated placeholder memory display "--" instead of "0 GiB".
+  assert.deepEqual(
+    buildContainerResourceDisplay(
+      {
+        allocationState: 'allocated',
+        allocatedCoresKnown: true,
+        allocatedCores: 100,
+        allocatedMem: 0,
+        devices: [
+          { id: 'mx-node-metax-0', allocationShape: 'whole', allocatedCores: 100, allocatedCoresKnown: true, allocatedMem: 0 },
+        ],
+      },
+      { containers: [{}, {}] },
+      false,
+      t,
+    ),
+    {
+      kind: 'pill',
+      pill: {
+        requested: false,
+        rawOnly: false,
+        segments: ['1', '1', '--'],
+        title: '1 card, 1 card-equiv compute, memory unknown',
+      },
+    },
+  );
 });
 
 test('buildActiveAlert preserves and merges raw resource requests across multiple pending Pods', () => {

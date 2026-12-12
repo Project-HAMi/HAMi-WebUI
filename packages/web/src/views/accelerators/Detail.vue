@@ -403,10 +403,10 @@ const {
       throw error;
     }
   },
-  classify: (payload, { uuid, nodeUid: targetNodeUid }) =>
+  classify: (payload, { nodeUid: targetNodeUid }) =>
     classifyDetailPayload(payload, {
       identityKeys: ['uuid'],
-      expectedIdentity: targetNodeUid ? { uuid, nodeUid: targetNodeUid } : { uuid },
+      expectedIdentity: targetNodeUid ? { nodeUid: targetNodeUid } : {},
     }),
 });
 const isDetailReady = computed(
@@ -479,7 +479,7 @@ const nodeDetailLocation = computed(() =>
 const headerHealth = ref(null);
 watch(detail, async (card, _, onCleanup) => {
   headerHealth.value = null;
-  if (!card?.uuid || card.uuid !== routeCardUuid.value) return;
+  if (!isDetailReady.value || !card?.uuid) return;
   if (routeNodeUid.value && card.nodeUid && card.nodeUid !== routeNodeUid.value) return;
   const controller = new AbortController();
   onCleanup(() => controller.abort());

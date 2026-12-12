@@ -1,4 +1,5 @@
 import { buildDeviceSplit, coreRoundingTolerance } from '../../components/device-split.mjs';
+import { isModelessVendor, isVendorSharingMode, SPLIT_MODES } from '../../components/split-mode.mjs';
 import { resolveNodeDeviceHealth } from '../../api/physical-inventory.mjs';
 import { cardHealth } from '../accelerators/card-health.mjs';
 
@@ -14,7 +15,7 @@ const countOf = (value) => {
   const count = readAllocationNumber(value);
   return Number.isSafeInteger(count) ? count : undefined;
 };
-const supportedModes = new Set(['hami-core', 'mig', 'template']);
+const supportedModes = new Set(SPLIT_MODES);
 const modeShapes = {
   'hami-core': new Set(['soft', 'whole']),
   mig: new Set(['mig']),
@@ -43,10 +44,46 @@ const registeredMigLayout = (device) => Array.isArray(device.migProfiles)
     })));
 
 const completeAllocation = (device, records) => {
-  if (!supportedModes.has(device.mode)
-    || countOf(device.vgpuUsed) !== records.length
-    || !(readAllocationNumber(device.memoryTotal) > 0)
-    || !(readAllocationNumber(device.coreTotal) > 0)) return false;
+  const mode = typeof device.mode === 'string' ? device.mode.trim() : '';
+  const vendorNativeMode = isVendorSharingMode(mode) || mode === 'whole' || (!mode && isModelessVendor(device.vendor));
+  if (!supportedModes.has(mode) && !vendorNativeMode) return false;
+  if (countOf(device.vgpuUsed) !== records.length) return false;
+
+  const memoryTotal = readAllocationNumber(device.memoryTotal);
+  const coreTotal = readAllocationNumber(device.coreTotal);
+  if (vendorNativeMode) {
+    if (memoryTotal === undefined && device.memoryTotal !== undefined) return false;
+    let memory = 0;
+    let cores = 0;
+    let knownCoreRecords = 0;
+    let hasZeroSoft = false;
+    for (const record of records) {
+      const allocatedMemory = readAllocationNumber(record.allocatedMem);
+      if (allocatedMemory === undefined) return false;
+      if (record.allocationShape === 'unknown') return false;
+      memory += allocatedMemory;
+      if (record.allocatedCoresKnown === true) {
+        const allocatedCores = readAllocationNumber(record.allocatedCores);
+        if (allocatedCores === undefined) return false;
+        if (allocatedCores === 0) hasZeroSoft = true;
+        cores += allocatedCores;
+        knownCoreRecords += 1;
+      }
+    }
+    const memoryUsed = readAllocationNumber(device.memoryUsed);
+    if ((memoryTotal > 0 || memory > 0) && memoryUsed !== memory) return false;
+    if (coreTotal > 0 && knownCoreRecords === records.length) {
+      const deviceCores = readAllocationNumber(device.coreUsed);
+      if (!((device.coreUsedKnown === true || hasZeroSoft)
+        && deviceCores !== undefined
+        && Math.abs(deviceCores - cores) <= coreRoundingTolerance(records.length))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (!(memoryTotal > 0) || !(coreTotal > 0)) return false;
   if (device.mode === 'mig' && !registeredMigLayout(device)) return false;
 
   let memory = 0;

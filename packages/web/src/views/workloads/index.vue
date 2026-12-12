@@ -127,7 +127,13 @@ import { getWorkloadStatusOptions } from './workload-status.mjs';
 import { createRequestState, isLatestRequest, rejectRequest, REQUEST_STATUS, resolveRequest, startRequest } from '@/hooks/request-state.mjs';
 import SchedulingDrawer from './SchedulingDrawer.vue';
 import SegmentedControl from '@/components/SegmentedControl/index.vue';
-import { getAllocationShapeCopy, getCoresOnlyReasonKey, getShapeUnknownReasonKey, isUnreservedSoftSplit } from './allocation-display.mjs';
+import {
+  getAllocationShapeCopy,
+  getCoresOnlyReasonKey,
+  getShapeUnknownReasonKey,
+  isUnreservedSoftSplit,
+  resolveAllocatedMemoryMiB,
+} from './allocation-display.mjs';
 import { getSplitIcon } from '@/components/split-mode.mjs';
 import MetricHelp from '@/components/MetricHelp.vue';
 import { optionCountOf, readOptionCounts } from './option-counts.mjs';
@@ -420,7 +426,7 @@ const baseColumns = computed(() => [
     title: t('task.resourceConfiguration'),
     dataIndex: 'deviceIds',
     render: (row) => {
-      const { deviceIds, allocatedCores, allocatedCoresKnown, allocatedMem, request: resourceRequest } = row;
+      const { deviceIds, allocatedCores, allocatedCoresKnown, request: resourceRequest } = row;
       const ids = Array.isArray(deviceIds) ? deviceIds : [];
       const coresReasonKey = resourceRequest ? '' : getCoresOnlyReasonKey(row);
       const helpNode = coresReasonKey ? (
@@ -437,7 +443,7 @@ const baseColumns = computed(() => [
           ? null
           : (allocatedCoresKnown !== false ? allocatedCores : null),
         computeUnlimited: isUnreservedSoftSplit(row),
-        memoryMiB: allocatedMem,
+        memoryMiB: resolveAllocatedMemoryMiB(row),
       }, t);
       return renderResourceSummaryPill(pill, { helpNode });
     },
