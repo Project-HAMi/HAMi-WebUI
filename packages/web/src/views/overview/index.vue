@@ -28,6 +28,7 @@
             :loading="trendLoading"
             :min-range-ms="OVERVIEW_TREND_MIN_RANGE_MS"
             :max-range-ms="OVERVIEW_TREND_MAX_RANGE_MS"
+            :step-seconds="trendStepSeconds"
             @refresh-current="refreshCurrentSnapshot"
           />
         </div>
@@ -207,7 +208,7 @@ const issueStatus = computed(() => inventoryState.value.data?.issueStatus
   ?? (inventoryState.value.status === REQUEST_STATUS.LOADING ? 'loading' : 'error'));
 const usageStatus = computed(() => inventoryState.value.data?.usageStatus ?? inventoryState.value.status);
 
-const { data: rangeSeries } = useTelemetryTrends({
+const { data: rangeSeries, stepSeconds: trendStepSeconds } = useTelemetryTrends({
   scope: 'cluster',
   metrics: OVERVIEW_TREND_METRICS,
   times,

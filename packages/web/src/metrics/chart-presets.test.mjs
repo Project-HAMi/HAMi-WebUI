@@ -137,3 +137,28 @@ test('a reference line keeps the y-axis covering the threshold while allowing bu
   assert.equal(option.yAxis.max({ max: 100 }), 100);
   assert.equal(option.yAxis.max({ max: 175 }), null);
 });
+
+test('per-series tooltipDetail appends escaped ratio context beside formatted values', () => {
+  const ts = 1700000000;
+  const option = buildTimeSeriesOptions({
+    series: [
+      {
+        name: 'Alloc Rate',
+        data: [{ timestamp: ts, value: 39.53 }],
+        tooltipDetail: (axisTs) => (axisTs === ts ? '253 / 640 GiB' : ''),
+      },
+      {
+        name: 'Usage Rate',
+        data: [{ timestamp: ts, value: 20.64 }],
+        tooltipDetail: (axisTs) => (axisTs === ts ? '<script>132 / 640 GiB' : ''),
+      },
+    ],
+  });
+  const html = option.tooltip.formatter([
+    { axisValue: ts, seriesName: 'Alloc Rate', color: '#5B8FF9', value: [ts, 39.53] },
+    { axisValue: ts, seriesName: 'Usage Rate', color: '#42C090', value: [ts, 20.64] },
+  ]);
+  assert.match(html, />39\.53 %<.*\(253 \/ 640 GiB\)/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /&lt;script&gt;132 \/ 640 GiB/);
+});

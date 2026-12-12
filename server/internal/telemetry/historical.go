@@ -123,9 +123,13 @@ type parsedTrendsQuery struct {
 }
 
 type namedTrendSpec struct {
-	metric string
-	unit   string
-	query  prom.Expr
+	metric      string
+	unit        string
+	ratioUnit   string
+	query       prom.Expr
+	numerator   prom.Expr
+	denominator prom.Expr
+	averageOnly bool
 }
 
 func (r *HistoricalObservationReader) clockNow() time.Time {
@@ -184,9 +188,9 @@ func (r *HistoricalObservationReader) Trends(ctx context.Context, req *obsv1.Tre
 	r.cacheMu.Lock()
 	if entry, ok := r.cache[key]; ok {
 		if now.Before(entry.expiresAt) {
-			cached := proto.Clone(entry.reply).(*obsv1.TrendsReply)
+			cachedReply := entry.reply
 			r.cacheMu.Unlock()
-			return cached, nil
+			return proto.Clone(cachedReply).(*obsv1.TrendsReply), nil
 		}
 		r.deleteEntryLocked(key)
 	}
@@ -303,6 +307,35 @@ func (r *HistoricalObservationReader) unavailableReply(q parsedTrendsQuery, reas
 	return reply
 }
 
+type matrixQueryOutcome struct {
+	matrix     model.Matrix
+	failReason string
+	circuitErr error
+	canceled   bool
+}
+
+func (r *HistoricalObservationReader) queryMatrix(ctx context.Context, expr prom.Expr, promRange promv1.Range) matrixQueryOutcome {
+	res, err := r.querier.Range(ctx, expr, promRange)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return matrixQueryOutcome{canceled: true}
+		}
+		out := matrixQueryOutcome{failReason: classifyQueryError(err)}
+		if errors.Is(err, prom.ErrCircuitOpen) {
+			out.circuitErr = err
+		}
+		return out
+	}
+	if res.Incomplete() {
+		return matrixQueryOutcome{failReason: "partial_response"}
+	}
+	mat, ok := res.Value.(model.Matrix)
+	if !ok {
+		return matrixQueryOutcome{failReason: "invalid_response"}
+	}
+	return matrixQueryOutcome{matrix: mat}
+}
+
 func (r *HistoricalObservationReader) fetchTrends(ctx context.Context, q parsedTrendsQuery) (*obsv1.TrendsReply, bool) {
 	reply := newBaseReply(q)
 	grid := q.grid()
@@ -310,6 +343,20 @@ func (r *HistoricalObservationReader) fetchTrends(ctx context.Context, q parsedT
 
 	cacheable := true
 	var circuitErr error
+	runQuery := func(expr prom.Expr) (model.Matrix, string, bool) {
+		out := r.queryMatrix(ctx, expr, promRange)
+		if out.canceled {
+			return nil, "", true
+		}
+		if out.circuitErr != nil {
+			circuitErr = out.circuitErr
+		}
+		if out.failReason != "" {
+			cacheable = false
+			return nil, out.failReason, false
+		}
+		return out.matrix, "", false
+	}
 	for _, spec := range q.specs {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, false
@@ -319,28 +366,32 @@ func (r *HistoricalObservationReader) fetchTrends(ctx context.Context, q parsedT
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, "circuit_open", grid))
 			continue
 		}
-		res, err := r.querier.Range(ctx, spec.query, promRange)
-		if err != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
+		if !spec.numerator.IsZero() && !spec.denominator.IsZero() {
+			numMat, reason, canceled := runQuery(spec.numerator)
+			if canceled {
 				return nil, false
 			}
-			cacheable = false
-			reason := classifyQueryError(err)
-			if errors.Is(err, prom.ErrCircuitOpen) {
-				circuitErr = err
+			if reason != "" {
+				reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, reason, grid))
+				continue
 			}
+			denMat, reason, canceled := runQuery(spec.denominator)
+			if canceled {
+				return nil, false
+			}
+			if reason != "" {
+				reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, reason, grid))
+				continue
+			}
+			reply.Series = append(reply.Series, buildPairedMatrixSeries(spec, q.entityScope, numMat, denMat, grid, q.start, q.end, q.step))
+			continue
+		}
+		matrix, reason, canceled := runQuery(spec.query)
+		if canceled {
+			return nil, false
+		}
+		if reason != "" {
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, reason, grid))
-			continue
-		}
-		if res.Incomplete() {
-			cacheable = false
-			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, "partial_response", grid))
-			continue
-		}
-		matrix, ok := res.Value.(model.Matrix)
-		if !ok {
-			cacheable = false
-			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, "invalid_response", grid))
 			continue
 		}
 		reply.Series = append(reply.Series, buildMatrixSeries(spec, q.entityScope, matrix, grid, q.start, q.end, q.step))
@@ -371,8 +422,9 @@ func newBaseReply(q parsedTrendsQuery) *obsv1.TrendsReply {
 
 func unavailableTrendSeries(spec namedTrendSpec, scope, reason string, grid []time.Time) *obsv1.TrendSeries {
 	return &obsv1.TrendSeries{
-		Metric: spec.metric,
-		Unit:   spec.unit,
+		Metric:    spec.metric,
+		Unit:      spec.unit,
+		RatioUnit: spec.ratioUnit,
 		State: &obsv1.FieldState{
 			State:  resourceview.Unknown,
 			Reason: reason,
@@ -380,6 +432,111 @@ func unavailableTrendSeries(spec namedTrendSpec, scope, reason string, grid []ti
 			Scope:  scope,
 		},
 		Points: emptyGridPoints(grid),
+	}
+}
+
+func ambiguousTrendSeries(spec namedTrendSpec, scope string, grid []time.Time) *obsv1.TrendSeries {
+	return &obsv1.TrendSeries{
+		Metric:    spec.metric,
+		Unit:      spec.unit,
+		RatioUnit: spec.ratioUnit,
+		State: &obsv1.FieldState{
+			State:  resourceview.Conflict,
+			Reason: "ambiguous_series",
+			Source: "prometheus",
+			Scope:  scope,
+		},
+		Points: emptyGridPoints(grid),
+	}
+}
+
+func alignMatrixSamples(
+	stream *model.SampleStream,
+	gridLen int,
+	start, end time.Time,
+	step time.Duration,
+) ([]float64, []bool) {
+	values := make([]float64, gridLen)
+	present := make([]bool, gridLen)
+	if stream == nil {
+		return values, present
+	}
+	startMs := start.UnixMilli()
+	endMs := end.UnixMilli()
+	stepMs := step.Milliseconds()
+	for _, sample := range stream.Values {
+		tsMs := int64(sample.Timestamp)
+		if tsMs < startMs || tsMs > endMs {
+			continue
+		}
+		offset := tsMs - startMs
+		if offset%stepMs != 0 {
+			continue
+		}
+		v := float64(sample.Value)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		idx := int(offset / stepMs)
+		values[idx] = v
+		present[idx] = true
+	}
+	return values, present
+}
+
+func buildPairedMatrixSeries(
+	spec namedTrendSpec,
+	scope string,
+	numMatrix, denMatrix model.Matrix,
+	grid []time.Time,
+	start, end time.Time,
+	step time.Duration,
+) *obsv1.TrendSeries {
+	if len(numMatrix) > 1 || len(denMatrix) > 1 {
+		return ambiguousTrendSeries(spec, scope, grid)
+	}
+	if len(numMatrix) == 0 || len(denMatrix) == 0 {
+		return unavailableTrendSeries(spec, scope, "no_data", grid)
+	}
+	numVals, numOk := alignMatrixSamples(numMatrix[0], len(grid), start, end, step)
+	denVals, denOk := alignMatrixSamples(denMatrix[0], len(grid), start, end, step)
+	points := emptyGridPoints(grid)
+	var latest time.Time
+	for i, ts := range grid {
+		if !numOk[i] || !denOk[i] {
+			continue
+		}
+		num, den := numVals[i], denVals[i]
+		if num < 0 || den <= 0 {
+			continue
+		}
+		pct := (100 * num) / den
+		if math.IsNaN(pct) || math.IsInf(pct, 0) {
+			continue
+		}
+		points[i].Value = proto.Float64(pct)
+		if !spec.averageOnly {
+			points[i].Numerator = proto.Float64(num)
+		}
+		points[i].Denominator = proto.Float64(den)
+		if ts.After(latest) {
+			latest = ts
+		}
+	}
+	if latest.IsZero() {
+		return unavailableTrendSeries(spec, scope, "no_data", grid)
+	}
+	return &obsv1.TrendSeries{
+		Metric:    spec.metric,
+		Unit:      spec.unit,
+		RatioUnit: spec.ratioUnit,
+		State: &obsv1.FieldState{
+			State:      resourceview.Known,
+			Source:     "prometheus",
+			Scope:      scope,
+			ObservedAt: timestamppb.New(latest),
+		},
+		Points: points,
 	}
 }
 
@@ -395,49 +552,27 @@ func buildMatrixSeries(
 		return unavailableTrendSeries(spec, scope, "no_data", grid)
 	}
 	if len(matrix) > 1 {
-		return &obsv1.TrendSeries{
-			Metric: spec.metric,
-			Unit:   spec.unit,
-			State: &obsv1.FieldState{
-				State:  resourceview.Conflict,
-				Reason: "ambiguous_series",
-				Source: "prometheus",
-				Scope:  scope,
-			},
-			Points: emptyGridPoints(grid),
-		}
+		return ambiguousTrendSeries(spec, scope, grid)
 	}
 	points := emptyGridPoints(grid)
-	startMs := start.UnixMilli()
-	endMs := end.UnixMilli()
-	stepMs := step.Milliseconds()
+	vals, ok := alignMatrixSamples(matrix[0], len(grid), start, end, step)
 	var latest time.Time
-	for _, sample := range matrix[0].Values {
-		tsMs := int64(sample.Timestamp)
-		if tsMs < startMs || tsMs > endMs {
+	for i, ts := range grid {
+		if !ok[i] {
 			continue
 		}
-		offset := tsMs - startMs
-		if offset%stepMs != 0 {
-			continue
-		}
-		v := float64(sample.Value)
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			continue
-		}
-		idx := int(offset / stepMs)
-		points[idx].Value = proto.Float64(v)
-		sampleAt := time.UnixMilli(tsMs).UTC()
-		if sampleAt.After(latest) {
-			latest = sampleAt
+		points[i].Value = proto.Float64(vals[i])
+		if ts.After(latest) {
+			latest = ts
 		}
 	}
 	if latest.IsZero() {
 		return unavailableTrendSeries(spec, scope, "no_data", grid)
 	}
 	return &obsv1.TrendSeries{
-		Metric: spec.metric,
-		Unit:   spec.unit,
+		Metric:    spec.metric,
+		Unit:      spec.unit,
+		RatioUnit: spec.ratioUnit,
 		State: &obsv1.FieldState{
 			State:      resourceview.Known,
 			Source:     "prometheus",
@@ -494,7 +629,7 @@ func (r *HistoricalObservationReader) putCachedLocked(key string, stored *obsv1.
 		maxBytes = defaultMaxCacheBytes
 	}
 
-	for _, existing := range slicesClone(r.cacheOrder) {
+	for _, existing := range slices.Clone(r.cacheOrder) {
 		if entry, ok := r.cache[existing]; ok && !now.Before(entry.expiresAt) {
 			r.deleteEntryLocked(existing)
 		}
@@ -533,15 +668,6 @@ func (r *HistoricalObservationReader) deleteEntryLocked(key string) {
 			break
 		}
 	}
-}
-
-func slicesClone(items []string) []string {
-	if len(items) == 0 {
-		return nil
-	}
-	cloned := make([]string, len(items))
-	copy(cloned, items)
-	return cloned
 }
 
 func parseTrendsQuery(req *obsv1.TrendsRequest, now time.Time) (parsedTrendsQuery, error) {
@@ -775,7 +901,7 @@ func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
 	uniqueSeries := func(series prom.Expr) prom.Expr {
 		return uniqueBy(series, groupLabels)
 	}
-	pairedPercent := func(numerator, capacity, eligibility prom.Expr, checkLte bool) prom.Expr {
+	pairedRatio := func(numerator, capacity, eligibility prom.Expr, checkLte bool) (prom.Expr, prom.Expr) {
 		uNum := prom.Cmp(prom.CmpGte, uniqueSeries(numerator), prom.Scalar(0))
 		uCap := prom.Cmp(prom.CmpGt, uniqueSeries(capacity), prom.Scalar(0))
 		var validNum prom.Expr
@@ -788,10 +914,7 @@ func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
 			validNum = prom.And(validNum, eligibility)
 		}
 		validCap := prom.And(uCap, validNum)
-		return prom.Div(
-			prom.Mul(prom.Scalar(100), prom.Sum(validNum)),
-			prom.Sum(validCap),
-		)
+		return prom.Sum(validNum), prom.Sum(validCap)
 	}
 
 	unknownOcc := metricSeries("compute_unknown_occupancies")
@@ -826,26 +949,39 @@ func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
 	memUsed := metricSeries("memory_used_bytes")
 	memPhysical := metricSeries("memory_physical_bytes")
 
+	compAllocNum, compAllocDen := pairedRatio(metricSeries("compute_allocated_ratio"), metricSeries("compute_capacity_ratio"), computeElig, false)
+	memAllocNum, memAllocDen := pairedRatio(metricSeries("memory_allocated_bytes"), metricSeries("memory_capacity_bytes"), prom.Expr{}, false)
+	memUsedNum, memUsedDen := pairedRatio(memUsed, memPhysical, prom.Expr{}, true)
+
 	return []namedTrendSpec{
 		{
-			metric: "compute_allocation_percent",
-			unit:   "percent",
-			query:  pairedPercent(metricSeries("compute_allocated_ratio"), metricSeries("compute_capacity_ratio"), computeElig, false),
+			metric:      "compute_allocation_percent",
+			unit:        "percent",
+			ratioUnit:   "shares",
+			numerator:   compAllocNum,
+			denominator: compAllocDen,
 		},
 		{
-			metric: "memory_allocation_percent",
-			unit:   "percent",
-			query:  pairedPercent(metricSeries("memory_allocated_bytes"), metricSeries("memory_capacity_bytes"), prom.Expr{}, false),
+			metric:      "memory_allocation_percent",
+			unit:        "percent",
+			ratioUnit:   "bytes",
+			numerator:   memAllocNum,
+			denominator: memAllocDen,
 		},
 		{
-			metric: "compute_utilization_percent",
-			unit:   "percent",
-			query:  prom.Mul(prom.Scalar(100), prom.Avg(observedUsage)),
+			metric:      "compute_utilization_percent",
+			unit:        "percent",
+			ratioUnit:   "devices",
+			numerator:   prom.Sum(observedUsage),
+			denominator: prom.Count(observedUsage),
+			averageOnly: true,
 		},
 		{
-			metric: "memory_utilization_percent",
-			unit:   "percent",
-			query:  pairedPercent(memUsed, memPhysical, prom.Expr{}, true),
+			metric:      "memory_utilization_percent",
+			unit:        "percent",
+			ratioUnit:   "bytes",
+			numerator:   memUsedNum,
+			denominator: memUsedDen,
 		},
 	}
 }

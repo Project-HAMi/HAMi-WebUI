@@ -106,11 +106,14 @@ export interface TelemetryTrendsQuery {
 export interface TrendPoint {
   at: string;
   value?: number;
+  numerator?: number;
+  denominator?: number;
 }
 
 export interface TrendSeries {
   metric: string;
   unit: string;
+  ratioUnit?: string;
   state: FieldState;
   points: TrendPoint[];
 }

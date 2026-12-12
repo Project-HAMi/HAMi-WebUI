@@ -45,9 +45,12 @@ message TrendSeries {
   string unit = 2;
   FieldState state = 3;
   repeated TrendPoint points = 4;
+  string ratio_unit = 5;
 }
 
 message TrendPoint {
   google.protobuf.Timestamp at = 1;
   optional double value = 2;
+  optional double numerator = 3;
+  optional double denominator = 4;
 }

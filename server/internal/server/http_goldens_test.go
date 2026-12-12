@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,11 +205,25 @@ type goldenRangeQuerier struct {
 	circuitOpen bool
 }
 
-func (q goldenRangeQuerier) Range(_ context.Context, _ prom.Expr, _ promv1.Range) (prom.Result, error) {
+func (q goldenRangeQuerier) Range(_ context.Context, expr prom.Expr, _ promv1.Range) (prom.Result, error) {
 	if q.circuitOpen {
 		return prom.Result{}, prom.ErrCircuitOpen
 	}
 	end := q.at.Truncate(time.Minute)
+	rendered, _ := expr.Render(prom.Scope{})
+	if strings.HasPrefix(rendered, "sum((((hami_webui_device_compute_capacity_ratio") ||
+		strings.HasPrefix(rendered, "sum((((hami_webui_device_memory_capacity_bytes") ||
+		strings.HasPrefix(rendered, "sum((((hami_webui_device_memory_physical_bytes") ||
+		strings.HasPrefix(rendered, "count(") {
+		return prom.Result{Value: model.Matrix{
+			&model.SampleStream{
+				Values: []model.SamplePair{
+					{Timestamp: model.Time(end.Add(-time.Minute).UnixMilli()), Value: 100},
+					{Timestamp: model.Time(end.UnixMilli()), Value: 100},
+				},
+			},
+		}}, nil
+	}
 	return prom.Result{Value: model.Matrix{
 		&model.SampleStream{
 			Values: []model.SamplePair{

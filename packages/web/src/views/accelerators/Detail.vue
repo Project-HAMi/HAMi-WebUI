@@ -298,11 +298,12 @@
       :loading="trendLoading"
       :min-range-ms="DEVICE_TREND_MIN_RANGE_MS"
       :max-range-ms="DEVICE_TREND_MAX_RANGE_MS"
+      :step-seconds="trendStepSeconds"
       class="card-trend-filter"
     />
     <div class="line-box">
-      <ResourceTrend kind="compute" :series="computeTrend" :vendor="detail.vendor" />
-      <ResourceTrend kind="memory" :series="memoryTrend" :vendor="detail.vendor" />
+      <ResourceTrend kind="compute" :series="computeTrend" :vendor="detail.vendor" header-mode="ratio" single-device />
+      <ResourceTrend kind="memory" :series="memoryTrend" :vendor="detail.vendor" header-mode="ratio" single-device />
 
       <block-box
         v-for="item in lineToolsView"
@@ -556,7 +557,7 @@ const trendParams = computed(() => (detailCardUuid.value
       nodeUid: detailNodeUid.value || undefined,
     }
   : {}));
-const { data: rangeSeries } = useTelemetryTrends({
+const { data: rangeSeries, stepSeconds: trendStepSeconds } = useTelemetryTrends({
   scope: 'device',
   params: trendParams,
   metrics: DEVICE_TREND_METRICS,

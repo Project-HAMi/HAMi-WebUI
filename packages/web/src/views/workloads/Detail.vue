@@ -313,6 +313,7 @@
     :loading="trendLoading"
     :min-range-ms="CONTAINER_TREND_MIN_RANGE_MS"
     :max-range-ms="CONTAINER_TREND_MAX_RANGE_MS"
+    :step-seconds="trendStepSeconds"
     class="workload-trend-filter"
   />
 
@@ -817,6 +818,7 @@ const trendParams = computed(() => {
 });
 const {
   data: taskMonitoringSeries,
+  stepSeconds: trendStepSeconds,
   refresh: retryTaskMonitoring,
 } = useTelemetryTrends({
   scope: 'container',

@@ -46,6 +46,14 @@ export const buildTimeSeriesOptions = ({
     ? Number(referenceLine.value)
     : null;
   const states = new Map(normalized.filter((item) => item.legendLabel).map((item) => [item.name, item.legendLabel]));
+  const detailLookups = new Map(
+    normalized
+      .filter((item) => typeof item.tooltipDetail === 'function')
+      .map((item) => [item.name, item.tooltipDetail]),
+  );
+  const detailForSeries = detailLookups.size
+    ? (seriesName, axisTimestamp, rawValue) => detailLookups.get(seriesName)?.(axisTimestamp, rawValue) || ''
+    : null;
   // A lone report has no duration; keep a small window around that instant.
   if (timestamps.length && extent[0] === extent[1]) {
     extent[0] -= 30_000;
@@ -77,6 +85,7 @@ export const buildTimeSeriesOptions = ({
         digits,
         unit,
         fallbackColor: CHART_COLORS.single,
+        detailForSeries,
         extraRows: tooltipExtraRows,
       }),
     },

@@ -21,6 +21,7 @@ import (
 	"github.com/go-kratos/kratos/v2/log"
 	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
+	"google.golang.org/protobuf/proto"
 
 	obsv1 "vgpu/api/observability/v1"
 	"vgpu/internal/data/prom"
@@ -168,10 +169,10 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("device trends with node_uid failed: %v", err)
 	}
-	if len(seenQueries) != 6 {
-		t.Fatalf("device queries = %d, want 6: %v", len(seenQueries), seenQueries)
+	if len(seenQueries) != 10 {
+		t.Fatalf("device queries = %d, want 10: %v", len(seenQueries), seenQueries)
 	}
-	for _, q := range seenQueries[:4] {
+	for _, q := range seenQueries[:8] {
 		if !strings.Contains(q, fmt.Sprintf(`device_id=%q,node_uid="node-uid-2"`, opaqueID)) {
 			t.Fatalf("device query missing optional node_uid filter: %s", q)
 		}
@@ -184,8 +185,8 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 		`(avg((hami_webui_device_power_watts{device_kind="physical",device_id=%q,node_uid="node-uid-2"}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_power_watts{device_kind="physical",device_id=%q,node_uid="node-uid-2"})) == (1)))) or (avg((hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"}) and on () ((count(hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})) == (1))))`,
 		opaqueID, opaqueID,
 	)
-	if seenQueries[4] != wantTemp || seenQueries[5] != wantPower {
-		t.Fatalf("device sensor queries = %v", seenQueries[4:])
+	if seenQueries[8] != wantTemp || seenQueries[9] != wantPower {
+		t.Fatalf("device sensor queries = %v", seenQueries[8:])
 	}
 
 	assertSchema2SlotQueries := func(label, reqID, canonicalID, nodeUID, leakedRawID string) {
@@ -206,7 +207,7 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 			`avg((hami_webui_device_power_watts{device_kind="physical",device_id=%q,node_uid=%q}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_power_watts{device_kind="physical",device_id=%q,node_uid=%q})) == (1)))`,
 			canonicalID, nodeUID, canonicalID, nodeUID,
 		)
-		if len(seenQueries) != 6 || seenQueries[4] != wantTemp || seenQueries[5] != wantPower {
+		if len(seenQueries) != 10 || seenQueries[8] != wantTemp || seenQueries[9] != wantPower {
 			t.Fatalf("%s sensor queries must stay node_uid-scoped on schema-2 metrics without legacy bleed: %v", label, seenQueries)
 		}
 		for i, q := range seenQueries {
@@ -257,11 +258,11 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("leading-zero slot-like device trends failed: %v", err)
 	}
-	if len(seenQueries) != 6 || !strings.Contains(seenQueries[0], `device_id="mx-node-metax-00"`) || strings.Contains(seenQueries[0], nativeMetaXID) {
+	if len(seenQueries) != 10 || !strings.Contains(seenQueries[0], `device_id="mx-node-metax-00"`) || strings.Contains(seenQueries[0], nativeMetaXID) {
 		t.Fatalf("leading-zero slot-like ID must stay on raw path, got: %v", seenQueries)
 	}
-	if !strings.Contains(seenQueries[4], `device_uuid="mx-node-metax-00"`) {
-		t.Fatalf("leading-zero slot-like sensor query = %s", seenQueries[4])
+	if !strings.Contains(seenQueries[8], `device_uuid="mx-node-metax-00"`) {
+		t.Fatalf("leading-zero slot-like sensor query = %s", seenQueries[8])
 	}
 
 	seenQueries = nil
@@ -276,8 +277,8 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("sGPU MetaX device trends failed: %v", err)
 	}
-	if len(seenQueries) != 6 || !strings.Contains(seenQueries[4], "or (avg((hami_device_temperature{") || !strings.Contains(seenQueries[5], "or (avg((hami_device_power{") {
-		t.Fatalf("sGPU MetaX hardware UUID should preserve legacy sensor fallback: %v", seenQueries[4:])
+	if len(seenQueries) != 10 || !strings.Contains(seenQueries[8], "or (avg((hami_device_temperature{") || !strings.Contains(seenQueries[9], "or (avg((hami_device_power{") {
+		t.Fatalf("sGPU MetaX hardware UUID should preserve legacy sensor fallback: %v", seenQueries[8:])
 	}
 
 	seenQueries = nil
@@ -289,9 +290,9 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}
 	wantPlainTemp := `avg((hami_device_temperature{device_uuid="dev-1"}) and on () ((count(hami_device_temperature{device_uuid="dev-1"})) == (1)))`
 	wantPlainPower := `avg((hami_device_power{device_uuid="dev-1"}) and on () ((count(hami_device_power{device_uuid="dev-1"})) == (1)))`
-	if len(seenQueries) != 6 ||
-		seenQueries[4] != wantPlainTemp ||
-		seenQueries[5] != wantPlainPower {
+	if len(seenQueries) != 10 ||
+		seenQueries[8] != wantPlainTemp ||
+		seenQueries[9] != wantPlainPower {
 		t.Fatalf("plain device sensor queries = %v", seenQueries)
 	}
 
@@ -314,9 +315,9 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 		`(avg((hami_webui_device_power_watts{device_kind="physical",device_id=%q}) and on (provider, node_uid, device_id) ((count by (provider, node_uid, device_id) (hami_webui_device_power_watts{device_kind="physical",device_id=%q})) == (1)))) or (avg((hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"}) and on () ((count(hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"})) == (1))))`,
 		hcuID, hcuID,
 	)
-	if len(seenQueries) != 6 ||
-		seenQueries[4] != wantHCUTemp ||
-		seenQueries[5] != wantHCUPower {
+	if len(seenQueries) != 10 ||
+		seenQueries[8] != wantHCUTemp ||
+		seenQueries[9] != wantHCUPower {
 		t.Fatalf("HCU device sensor queries = %v", seenQueries)
 	}
 
@@ -326,11 +327,11 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("cluster trends failed: %v", err)
 	}
-	if len(seenQueries) != 4 || !strings.Contains(seenQueries[2], "(100) * (avg(") || strings.Contains(seenQueries[2], "sum_over_time") {
-		t.Fatalf("cluster compute_utilization_percent must evaluate 100 * avg(...) at outer step: %v", seenQueries)
+	if len(seenQueries) != 8 || !strings.HasPrefix(seenQueries[4], "sum(") || !strings.HasPrefix(seenQueries[5], "count(") || strings.Contains(seenQueries[4], "sum_over_time") {
+		t.Fatalf("cluster compute_utilization_percent must evaluate paired sum/count at outer step: %v", seenQueries)
 	}
-	if !strings.Contains(seenQueries[0], `mode!="mig"`) {
-		t.Fatalf("cluster compute_allocation_percent must exclude MIG devices: %s", seenQueries[0])
+	if !strings.Contains(seenQueries[0], `mode!="mig"`) || !strings.Contains(seenQueries[1], `mode!="mig"`) {
+		t.Fatalf("cluster compute_allocation_percent must exclude MIG devices: %v", seenQueries[:2])
 	}
 	for i, q := range seenQueries {
 		if strings.Contains(q, "min by") {
@@ -405,18 +406,45 @@ func TestHistoricalReaderAlignsGridAndPreservesMissingAndConflictStates(t *testi
 	reader := NewHistoricalObservationReaderWithQuerier(fakeRangeQuerier{
 		fn: func(_ context.Context, query string, _ promv1.Range) (model.Value, error) {
 			switch {
-			case strings.Contains(query, "compute_allocated_ratio"):
+			case strings.Contains(query, "compute_allocated_ratio") &&
+				strings.Index(query, "compute_allocated_ratio") < strings.Index(query, "compute_capacity_ratio"):
 				return model.Matrix{
 					&model.SampleStream{
 						Values: []model.SamplePair{
-							{Timestamp: model.Time(start.UnixMilli()), Value: 25},
+							{Timestamp: model.Time(start.UnixMilli()), Value: 2},
 							{Timestamp: model.Time(start.Add(time.Minute).UnixMilli()), Value: model.SampleValue(math.NaN())},
-							{Timestamp: model.Time(end.UnixMilli()), Value: 75},
+							{Timestamp: model.Time(end.UnixMilli()), Value: 6},
+						},
+					},
+				}, nil
+			case strings.Contains(query, "compute_capacity_ratio"):
+				return model.Matrix{
+					&model.SampleStream{
+						Values: []model.SamplePair{
+							{Timestamp: model.Time(start.UnixMilli()), Value: 8},
+							{Timestamp: model.Time(start.Add(time.Minute).UnixMilli()), Value: 8},
+							{Timestamp: model.Time(end.UnixMilli()), Value: 8},
 						},
 					},
 				}, nil
 			case strings.Contains(query, "memory_allocated_bytes"):
 				return model.Matrix{&model.SampleStream{}, &model.SampleStream{}}, nil
+			case strings.HasPrefix(query, "sum(") && strings.Contains(query, "utilization_ratio"):
+				return model.Matrix{
+					&model.SampleStream{
+						Values: []model.SamplePair{
+							{Timestamp: model.Time(start.UnixMilli()), Value: 2.4},
+						},
+					},
+				}, nil
+			case strings.HasPrefix(query, "count(") && strings.Contains(query, "utilization_ratio"):
+				return model.Matrix{
+					&model.SampleStream{
+						Values: []model.SamplePair{
+							{Timestamp: model.Time(start.UnixMilli()), Value: 8},
+						},
+					},
+				}, nil
 			default:
 				return model.Matrix{}, nil
 			}
@@ -434,20 +462,25 @@ func TestHistoricalReaderAlignsGridAndPreservesMissingAndConflictStates(t *testi
 		t.Fatalf("Trends failed: %v", err)
 	}
 	computeAlloc := reply.Series[0]
+	if computeAlloc.GetRatioUnit() != "shares" {
+		t.Fatalf("compute_allocation ratio_unit = %q, want shares", computeAlloc.GetRatioUnit())
+	}
 	if computeAlloc.State.GetState() != resourceview.Known || !computeAlloc.State.GetObservedAt().AsTime().Equal(end) {
 		t.Fatalf("compute_allocation state = %+v, want known at %v", computeAlloc.State, end)
 	}
 	if len(computeAlloc.Points) != 3 {
 		t.Fatalf("points len = %d, want 3", len(computeAlloc.Points))
 	}
-	if computeAlloc.Points[0].Value == nil || *computeAlloc.Points[0].Value != 25 {
-		t.Fatalf("point[0] = %+v, want 25", computeAlloc.Points[0])
+	if computeAlloc.Points[0].Value == nil || *computeAlloc.Points[0].Value != 25 ||
+		computeAlloc.Points[0].GetNumerator() != 2 || computeAlloc.Points[0].GetDenominator() != 8 {
+		t.Fatalf("point[0] = %+v, want 25 (2/8)", computeAlloc.Points[0])
 	}
-	if computeAlloc.Points[1].Value != nil {
-		t.Fatalf("NaN/gap point[1] = %v, want nil (never coerced to 0)", *computeAlloc.Points[1].Value)
+	if computeAlloc.Points[1].Value != nil || computeAlloc.Points[1].Numerator != nil || computeAlloc.Points[1].Denominator != nil {
+		t.Fatalf("NaN/gap point[1] = %+v, want nil (never coerced to 0)", computeAlloc.Points[1])
 	}
-	if computeAlloc.Points[2].Value == nil || *computeAlloc.Points[2].Value != 75 {
-		t.Fatalf("point[2] = %+v, want 75", computeAlloc.Points[2])
+	if computeAlloc.Points[2].Value == nil || *computeAlloc.Points[2].Value != 75 ||
+		computeAlloc.Points[2].GetNumerator() != 6 || computeAlloc.Points[2].GetDenominator() != 8 {
+		t.Fatalf("point[2] = %+v, want 75 (6/8)", computeAlloc.Points[2])
 	}
 
 	memAlloc := reply.Series[1]
@@ -455,8 +488,15 @@ func TestHistoricalReaderAlignsGridAndPreservesMissingAndConflictStates(t *testi
 		t.Fatalf("ambiguous matrix state = %+v, want conflict", memAlloc.State)
 	}
 	computeUtil := reply.Series[2]
-	if computeUtil.State.GetState() != resourceview.Unknown || computeUtil.State.GetReason() != "no_data" {
-		t.Fatalf("empty matrix state = %+v, want unknown/no_data", computeUtil.State)
+	if computeUtil.GetRatioUnit() != "devices" || computeUtil.State.GetState() != resourceview.Known {
+		t.Fatalf("computeUtil = %+v, want known/devices", computeUtil)
+	}
+	if math.Abs(computeUtil.Points[0].GetValue()-30) > 1e-9 || computeUtil.Points[0].Numerator != nil || computeUtil.Points[0].GetDenominator() != 8 {
+		t.Fatalf("computeUtil point[0] = %+v, want value=30 numerator=nil denominator=8", computeUtil.Points[0])
+	}
+	memUtil := reply.Series[3]
+	if memUtil.State.GetState() != resourceview.Unknown || memUtil.State.GetReason() != "no_data" {
+		t.Fatalf("empty matrix state = %+v, want unknown/no_data", memUtil.State)
 	}
 }
 
@@ -482,8 +522,12 @@ func TestHistoricalReaderSingleflightCancellationTTLCacheAndCircuitShortCircuit(
 					return nil, ctx.Err()
 				}
 			}
+			val := model.SampleValue(40)
+			if isPairedDenominatorQuery(query) {
+				val = 100
+			}
 			return model.Matrix{&model.SampleStream{
-				Values: []model.SamplePair{{Timestamp: model.Time(now.UnixMilli()), Value: 40}},
+				Values: []model.SamplePair{{Timestamp: model.Time(now.UnixMilli()), Value: val}},
 			}}, nil
 		},
 	})
@@ -527,8 +571,8 @@ func TestHistoricalReaderSingleflightCancellationTTLCacheAndCircuitShortCircuit(
 	}
 	close(release)
 	reply := <-okCh
-	if calls.Load() != 4 {
-		t.Fatalf("singleflight upstream calls = %d, want 4 (1 per metric, shared)", calls.Load())
+	if calls.Load() != 8 {
+		t.Fatalf("singleflight upstream calls = %d, want 8 (numerator+denominator per metric, shared)", calls.Load())
 	}
 
 	// Mutating returned reply must not corrupt cached copy.
@@ -537,8 +581,8 @@ func TestHistoricalReaderSingleflightCancellationTTLCacheAndCircuitShortCircuit(
 	if err != nil {
 		t.Fatalf("cache hit failed: %v", err)
 	}
-	if calls.Load() != 4 {
-		t.Fatalf("cache miss after hit: calls = %d, want 4", calls.Load())
+	if calls.Load() != 8 {
+		t.Fatalf("cache miss after hit: calls = %d, want 8", calls.Load())
 	}
 	if cached.Series[0].Points[1].Value == nil || *cached.Series[0].Points[1].Value != 40 {
 		t.Fatalf("cache copy mutated by caller: %+v", cached.Series[0].Points[1])
@@ -704,20 +748,28 @@ func TestHistoricalReaderCanceledFlightDoesNotPopulateCacheForReplacement(t *tes
 	reader := NewHistoricalObservationReaderWithQuerier(fakeRangeQuerier{
 		fn: func(_ context.Context, _ string, _ promv1.Range) (model.Value, error) {
 			n := calls.Add(1)
-			if n <= 4 {
-				if n == 4 {
+			if n <= 8 {
+				if n == 8 {
 					pauseNextNow.Store(true)
 				}
+				val := model.SampleValue(10)
+				if n%2 == 0 {
+					val = 100
+				}
 				return model.Matrix{&model.SampleStream{
-					Values: []model.SamplePair{{Timestamp: model.Time(baseNow.UnixMilli()), Value: 10}},
+					Values: []model.SamplePair{{Timestamp: model.Time(baseNow.UnixMilli()), Value: val}},
 				}}, nil
 			}
-			if n == 5 {
+			if n == 9 {
 				close(flight2Started)
 				<-releaseFlight2
 			}
+			val := model.SampleValue(99)
+			if n%2 == 0 {
+				val = 100
+			}
 			return model.Matrix{&model.SampleStream{
-				Values: []model.SamplePair{{Timestamp: model.Time(baseNow.UnixMilli()), Value: 99}},
+				Values: []model.SamplePair{{Timestamp: model.Time(baseNow.UnixMilli()), Value: val}},
 			}}, nil
 		},
 	})
@@ -834,14 +886,20 @@ func TestHistoricalTrendsTenantHeaderRotationAndPinning(t *testing.T) {
 		if rotateOnce.CompareAndSwap(true, false) {
 			_ = os.WriteFile(tenantFile, []byte("tenant-b\n"), 0o600)
 		}
+		var val string
 		switch tenant {
 		case "tenant-a":
-			writeMatrixJSON(w, ts, "13", nil)
+			val = "13"
 		case "tenant-b":
-			writeMatrixJSON(w, ts, "89", nil)
+			val = "89"
 		default:
 			http.Error(w, "unknown tenant", http.StatusForbidden)
+			return
 		}
+		if isPairedDenominatorQuery(r.FormValue("query")) {
+			val = "100"
+		}
+		writeMatrixJSON(w, ts, val, nil)
 	}))
 	t.Cleanup(server.Close)
 
@@ -927,7 +985,7 @@ func TestHistoricalTrendsTenantHeaderRotationAndPinning(t *testing.T) {
 	mu.Lock()
 	gotTenants := slices.Clone(seenTenants)
 	mu.Unlock()
-	if len(gotTenants) != 4 || !slices.Equal(gotTenants, []string{"tenant-a", "tenant-a", "tenant-a", "tenant-a"}) {
+	if len(gotTenants) != 8 || !slices.Equal(gotTenants, []string{"tenant-a", "tenant-a", "tenant-a", "tenant-a", "tenant-a", "tenant-a", "tenant-a", "tenant-a"}) {
 		t.Fatalf("first Trends() sent mixed tenants across sub-queries: %v", gotTenants)
 	}
 
@@ -943,8 +1001,8 @@ func TestHistoricalTrendsTenantHeaderRotationAndPinning(t *testing.T) {
 	mu.Lock()
 	afterTenants := slices.Clone(seenTenants[len(gotTenants):])
 	mu.Unlock()
-	if len(afterTenants) != 4 || !slices.Equal(afterTenants, []string{"tenant-b", "tenant-b", "tenant-b", "tenant-b"}) {
-		t.Fatalf("post-rotation Trends() tenants = %v, want 4 tenant-b queries", afterTenants)
+	if len(afterTenants) != 8 || !slices.Equal(afterTenants, []string{"tenant-b", "tenant-b", "tenant-b", "tenant-b", "tenant-b", "tenant-b", "tenant-b", "tenant-b"}) {
+		t.Fatalf("post-rotation Trends() tenants = %v, want 8 tenant-b queries", afterTenants)
 	}
 }
 
@@ -990,7 +1048,11 @@ func TestHistoricalTrendsRejectsPartialResponsesWithoutCaching(t *testing.T) {
 					writeMatrixJSON(w, ts, "20", tc.partialExtra)
 					return
 				}
-				writeMatrixJSON(w, ts, tc.cleanVal, tc.cleanExtra)
+				val := tc.cleanVal
+				if isPairedDenominatorQuery(r.FormValue("query")) {
+					val = "100"
+				}
+				writeMatrixJSON(w, ts, val, tc.cleanExtra)
 			}))
 			t.Cleanup(server.Close)
 
@@ -1068,4 +1130,170 @@ func TestTrendsHonorsContextCancellationAfterPinHeaders(t *testing.T) {
 	if reply, err := reader.Trends(ctx, req); !errors.Is(err, context.Canceled) || reply != nil {
 		t.Fatalf("Trends(canceled in PinHeaders) = (%v, %v), want (nil, context.Canceled)", reply, err)
 	}
+}
+
+func isPairedDenominatorQuery(q string) bool {
+	return strings.HasPrefix(q, "sum((((hami_webui_device_compute_capacity_ratio") ||
+		strings.HasPrefix(q, "sum((((hami_webui_device_memory_capacity_bytes") ||
+		strings.HasPrefix(q, "sum((((hami_webui_device_memory_physical_bytes") ||
+		strings.HasPrefix(q, "count(")
+}
+
+func TestHistoricalTrendsPairedMatrixBehavior(t *testing.T) {
+	start := time.Unix(1760000100, 0).UTC()
+	end := start.Add(time.Minute)
+	grid := []time.Time{start, end}
+	step := time.Minute
+	sample := func(ts time.Time, v float64) model.Matrix {
+		return model.Matrix{&model.SampleStream{Values: []model.SamplePair{{Timestamp: model.Time(ts.UnixMilli()), Value: model.SampleValue(v)}}}}
+	}
+
+	t.Run("failed numerator skips denominator while empty numerator still checks denominator ambiguity", func(t *testing.T) {
+		var queries int
+		reader := NewHistoricalObservationReaderWithQuerier(fakeRangeQuerier{
+			fn: func(_ context.Context, q string, _ promv1.Range) (model.Value, error) {
+				queries++
+				switch {
+				case strings.Contains(q, "compute_allocated_ratio"):
+					return nil, errors.New("backend timeout")
+				case strings.Contains(q, "memory_allocated_bytes") && !isPairedDenominatorQuery(q):
+					return model.Matrix{}, nil
+				case strings.Contains(q, "memory_capacity_bytes") && isPairedDenominatorQuery(q):
+					return model.Matrix{&model.SampleStream{}, &model.SampleStream{}}, nil
+				default:
+					return model.Matrix{}, nil
+				}
+			},
+		})
+		reply, err := reader.Trends(context.Background(), &obsv1.TrendsRequest{
+			Scope: "cluster",
+			Start: start.Format(time.RFC3339),
+			End:   end.Format(time.RFC3339),
+			Step:  "60s",
+		})
+		if err != nil {
+			t.Fatalf("Trends() error = %v", err)
+		}
+		// 1 (failed compute num, denom skipped) + 2 (empty mem num + ambiguous denom) + 2 + 2 = 7
+		if queries != 7 {
+			t.Fatalf("Range calls = %d, want 7 (failed numerator must skip denominator)", queries)
+		}
+		if reply.Series[0].State.GetReason() != "query_failed" {
+			t.Fatalf("series[0] reason = %q, want query_failed", reply.Series[0].State.GetReason())
+		}
+		if reply.Series[1].State.GetState() != resourceview.Conflict || reply.Series[1].State.GetReason() != "ambiguous_series" {
+			t.Fatalf("series[1] state = %+v, want conflict/ambiguous_series over no_data", reply.Series[1].State)
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		spec       namedTrendSpec
+		num, den   model.Matrix
+		wantState  string
+		wantVal    *float64
+		wantNumNil bool
+		wantDenom  *float64
+	}{
+		{
+			name:      "overcommit ratio preserves percentage above 100",
+			spec:      namedTrendSpec{metric: "compute_allocation_percent", unit: "percent", ratioUnit: "shares"},
+			num:       sample(end, 12),
+			den:       sample(end, 8),
+			wantState: resourceview.Known,
+			wantVal:   proto.Float64(150),
+			wantDenom: proto.Float64(8),
+		},
+		{
+			name:       "averageOnly omits numerator and keeps reporting device denominator",
+			spec:       namedTrendSpec{metric: "compute_utilization_percent", unit: "percent", ratioUnit: "devices", averageOnly: true},
+			num:        sample(end, 1.5),
+			den:        sample(end, 3),
+			wantState:  resourceview.Known,
+			wantVal:    proto.Float64(50),
+			wantNumNil: true,
+			wantDenom:  proto.Float64(3),
+		},
+		{
+			name:      "zero denominator yields no_data instead of Inf or zero",
+			spec:      namedTrendSpec{metric: "memory_allocation_percent", unit: "percent", ratioUnit: "bytes"},
+			num:       sample(end, 1024),
+			den:       sample(end, 0),
+			wantState: resourceview.Unknown,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildPairedMatrixSeries(tc.spec, "cluster", tc.num, tc.den, grid, start, end, step)
+			if got.State.GetState() != tc.wantState {
+				t.Fatalf("state = %q, want %q", got.State.GetState(), tc.wantState)
+			}
+			if tc.wantVal != nil {
+				pt := got.Points[1]
+				if pt.Value == nil || math.Abs(*pt.Value-*tc.wantVal) > 1e-9 {
+					t.Fatalf("value = %v, want %v", pt.Value, *tc.wantVal)
+				}
+				if tc.wantNumNil && pt.Numerator != nil {
+					t.Fatalf("averageOnly numerator = %v, want nil", *pt.Numerator)
+				}
+				if tc.wantDenom != nil && (pt.Denominator == nil || *pt.Denominator != *tc.wantDenom) {
+					t.Fatalf("denominator = %v, want %v", pt.Denominator, *tc.wantDenom)
+				}
+			}
+		})
+	}
+}
+
+func TestHistoricalTrendsCacheCloneOutsideLockIsolatesConcurrentMutatorsAndEvictions(t *testing.T) {
+	now := time.Unix(1760000100, 0).UTC()
+	reader := NewHistoricalObservationReaderWithQuerier(fakeRangeQuerier{
+		fn: func(_ context.Context, q string, _ promv1.Range) (model.Value, error) {
+			val := model.SampleValue(40)
+			if isPairedDenominatorQuery(q) {
+				val = 100
+			}
+			return model.Matrix{&model.SampleStream{
+				Values: []model.SamplePair{{Timestamp: model.Time(now.UnixMilli()), Value: val}},
+			}}, nil
+		},
+	})
+	reader.now = func() time.Time { return now }
+	reader.maxCacheEntries = 2
+
+	req := &obsv1.TrendsRequest{
+		Scope: "cluster",
+		Start: now.Add(-time.Minute).Format(time.RFC3339),
+		End:   now.Format(time.RFC3339),
+		Step:  "60s",
+	}
+	if _, err := reader.Trends(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				reply, err := reader.Trends(context.Background(), req)
+				if err != nil {
+					t.Errorf("concurrent hit failed: %v", err)
+					return
+				}
+				if got := reply.Series[0].Points[1].GetValue(); got != 40 {
+					t.Errorf("concurrent hit value = %v, want 40", got)
+					return
+				}
+				// Mutate returned copy aggressively to verify isolation under -race.
+				reply.Series[0].Points[1].Value = proto.Float64(float64(id*100 + j))
+				if j%5 == 0 {
+					_, _ = reader.Trends(context.Background(), &obsv1.TrendsRequest{
+						Scope: "node", Node: fmt.Sprintf("evict-%d-%d", id, j), NodeUid: fmt.Sprintf("uid-%d-%d", id, j),
+						Start: req.Start, End: req.End, Step: req.Step,
+					})
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

@@ -1,10 +1,7 @@
 import { REQUEST_STATUS } from '../../hooks/request-state.mjs';
-import { formatAmountPair } from '../../metrics/amount-format.mjs';
+import { formatValidatedBytePair } from '../../metrics/amount-format.mjs';
 import { normalizeRangeValues } from '../../metrics/range-vector-state.mjs';
 import { isUnreservedSoftSplit } from './allocation-display.mjs';
-
-const GIB = 1024 ** 3;
-const MIB = 1024 ** 2;
 
 const formatPercent = (value) => {
   if (value === null || value === undefined || value === '') return '--';
@@ -21,16 +18,7 @@ const formatQuotaValue = (value) => {
   return `${Math.round(num * 10) / 10}%`;
 };
 
-const formatMemoryBytesPair = (usedBytes, totalBytes) => {
-  const used = Number(usedBytes);
-  const total = Number(totalBytes);
-  if (!Number.isFinite(used) || !Number.isFinite(total) || used < 0 || total <= 0) return '--';
-  const useMiB = total < GIB;
-  const divisor = useMiB ? MIB : GIB;
-  const unit = useMiB ? 'MiB' : 'GiB';
-  const pair = formatAmountPair(used / divisor, total / divisor, unit);
-  return `${pair.used} / ${pair.total} ${pair.unit}`;
-};
+const formatMemoryBytesPair = (usedBytes, totalBytes) => formatValidatedBytePair(usedBytes, totalBytes, '--');
 
 const analyzeSeries = (series) => {
   const points = normalizeRangeValues(series?.data);

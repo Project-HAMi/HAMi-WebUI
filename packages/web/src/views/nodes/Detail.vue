@@ -238,11 +238,12 @@
       :loading="trendLoading"
       :min-range-ms="NODE_TREND_MIN_RANGE_MS"
       :max-range-ms="NODE_TREND_MAX_RANGE_MS"
+      :step-seconds="trendStepSeconds"
     />
 
     <div class="line-box">
-      <ResourceTrend kind="compute" :series="computeTrend" :vendor="nodeVendor" :neutral="useNeutralDeviceWording" />
-      <ResourceTrend kind="memory" :series="memoryTrend" :vendor="nodeVendor" :neutral="useNeutralDeviceWording" />
+      <ResourceTrend kind="compute" :series="computeTrend" :vendor="nodeVendor" :neutral="useNeutralDeviceWording" header-mode="ratio" />
+      <ResourceTrend kind="memory" :series="memoryTrend" :vendor="nodeVendor" :neutral="useNeutralDeviceWording" header-mode="ratio" />
     </div>
     </detail-page-state>
   </div>
@@ -349,7 +350,7 @@ const trendParams = computed(() => (allocationNode.value
   : {}));
 
 // Current allocation, capacity, and physical usage come from one inventory snapshot.
-const { data: rangeSeries } = useTelemetryTrends({
+const { data: rangeSeries, stepSeconds: trendStepSeconds } = useTelemetryTrends({
   scope: 'node',
   params: trendParams,
   metrics: NODE_TREND_METRICS,

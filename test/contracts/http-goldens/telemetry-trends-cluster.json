@@ -21,13 +21,18 @@
         },
         {
           "at": "2023-11-14T22:12:00Z",
-          "value": 42.5
+          "value": 42.5,
+          "numerator": 42.5,
+          "denominator": 100
         },
         {
           "at": "2023-11-14T22:13:00Z",
-          "value": 50
+          "value": 50,
+          "numerator": 50,
+          "denominator": 100
         }
-      ]
+      ],
+      "ratioUnit": "shares"
     },
     {
       "metric": "memory_allocation_percent",
@@ -46,13 +51,18 @@
         },
         {
           "at": "2023-11-14T22:12:00Z",
-          "value": 42.5
+          "value": 42.5,
+          "numerator": 42.5,
+          "denominator": 100
         },
         {
           "at": "2023-11-14T22:13:00Z",
-          "value": 50
+          "value": 50,
+          "numerator": 50,
+          "denominator": 100
         }
-      ]
+      ],
+      "ratioUnit": "bytes"
     },
     {
       "metric": "compute_utilization_percent",
@@ -71,13 +81,16 @@
         },
         {
           "at": "2023-11-14T22:12:00Z",
-          "value": 42.5
+          "value": 42.5,
+          "denominator": 100
         },
         {
           "at": "2023-11-14T22:13:00Z",
-          "value": 50
+          "value": 50,
+          "denominator": 100
         }
-      ]
+      ],
+      "ratioUnit": "devices"
     },
     {
       "metric": "memory_utilization_percent",
@@ -96,13 +109,18 @@
         },
         {
           "at": "2023-11-14T22:12:00Z",
-          "value": 42.5
+          "value": 42.5,
+          "numerator": 42.5,
+          "denominator": 100
         },
         {
           "at": "2023-11-14T22:13:00Z",
-          "value": 50
+          "value": 50,
+          "numerator": 50,
+          "denominator": 100
         }
-      ]
+      ],
+      "ratioUnit": "bytes"
     }
   ]
 }
