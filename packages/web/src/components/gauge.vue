@@ -45,10 +45,12 @@
         <span v-if="detailMode !== 'value'" class="gauge-card__aside">
           <b>{{ amount.used }}</b> / {{ amount.total }}<template v-if="amount.unit">&nbsp;{{ amount.unit }}</template>
         </span>
+        <span v-else-if="asideNote" class="gauge-card__aside">{{ asideNote }}</span>
       </template>
       <template v-else>
         <span class="gauge-card__number gauge-card__number--empty">—</span>
-        <span :class="status === 'missing' ? 'gauge-card__sr-only' : 'gauge-card__aside'">{{ $t(stateTextKey) }}</span>
+        <span v-if="asideNote && status === 'missing'" class="gauge-card__aside">{{ asideNote }}</span>
+        <span v-else :class="status === 'missing' ? 'gauge-card__sr-only' : 'gauge-card__aside'">{{ $t(stateTextKey) }}</span>
       </template>
     </div>
     <t-skeleton
@@ -97,6 +99,7 @@ const props = defineProps({
   unit: { type: String, default: '' },
   gaugeUnit: { type: String, default: '%' },
   percent: { type: [Number, String], default: 0 },
+  asideNote: { type: String, default: '' },
   showProgress: { type: Boolean, default: true },
 });
 

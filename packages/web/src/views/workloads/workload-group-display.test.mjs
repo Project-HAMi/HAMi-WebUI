@@ -431,3 +431,84 @@ test('projectNamespaceAllocation handles unconfirmed memory, unknown compute, mi
   assert.equal(overcommitted.overcommitAmountDisplay, '≥32 GiB');
   assert.equal(overcommitted.centerPrimary, '≥125%');
 });
+
+test('projectNamespaceAllocation uses exact fractional MIG compute totals without rounding drift or clamping real overcommit', () => {
+  const shareFormat = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 1 });
+  const formatShare = (share) => shareFormat.format(share);
+
+  // Two full 2g+2g+3g MIG cards across 6 namespaces: rounded ints sum to 202/200, exact sum is 2.0/2.0 (100%).
+  const full223 = projectNamespaceAllocation({
+    entries: [
+      { namespace: 'ns-0a', workloads: 1, computeCores: 29, computeCoresExact: 200 / 7, coresKnown: true },
+      { namespace: 'ns-0b', workloads: 1, computeCores: 29, computeCoresExact: 200 / 7, coresKnown: true },
+      { namespace: 'ns-0c', workloads: 1, computeCores: 43, computeCoresExact: 300 / 7, coresKnown: true },
+      { namespace: 'ns-1a', workloads: 1, computeCores: 29, computeCoresExact: 200 / 7, coresKnown: true },
+      { namespace: 'ns-1b', workloads: 1, computeCores: 29, computeCoresExact: 200 / 7, coresKnown: true },
+      { namespace: 'ns-1c', workloads: 1, computeCores: 43, computeCoresExact: 300 / 7, coresKnown: true },
+    ],
+    metric: 'compute',
+    capacity: 2,
+    unit: 'GPU',
+    formatShare,
+  });
+  assert.equal(full223.isOvercommitted, false);
+  assert.equal(full223.footerKind, null);
+  assert.equal(full223.centerPrimary, '100%');
+  assert.equal(full223.centerSecondary, '2 / 2 GPU');
+
+  // Two full 7x1g MIG cards across 14 namespaces: rounded ints sum to 196/200, exact sum is 2.0/2.0 (100%).
+  const full7x1 = projectNamespaceAllocation({
+    entries: Array.from({ length: 14 }, (_, idx) => ({
+      namespace: `ns-${idx}`,
+      workloads: 1,
+      computeCores: 14,
+      computeCoresExact: 100 / 7,
+      coresKnown: true,
+    })),
+    metric: 'compute',
+    capacity: 2,
+    unit: 'GPU',
+    formatShare,
+  });
+  assert.equal(full7x1.isOvercommitted, false);
+  assert.equal(full7x1.footerKind, null);
+  assert.equal(full7x1.centerPrimary, '100%');
+  assert.equal(full7x1.centerSecondary, '2 / 2 GPU');
+
+  // Genuine overcommit remains unclamped.
+  const realOver = projectNamespaceAllocation({
+    entries: [
+      { namespace: 'ns-a', workloads: 1, computeCores: 120, computeCoresExact: 120, coresKnown: true },
+      { namespace: 'ns-b', workloads: 1, computeCores: 85, computeCoresExact: 85, coresKnown: true },
+    ],
+    metric: 'compute',
+    capacity: 2,
+    unit: 'GPU',
+    formatShare,
+  });
+  assert.equal(realOver.isOvercommitted, true);
+  assert.equal(realOver.footerKind, 'over');
+  assert.equal(realOver.centerPrimary, '102.5%');
+
+  // Allocated namespaces with no reportable compute (e.g. excluded MIG cards or unlimited soft quota)
+  // report no_reportable_compute instead of claiming no accelerators are allocated.
+  const noCompute = projectNamespaceAllocation({
+    entries: [{ namespace: 'ml', workloads: 4, memoryMib: '39813', computeCores: 0, coresKnown: true, memoryKnown: true }],
+    metric: 'compute',
+    capacity: null,
+    unit: 'GPU',
+    formatShare,
+  });
+  assert.equal(noCompute.rows.length, 0);
+  assert.equal(noCompute.emptyReason, 'no_reportable_compute');
+
+  const trulyEmpty = projectNamespaceAllocation({
+    entries: [],
+    metric: 'compute',
+    capacity: 2,
+    unit: 'GPU',
+    formatShare,
+  });
+  assert.equal(trulyEmpty.rows.length, 0);
+  assert.equal(trulyEmpty.emptyReason, 'no_allocation');
+});

@@ -209,6 +209,7 @@ export interface DeviceItem {
   powerWatts?: number;
   migInstanceMemory?: MigInstanceMemory | null;
   registrationId?: string;
+  nodeSchedulable?: boolean;
 }
 
 export interface MigInstanceMemory {
@@ -373,6 +374,7 @@ export interface WorkloadNamespaceAllocation {
   computeCores: number;
   coresKnown: boolean;
   memoryKnown?: boolean;
+  computeCoresExact?: number | null;
 }
 
 export interface WorkloadClusterCapacity {

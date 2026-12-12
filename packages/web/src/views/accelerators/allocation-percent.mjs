@@ -19,9 +19,21 @@ export const getAllocationPercent = (used, total) => {
   };
 };
 
-export const computeAllocationPercent = card =>
-  card.isExternal || card.unconfigured || card.nodeAllocationComplete === false || card.coreUsedKnown === false
-    ? undefined : getAllocationPercent(card.coreUsed, card.coreTotal);
+export const computeAllocationPercent = (card) => {
+  if (card.isExternal || card.unconfigured || card.nodeAllocationComplete === false || card.coreUsedKnown === false) {
+    return undefined;
+  }
+  if (card.mode === 'mig') {
+    const totalSlices = Number(card.migComputeSlicesTotal);
+    const usedSlices = Number(card.migComputeSlicesUsed);
+    if (Number.isFinite(totalSlices) && totalSlices > 0 && Number.isFinite(usedSlices) && usedSlices >= 0) {
+      return getAllocationPercent(usedSlices, totalSlices);
+    }
+    return undefined;
+  }
+  const used = card.coreUsedExact !== undefined && card.coreUsedExact !== null ? card.coreUsedExact : card.coreUsed;
+  return getAllocationPercent(used, card.coreTotal);
+};
 
 export const memoryAllocationPercent = card =>
   card.isExternal || card.unconfigured || card.nodeAllocationComplete === false

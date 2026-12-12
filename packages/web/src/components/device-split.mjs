@@ -1,5 +1,5 @@
-import { isModelessVendor, isVendorSharingMode } from './split-mode.mjs';
 import { formatWorkloadName } from '../views/workloads/workload-identity.mjs';
+import { isModelessVendor, isVendorSharingMode } from './split-mode.mjs';
 
 const positive = (value) => {
   const number = Number(value);
@@ -67,6 +67,8 @@ export const collectHolders = (device = {}, containers = [], highlight) => {
         memoryMiB: positive(allocated.allocatedMem),
         cores: positive(allocated.allocatedCores),
         coresKnown: allocated.allocatedCoresKnown !== false,
+        migComputeSlices: positive(allocated.migComputeSlices),
+        migTotalComputeSlices: positive(allocated.migTotalComputeSlices),
         shapeReason: allocated.allocationShapeReason || '',
         coresReason: allocated.allocatedCoresReason || '',
         placement: placementOf(start, size),
@@ -89,6 +91,47 @@ const migProfiles = (device) => (device.migProfiles || [])
 
 const covers = (placement) => Array.from({ length: placement.size }, (_, offset) => placement.start + offset);
 
+// Profiles with "+" suffixes (for example "+me" media-engine profiles on A30)
+// have hardware instance caps not serialized by HAMi's MigProfile struct; never
+// extrapolate a concrete multi-instance fit count from geometric placements alone.
+export const hasUnverifiedMigInstanceCap = (name = '') => typeof name === 'string' && name.includes('+');
+
+// Narrow 1-slot blue MIG blocks render a compact prefix ("1g") while wider
+// blocks keep the full profile name ("3g.40gb").
+export const compactMigLabel = (name = '', placement) => {
+  if (!name || placement?.size !== 1) return name;
+  const match = /^(\d+g)(?:\.|$)/i.exec(String(name).trim());
+  return match ? match[1] : name;
+};
+
+const migProfileRank = (fit) => {
+  const name = String(fit?.name || '').trim();
+  const sliceMatch = /^(\d+)g(?:\.|$)/i.exec(name);
+  const memMatch = /\.(\d+)gb/i.exec(name);
+  const maxSpan = (fit?.open || []).reduce((max, p) => Math.max(max, p.size || 0), 0);
+  return [
+    sliceMatch ? Number(sliceMatch[1]) : 0,
+    maxSpan,
+    memMatch ? Number(memMatch[1]) : 0,
+  ];
+};
+
+const pickMaxFitProfile = (fits = []) => {
+  let best = null;
+  let bestRank = null;
+  for (const fit of fits) {
+    const rank = migProfileRank(fit);
+    if (!bestRank
+      || rank[0] > bestRank[0]
+      || (rank[0] === bestRank[0] && rank[1] > bestRank[1])
+      || (rank[0] === bestRank[0] && rank[1] === bestRank[1] && rank[2] > bestRank[2])) {
+      best = fit.name;
+      bestRank = rank;
+    }
+  }
+  return best || '';
+};
+
 // How many more instances of each profile fit: the most non-overlapping
 // allowed placements that avoid every used slot.
 const fitting = (profiles, occupied) => profiles.map((profile) => {
@@ -103,20 +146,27 @@ const fitting = (profiles, occupied) => profiles.map((profile) => {
       end = placement.start + placement.size;
     }
   }
-  return { name: profile.name, count, open };
+  return { name: profile.name, count, open, unverifiedCap: hasUnverifiedMigInstanceCap(profile.name) };
 });
 
 // MIG devices are drawn in the placement space the plugin registered, one
-// lane per set of instances that do not overlap.
-export const buildMigSplit = (device, holders, { truncated = false, incomplete = false } = {}) => {
+// lane per set of instances that do not overlap. Mixed reservations with missing
+// placements retain all known blocks and suppress remaining-capacity estimates.
+export const buildMigSplit = (
+  device,
+  holders,
+  { truncated = false, incomplete = false, unhealthy = false, nodeSchedulable } = {},
+) => {
   const profiles = migProfiles(device);
+  const placedHolders = holders.filter((holder) => Boolean(holder.placement));
+  const unplacedHolders = holders.filter((holder) => !holder.placement);
   const registered = profiles.reduce((widest, profile) => profile.placements.reduce(
     (edge, placement) => Math.max(edge, placement.start + placement.size), widest,
   ), 0);
-  const reach = holders.reduce((edge, holder) => Math.max(edge, holder.placement.start + holder.placement.size), 0);
+  const reach = placedHolders.reduce((edge, holder) => Math.max(edge, holder.placement.start + holder.placement.size), 0);
   const slots = Math.max(registered, reach);
   const laneEnds = [];
-  const blocks = [...holders]
+  const blocks = [...placedHolders]
     .sort((left, right) => left.placement.start - right.placement.start)
     .map((holder) => {
       let lane = laneEnds.findIndex((end) => end <= holder.placement.start);
@@ -132,26 +182,50 @@ export const buildMigSplit = (device, holders, { truncated = false, incomplete =
   const unconfigured = Boolean(device.unconfigured);
   const overlapping = laneEnds.length > 1;
   const beyondRegistered = registered > 0 && reach > registered;
-  const completeProfiles = !unconfigured && profiles.length > 0 && !truncated && !incomplete && !overlapping && !beyondRegistered;
+  const unplacedCount = unplacedHolders.length;
+  const schedulable = !unhealthy && nodeSchedulable === true;
+  const completeProfiles = !unconfigured
+    && profiles.length > 0
+    && !truncated
+    && !incomplete
+    && !overlapping
+    && !beyondRegistered
+    && unplacedCount === 0
+    && schedulable;
   const fits = completeProfiles ? fitting(profiles, occupied) : [];
+  const verifiedFits = fits.filter((fit) => fit.count > 0 && !fit.unverifiedCap);
+  const unverifiedFits = fits.filter((fit) => fit.count > 0 && fit.unverifiedCap);
   const usable = Array(slots).fill(false);
-  fits.forEach((fit) => fit.open.forEach((placement) => covers(placement).forEach((slot) => { usable[slot] = true; })));
+  verifiedFits.forEach((fit) => fit.open.forEach((placement) => covers(placement).forEach((slot) => { usable[slot] = true; })));
+  const unverifiedUsable = Array(slots).fill(false);
+  unverifiedFits.forEach((fit) => fit.open.forEach((placement) => covers(placement).forEach((slot) => { unverifiedUsable[slot] = true; })));
+  const cells = occupied.map((used, slot) => {
+    if (used) return { slot, state: 'used' };
+    if (!completeProfiles) return { slot, state: 'unknown' };
+    if (usable[slot]) return { slot, state: 'open' };
+    return { slot, state: unverifiedUsable[slot] ? 'unknown' : 'stranded' };
+  });
+  const hasUnverifiedFits = completeProfiles && unverifiedFits.length > 0;
+  const maxFitProfile = completeProfiles && !hasUnverifiedFits && verifiedFits.length > 0
+    ? pickMaxFitProfile(verifiedFits)
+    : '';
   return {
     kind: 'mig',
     unconfigured,
     slots,
     lanes: Math.max(laneEnds.length, 1),
     blocks,
-    // The rows read in the order the slices are drawn.
-    holders: blocks,
-    // Without registered profiles, full container visibility, or valid placement, open slots remain unknown.
-    cells: occupied.map((used, slot) => {
-      if (used) return { slot, state: 'used' };
-      if (!completeProfiles) return { slot, state: 'unknown' };
-      return { slot, state: usable[slot] ? 'open' : 'stranded' };
-    }),
+    // Placed rows read in the order the slices are drawn, followed by any reservations missing placement.
+    holders: [...blocks, ...unplacedHolders],
+    totalReservations: holders.length,
+    placedCount: blocks.length,
+    unplacedCount,
+    // Without registered profiles, full container visibility, valid placements, or schedulability, open slots stay unknown.
+    cells,
+    maxFitProfile,
+    hasUnverifiedFits,
     fits: completeProfiles
-      ? fits.filter((fit) => fit.count > 0).map(({ name, count }) => ({ name, count }))
+      ? verifiedFits.map(({ name, count }) => ({ name, count }))
       : undefined,
     overlapping,
     beyondRegistered,
@@ -160,12 +234,12 @@ export const buildMigSplit = (device, holders, { truncated = false, incomplete =
 };
 
 // Templates and whole cards are fixed parts of the device memory.
-export const buildMemorySplit = (device, holders, { truncated = false, incomplete = false } = {}) => {
+export const buildMemorySplit = (device, holders, { truncated = false, incomplete = false, forceFreeUnknown = false } = {}) => {
   const unconfigured = Boolean(device.unconfigured);
   const total = unconfigured ? 0 : positive(device.memoryTotal);
   const used = holders.reduce((sum, holder) => sum + holder.memoryMiB, 0);
   const scale = Math.max(total, used);
-  const freeKnown = !unconfigured && !truncated && !incomplete && total > 0;
+  const freeKnown = !unconfigured && !truncated && !incomplete && !forceFreeUnknown && total > 0;
   return {
     kind: 'memory',
     unconfigured,
@@ -212,8 +286,14 @@ export const buildSharedSplit = (device, holders, { truncated = false, incomplet
 };
 
 export const splitKind = (device, holders) => {
-  const placed = holders.every((holder) => holder.placement);
-  if ((device.mode === 'mig' || holders.some((holder) => holder.shape === 'mig')) && placed) return 'mig';
+  const isMig = device.mode === 'mig' || holders.some((holder) => holder.shape === 'mig');
+  if (isMig) {
+    // Keep MIG cards in reservation-layout mode whenever registered geometry or any known placement exists.
+    if (migProfiles(device).length > 0 || holders.some((holder) => Boolean(holder.placement))) {
+      return 'mig';
+    }
+    return 'memory';
+  }
   if (device.mode === 'whole') return 'memory';
   const shared = holders.every((holder) => holder.shape === 'soft');
   if (shared && (holders.length > 0 || device.mode === 'hami-core')) return 'shared';
@@ -275,24 +355,36 @@ export const buildDeviceSplit = ({
   highlight,
   totalContainers,
   truncated = false,
+  healthStatus = '',
+  nodeSchedulable,
 } = {}) => {
   const parsedTotal = Number(totalContainers);
   const hasKnownTotal = Number.isFinite(parsedTotal) && parsedTotal >= containers.length;
   const isTruncated = Boolean(truncated || (Number.isFinite(parsedTotal) && parsedTotal > containers.length));
   const holders = collectHolders(device, containers, highlight);
   const incomplete = hasIncompleteOccupancy(device, holders, isTruncated);
+  const isMig = device.mode === 'mig' || holders.some((holder) => holder.shape === 'mig');
   const kind = splitKind(device, holders);
+  const unhealthy = healthStatus ? healthStatus === 'unhealthy' : device.health === false;
+  const effectiveNodeSchedulable = nodeSchedulable !== undefined ? nodeSchedulable : device.nodeSchedulable;
   const split = {
     mig: buildMigSplit,
     shared: buildSharedSplit,
     memory: buildMemorySplit,
-  }[kind](device, holders, { truncated: isTruncated, incomplete });
+  }[kind](device, holders, {
+    truncated: isTruncated,
+    incomplete,
+    unhealthy,
+    nodeSchedulable: effectiveNodeSchedulable,
+    forceFreeUnknown: isMig && kind === 'memory',
+  });
   return {
     holders,
     ...split,
     unconfigured: Boolean(device.unconfigured),
     incomplete,
     truncated: isTruncated,
+    loadedContainers: containers.length,
     totalContainers: hasKnownTotal ? parsedTotal : undefined,
   };
 };

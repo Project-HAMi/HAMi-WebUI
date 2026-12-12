@@ -49,6 +49,17 @@ const completeAllocation = (device, records) => {
   if (!supportedModes.has(mode) && !vendorNativeMode) return false;
   if (countOf(device.vgpuUsed) !== records.length) return false;
 
+  if (mode === 'mig') {
+    if (!(readAllocationNumber(device.memoryTotal) > 0) || !registeredMigLayout(device)) return false;
+    let memory = 0;
+    for (const record of records) {
+      const allocatedMemory = readAllocationNumber(record.allocatedMem);
+      if (allocatedMemory === undefined || record.allocationShape !== 'mig' || !validPlacement(record)) return false;
+      memory += allocatedMemory;
+    }
+    return readAllocationNumber(device.memoryUsed) === memory;
+  }
+
   const memoryTotal = readAllocationNumber(device.memoryTotal);
   const coreTotal = readAllocationNumber(device.coreTotal);
   if (vendorNativeMode) {
@@ -84,7 +95,6 @@ const completeAllocation = (device, records) => {
   }
 
   if (!(memoryTotal > 0) || !(coreTotal > 0)) return false;
-  if (device.mode === 'mig' && !registeredMigLayout(device)) return false;
 
   let memory = 0;
   let cores = 0;
@@ -94,8 +104,7 @@ const completeAllocation = (device, records) => {
     const allocatedCores = readAllocationNumber(record.allocatedCores);
     if (allocatedMemory === undefined || allocatedCores === undefined
       || record.allocatedCoresKnown !== true
-      || !modeShapes[device.mode].has(record.allocationShape)) return false;
-    if (record.allocationShape === 'mig' && !validPlacement(record)) return false;
+      || !modeShapes[mode].has(record.allocationShape)) return false;
     if (record.allocationShape === 'soft' && allocatedCores === 0) hasUnlimitedSoft = true;
     memory += allocatedMemory;
     cores += allocatedCores;
@@ -105,6 +114,31 @@ const completeAllocation = (device, records) => {
     && readAllocationNumber(device.memoryUsed) === memory
     && deviceCores !== undefined
     && Math.abs(deviceCores - cores) <= coreRoundingTolerance(records.length);
+};
+
+const partialMigAllocation = (device, records) => {
+  const mode = typeof device.mode === 'string' ? device.mode.trim() : '';
+  if (mode !== 'mig' || !(readAllocationNumber(device.memoryTotal) > 0) || !registeredMigLayout(device)) {
+    return false;
+  }
+  if (countOf(device.vgpuUsed) !== records.length) return false;
+  let memory = 0;
+  let hasPlaced = false;
+  for (const record of records) {
+    const allocatedMemory = readAllocationNumber(record.allocatedMem);
+    if (allocatedMemory === undefined) return false;
+    memory += allocatedMemory;
+    if (record.allocationShape === 'mig' && validPlacement(record)) {
+      hasPlaced = true;
+    }
+  }
+  return hasPlaced && readAllocationNumber(device.memoryUsed) === memory;
+};
+
+export const resolveNodeSchedulable = (node) => {
+  if (node?.schedulable === true && node?.ready === true) return true;
+  if (node?.schedulable !== undefined || node?.ready !== undefined) return false;
+  return undefined;
 };
 
 export const buildNodeDeviceAllocations = ({
@@ -148,22 +182,28 @@ export const buildNodeDeviceAllocations = ({
       else if (device.hasInitReservation === true && device.nodeAllocationComplete !== false) allocationStatus = 'initReservation';
       else if (device.nodeAllocationComplete !== false && !incompleteIdentity && completeAllocation(device, records)) allocationStatus = 'complete';
 
-      let split = allocationStatus === 'complete'
-        ? buildDeviceSplit({ device, containers: deviceContainers })
+      const health = cardHealth({
+        health: confirmedHealth.has(device.uuid) ? confirmedHealth.get(device.uuid) : undefined,
+      });
+      const nodeSchedulable = resolveNodeSchedulable(node);
+      const canRenderPartialMig = allocationStatus === 'partial'
+        && device.nodeAllocationComplete !== false
+        && !incompleteIdentity
+        && partialMigAllocation(device, records);
+      let split = (allocationStatus === 'complete' || canRenderPartialMig)
+        ? buildDeviceSplit({ device, containers: deviceContainers, healthStatus: health, nodeSchedulable })
         : undefined;
       if (split?.overlapping || split?.beyondRegistered) {
         allocationStatus = 'partial';
         split = undefined;
       }
-      const health = cardHealth({
-        health: confirmedHealth.has(device.uuid) ? confirmedHealth.get(device.uuid) : undefined,
-      });
       return { device, containers: deviceContainers, allocationStatus, containerCount, split, health };
     });
 };
 
-const applyNodeDeviceHealth = (entries, physicalInventory) => {
+const applyNodeDeviceHealth = (entries, physicalInventory, node) => {
   const confirmedHealth = resolveNodeDeviceHealth(entries.map((entry) => entry.device), physicalInventory);
+  const nodeSchedulable = resolveNodeSchedulable(node);
   let changed = false;
   const next = entries.map((entry) => {
     const health = cardHealth({
@@ -171,7 +211,10 @@ const applyNodeDeviceHealth = (entries, physicalInventory) => {
     });
     if (health === entry.health) return entry;
     changed = true;
-    return { ...entry, health };
+    const split = entry.split?.kind === 'mig'
+      ? buildDeviceSplit({ device: entry.device, containers: entry.containers, healthStatus: health, nodeSchedulable })
+      : entry.split;
+    return { ...entry, health, split };
   });
   return changed ? next : null;
 };
@@ -195,7 +238,7 @@ export const createNodeDeviceAllocationLoader = ({ getDevices, getContainers, ge
       onChange({ entries: [], status: 'idle' });
       return;
     }
-    const node = { uid: source.uid, name: source.name };
+    const node = { uid: source.uid, name: source.name, schedulable: source.schedulable, ready: source.ready };
     const requestController = new AbortController();
     controller = requestController;
     onChange({ entries: [], status: 'loading' });
@@ -230,7 +273,7 @@ export const createNodeDeviceAllocationLoader = ({ getDevices, getContainers, ge
     if (inventoryPromise && !inventorySettled) {
       inventoryPromise.then(() => {
         if (disposed || current !== generation || !physicalInventory) return;
-        const hydrated = applyNodeDeviceHealth(entries, physicalInventory);
+        const hydrated = applyNodeDeviceHealth(entries, physicalInventory, node);
         if (hydrated) onChange({ entries: hydrated, status: 'ready' });
       });
     }

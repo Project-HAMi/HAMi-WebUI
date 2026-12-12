@@ -35,7 +35,12 @@
             :key="i"
             class="device-split__item"
             :class="{ 'is-warning': part.warning }"
-          >{{ part.text }}</span>
+          >
+            <t-tooltip v-if="part.tooltip" :content="part.tooltip" placement="top" :show-arrow="false">
+              <span class="device-split__tooltip-target" tabindex="0">{{ part.text }}</span>
+            </t-tooltip>
+            <template v-else>{{ part.text }}</template>
+          </span>
           <span v-if="hasStranded" class="device-split__item device-split__legend">
             <i class="device-split__legend-mark" aria-hidden="true" />{{ $t('card.split.strandedLegend') }}
           </span>
@@ -68,12 +73,13 @@
               v-for="block in split.blocks"
               :key="block.key"
               class="split-part"
-              :class="partClass(block)"
+              :class="[partClass(block), { 'is-compact': block.placement?.size === 1 }]"
               :style="{ gridColumn: `${block.placement.start + 1} / span ${block.placement.size}`, gridRow: block.lane + 1 }"
+              :title="blockTooltip(block)"
               @mouseenter="active = block.key"
               @mouseleave="active = ''"
             >
-              <span class="split-part__label">{{ labelOf(block) }}</span>
+              <span class="split-part__label">{{ migBlockLabel(block) }}</span>
             </span>
           </div>
           <div class="split-mig__ruler" :style="{ '--slots': split.slots }">
@@ -185,11 +191,12 @@ import EllipsisText from '@/components/EllipsisText.vue';
 import {
   buildDeviceSplit,
   collectHolders,
+  compactMigLabel,
   hasIncompleteOccupancy,
   holderSecondaryIdentity,
   splitKind,
 } from './device-split.mjs';
-import { getSplitIcon, getSplitModeKey } from './split-mode.mjs';
+import { getSplitIcon, getSplitModeKey, isModelessVendor } from './split-mode.mjs';
 import VendorMark from './VendorMark.vue';
 import MetricHelp from './MetricHelp.vue';
 import { cardHealthDisplay } from '@/views/accelerators/card-health.mjs';
@@ -206,12 +213,14 @@ const props = defineProps({
   status: { type: String, default: 'ready' },
   showDevice: { type: Boolean, default: false },
   healthStatus: { type: String, default: '' },
+  nodeSchedulable: { type: Boolean, default: undefined },
   stackSummary: { type: Boolean, default: false },
   showSharedCount: { type: Boolean, default: true },
   showSummary: { type: Boolean, default: true },
   showChart: { type: Boolean, default: true },
   showHolders: { type: Boolean, default: true },
   strictValues: { type: Boolean, default: false },
+  split: { type: Object, default: undefined },
 });
 const emit = defineEmits(['retry']);
 const { t } = useI18n();
@@ -228,12 +237,15 @@ const split = computed(() => {
       incomplete: hasIncompleteOccupancy(props.device, holders, props.truncated),
     };
   }
+  if (props.split) return props.split;
   return buildDeviceSplit({
     device: props.device,
     containers: props.containers,
     highlight: props.highlight,
     totalContainers: props.totalContainers,
     truncated: props.truncated,
+    healthStatus: props.healthStatus,
+    nodeSchedulable: props.nodeSchedulable,
   });
 });
 const openCells = computed(() => (split.value.cells || []).filter((cell) => cell.state !== 'used'));
@@ -244,7 +256,9 @@ const deviceHealth = computed(() => (
 ));
 const modeText = computed(() => {
   const key = getSplitModeKey(props.device.mode);
-  return key ? t(key) : props.strictValues ? t('task.allocation.shape.unknown') : '';
+  if (key) return t(key);
+  if (!props.device.mode && isModelessVendor(props.device.vendor)) return '';
+  return props.strictValues ? t('task.allocation.shape.unknown') : '';
 });
 const deviceIcon = computed(() => getSplitIcon(props.device.mode) || 'vgpu-card');
 const skeletonRows = [
@@ -265,11 +279,21 @@ const holderMemoryText = (holder) => {
   if (props.strictValues && !validAllocationNumber(allocationValues.value.get(holder.key)?.allocatedMem)) return '--';
   return memoryText(holder.memoryMiB);
 };
+const isHygonVendor = computed(() => ['HCU', 'DCU', 'Hygon'].includes(props.device.vendor));
 const computeText = (holder) => {
   const raw = props.strictValues ? allocationValues.value.get(holder.key) : undefined;
+  if (holder.shape === 'mig') {
+    const used = holder.migComputeSlices || positiveNumber(raw?.migComputeSlices);
+    const total = holder.migTotalComputeSlices || positiveNumber(raw?.migTotalComputeSlices);
+    if (used > 0 && total > 0 && holder.coresKnown) {
+      return t('card.split.migSliceFraction', { used, total });
+    }
+    return t('card.split.computeUnknown');
+  }
   if (!holder.coresKnown || (props.strictValues &&
     (raw?.allocatedCoresKnown !== true || !validAllocationNumber(raw?.allocatedCores)))) return t('card.split.computeUnknown');
-  return holder.cores ? `${trimmed(holder.cores)}%` : t('common.notLimited');
+  if (holder.cores) return `${trimmed(holder.cores)}%`;
+  return isHygonVendor.value ? t('card.split.computeNotExplicit') : t('common.notLimited');
 };
 const labelOf = (holder) => {
   if (holder.shape === 'mig') return holder.name || t('task.allocation.shape.mig');
@@ -278,6 +302,18 @@ const labelOf = (holder) => {
   if (holder.shape === 'soft') return t('task.allocation.shape.soft');
   if (holder.shape === 'unknown') return t('task.allocation.shape.unknown');
   return '--';
+};
+const migBlockLabel = (block) => (
+  block.shape === 'mig' && block.name
+    ? compactMigLabel(block.name, block.placement)
+    : labelOf(block)
+);
+const blockTooltip = (block) => {
+  const parts = [labelOf(block)];
+  if (block.placement) parts.push(slotText(block.placement));
+  const holder = workloadText(block.workload);
+  if (holder) parts.push(holder);
+  return parts.join(' / ');
 };
 const reasonOf = (holder) => {
   const key = getShapeUnknownReasonKey({
@@ -291,9 +327,16 @@ const reasonOf = (holder) => {
 const slotText = ({ start, size }) => (size > 1
   ? t('card.split.slices', { start, end: start + size - 1 })
   : t('card.split.slice', { start }));
-const computeLabel = (holder) => `${t('card.split.compute')} ${computeText(holder)}`;
+const computeLabel = (holder) => (
+  holder.shape === 'mig' && (holder.migComputeSlices > 0 && holder.migTotalComputeSlices > 0 && holder.coresKnown)
+    ? computeText(holder)
+    : `${t('card.split.compute')} ${computeText(holder)}`
+);
 const joinParts = (parts) => parts.filter(Boolean).join(t('card.split.separator'));
-const placementText = (holder) => (split.value.kind === 'mig' && holder.placement ? slotText(holder.placement) : '');
+const placementText = (holder) => {
+  if (split.value.kind !== 'mig') return '';
+  return holder.placement ? slotText(holder.placement) : t('card.split.placementUnknown');
+};
 const workloadText = (workload) => {
   if (workload.owner?.name) {
     return workload.namespace ? `${workload.namespace} / ${workload.owner.name}` : workload.owner.name;
@@ -378,14 +421,19 @@ const meters = computed(() => {
   const memoryValue = memory.total
     ? `${prefix}${memoryText(memoryUsed)} / ${memoryText(memory.total)}`
     : joinParts([`${prefix}${memoryText(memoryUsed)}`, t('card.split.memoryUnknown')]);
+  const unlimitedOnly = unlimited > 0 && compute.parts.length === 0 && computeUsed === 0;
   const computeValue = [`${prefix}${trimmed(computeUsed)}% / ${trimmed(compute.total)}%`];
-  if (unlimited) computeValue.push(t('card.split.unlimitedCount', { count: unlimited }));
+  if (unlimited) {
+    computeValue.push(t(isHygonVendor.value ? 'card.split.notExplicitCount' : 'card.split.unlimitedCount', { count: unlimited }));
+  }
   return [
     { key: 'memory', name: t('card.split.memory'), meter: memory, value: memoryValue },
     {
       key: 'compute', name: t('card.split.compute'), meter: compute,
-      unlimited: props.strictValues && unlimited > 0,
-      value: props.strictValues && unlimited > 0 ? t('common.notLimited') : joinParts(computeValue),
+      unlimited: unlimitedOnly,
+      value: unlimitedOnly
+        ? t(isHygonVendor.value ? 'card.split.computeNotExplicit' : 'common.notLimited')
+        : joinParts(computeValue),
     },
   ];
 });
@@ -396,13 +444,42 @@ const summary = computed(() => {
   if (value.unconfigured) {
     parts.push({ text: t('card.split.unconfigured') });
   } else if (value.kind === 'mig') {
-    if (!value.incomplete || value.blocks.length > 0) {
-      parts.push({ text: t('card.split.instances', { count: value.blocks.length }, value.blocks.length) });
+    const totalRes = value.totalReservations ?? value.blocks.length;
+    if (totalRes === 0 && !value.incomplete) {
+      parts.push({ text: t('card.split.idle') });
+    } else if (!value.incomplete || totalRes > 0) {
+      parts.push({ text: t('card.split.instances', { count: totalRes }, totalRes) });
     }
-    // Each count is an alternative: what fits if only that profile is placed.
-    if (value.fits?.length) {
-      const list = value.fits.map((fit) => `${fit.name} ×${fit.count}`).join(t('card.split.listSeparator'));
-      parts.push({ text: t('card.split.fits', { list }) });
+    const migSlicesTotal = positiveNumber(props.device.migComputeSlicesTotal);
+    const migSlicesUsed = props.device.migComputeSlicesUsed !== undefined && props.device.migComputeSlicesUsed !== null
+      ? Number(props.device.migComputeSlicesUsed)
+      : undefined;
+    if (migSlicesTotal > 0 && Number.isFinite(migSlicesUsed) && migSlicesUsed >= 0 && !value.incomplete && !value.overlapping && props.device.coreUsedKnown !== false) {
+      parts.push({ text: t('card.split.migComputeSlicesSummary', { used: Math.trunc(migSlicesUsed), total: Math.trunc(migSlicesTotal) }) });
+    }
+    if (value.unplacedCount > 0) {
+      parts.push({
+        text: t('card.split.unplacedNotice', { count: value.unplacedCount }, value.unplacedCount),
+        warning: true,
+      });
+    }
+    if (value.fits !== undefined && !value.hasUnverifiedFits) {
+      if (value.fits.length > 1 && value.maxFitProfile) {
+        const fitsTooltip = t('card.split.fitsTooltip', {
+          list: value.fits.map((fit) => `${fit.name} ×${fit.count}`).join(t('card.split.fitsSeparator')),
+        });
+        parts.push({
+          text: t('card.split.maxFitProfile', { profile: value.maxFitProfile }),
+          tooltip: fitsTooltip,
+        });
+      } else if (value.fits.length === 1) {
+        const [only] = value.fits;
+        parts.push({
+          text: t('card.split.singleFit', { name: only.name, count: only.count }),
+        });
+      } else if (value.fits.length === 0) {
+        parts.push({ text: t('card.split.full') });
+      }
     }
     if (value.overlapping) parts.push({ text: t('card.split.overlapping'), warning: true });
     if (value.beyondRegistered) parts.push({ text: t('card.split.beyondRegistered'), warning: true });
@@ -428,10 +505,11 @@ const summary = computed(() => {
     if (over) parts.push({ text: t('card.split.memoryOver', { size: memoryText(over) }), warning: true });
   }
   if (value.truncated) {
+    const loaded = value.loadedContainers ?? props.containers.length;
     parts.push({
       text: t('card.split.truncatedNotice', {
-        loaded: value.holders.length,
-        total: value.totalContainers ?? `${value.holders.length}+`,
+        loaded,
+        total: value.totalContainers ?? `${loaded}+`,
       }),
       warning: true,
     });
@@ -610,6 +688,11 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   }
 }
 
+.device-split__tooltip-target {
+  border-bottom: 1px dashed #b9c4cf;
+  cursor: help;
+}
+
 .device-split__legend {
   display: inline-flex;
   align-items: center;
@@ -642,6 +725,12 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
 
   box-shadow: inset 0 0 0 1px #b7cbf4;
 
+  &.is-compact {
+    justify-content: center;
+    padding: 0 2px;
+    font-size: 11px;
+  }
+
   &.is-active {
     background: var(--split-other-active);
   }
@@ -667,8 +756,8 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   text-overflow: ellipsis;
 }
 
-// Too narrow to name the part; the row below still does.
-@container (max-width: 44px) {
+// Hide text only when even a compact 2-char label ("1g") cannot fit.
+@container (max-width: 22px) {
   .split-part__label {
     display: none;
   }
@@ -694,6 +783,7 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
 
   &.is-stranded {
     background: repeating-linear-gradient(135deg, #eef2f6 0 4px, #fff 4px 8px);
+    box-shadow: inset 0 0 0 1px #dfe5ec;
   }
 
   &.is-unknown {
@@ -962,6 +1052,7 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 12px;
+  min-height: 20px;
   margin-top: auto;
   color: #697886;
   font-size: 12px;

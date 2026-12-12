@@ -43,6 +43,25 @@ test('unconfigured, external, and unknown-core accelerators omit allocation rate
   const configuredIdle = { coreUsed: 0, coreTotal: 100, memoryUsed: 0, memoryTotal: 32768 };
   assert.deepEqual(computeAllocationPercent(configuredIdle), { raw: 0, progress: 0 });
   assert.deepEqual(memoryAllocationPercent(configuredIdle), { raw: 0, progress: 0 });
+
+  const migFull = { mode: 'mig', coreUsed: 105, coreTotal: 100, memoryUsed: 71680, memoryTotal: 81920 };
+  assert.equal(computeAllocationPercent(migFull), undefined);
+  assert.deepEqual(memoryAllocationPercent(migFull), { raw: 87.5, progress: 87.5 });
+
+  const migVerified = {
+    mode: 'mig',
+    coreUsed: 71,
+    coreUsedExact: (5 / 7) * 100,
+    coreTotal: 100,
+    migComputeSlicesUsed: 5,
+    migComputeSlicesTotal: 7,
+    memoryUsed: 29824,
+    memoryTotal: 40960,
+  };
+  assert.deepEqual(computeAllocationPercent(migVerified), {
+    raw: (5 / 7) * 100,
+    progress: (5 / 7) * 100,
+  });
 });
 
 test('getRemainingTotalText preserves fractional compute precision and clamps overcommit', () => {

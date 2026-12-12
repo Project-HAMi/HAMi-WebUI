@@ -147,4 +147,23 @@ test('readOverviewGauges maps summary fields to the four overview gauges and han
 
   const failed = readOverviewGauges(null, 'error');
   assert.deepEqual(failed.map(g => g.status), ['error', 'error', 'error', 'error']);
+
+  const mixedMig = readOverviewGauges({
+    computeAllocatedRatio: 0.5,
+    computeCapacityRatio: 1,
+    computeAllocationDevices: 1,
+    computeAllocationMigExcluded: 2,
+  }, 'ready');
+  assert.equal(mixedMig[0].status, 'ready');
+  assert.equal(mixedMig[0].percent, 50);
+  assert.equal(mixedMig[0].includedDevices, 1);
+  assert.equal(mixedMig[0].migExcluded, 2);
+
+  const migOnly = readOverviewGauges({
+    computeAllocationDevices: 0,
+    computeAllocationMigExcluded: 3,
+  }, 'ready');
+  assert.equal(migOnly[0].status, 'missing');
+  assert.equal(migOnly[0].includedDevices, 0);
+  assert.equal(migOnly[0].migExcluded, 3);
 });

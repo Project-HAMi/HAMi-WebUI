@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   buildDeviceSplit,
   collectHolders,
+  compactMigLabel,
   coreRoundingTolerance,
   hasIncompleteOccupancy,
   holderSecondaryIdentity,
@@ -15,6 +16,7 @@ const a100 = {
   uuid: 'GPU-A',
   mode: 'mig',
   memoryTotal: 40960,
+  nodeSchedulable: true,
   migProfiles: [
     { name: '1g.5gb', placements: [0, 1, 2, 3, 4, 5, 6].map((start) => ({ start, size: 1 })) },
     { name: '2g.10gb', placements: [0, 2, 4].map((start) => ({ start, size: 2 })) },
@@ -115,22 +117,49 @@ test('a MIG card without registered profiles cannot tell open slices from strand
   assert.equal(split.cells[0].state, 'unknown');
 });
 
-test('a corrupt placement is laid out by memory, never as billions of slices', () => {
+test('a corrupt placement stays in MIG reservation layout with unknown placement, never billions of slices', () => {
   const split = buildDeviceSplit({
     device: a100,
     containers: [container('p1', 'a', [mig('GPU-A', '1g.5gb', 2 ** 31 - 2, 1)])],
   });
-  assert.equal(split.kind, 'memory');
+  assert.equal(split.kind, 'mig');
+  assert.equal(split.slots, 8);
+  assert.equal(split.blocks.length, 0);
+  assert.equal(split.unplacedCount, 1);
   assert.equal(split.holders[0].placement, undefined);
+  assert.equal(split.fits, undefined);
+  assert.ok(split.cells.every((cell) => cell.state === 'unknown'));
 });
 
-test('a MIG allocation without a placement is laid out by memory', () => {
-  const split = buildDeviceSplit({
+test('mixed placed and unplaced MIG reservations keep known blocks and suppress remaining estimates', () => {
+  const onlyMissing = buildDeviceSplit({
     device: a100,
     containers: [container('p1', 'a', [{ id: 'GPU-A', allocationShape: 'mig', allocatedMem: 5120 }])],
   });
-  assert.equal(split.kind, 'memory');
-  assert.equal(split.blocks[0].share, 5120 / 40960);
+  assert.equal(onlyMissing.kind, 'mig');
+  assert.equal(onlyMissing.blocks.length, 0);
+  assert.equal(onlyMissing.unplacedCount, 1);
+  assert.equal(onlyMissing.totalReservations, 1);
+  assert.equal(onlyMissing.fits, undefined);
+  assert.ok(onlyMissing.cells.every((cell) => cell.state === 'unknown'));
+
+  const mixed = buildDeviceSplit({
+    device: a100,
+    containers: [
+      container('p1', 'known', [mig('GPU-A', '3g.20gb', 0, 4)]),
+      container('p2', 'unknown', [{ id: 'GPU-A', allocationShape: 'mig', template: '1g.5gb', allocatedMem: 5120 }]),
+    ],
+  });
+  assert.equal(mixed.kind, 'mig');
+  assert.equal(mixed.blocks.length, 1);
+  assert.equal(mixed.blocks[0].placement.start, 0);
+  assert.equal(mixed.placedCount, 1);
+  assert.equal(mixed.unplacedCount, 1);
+  assert.equal(mixed.totalReservations, 2);
+  assert.equal(mixed.holders.length, 2);
+  assert.equal(mixed.fits, undefined);
+  assert.deepEqual(mixed.cells.slice(0, 4).map((c) => c.state), ['used', 'used', 'used', 'used']);
+  assert.ok(mixed.cells.slice(4).every((cell) => cell.state === 'unknown'));
 });
 
 test('HAMi-core devices report memory and compute quotas, and zero compute is unlimited', () => {
@@ -416,4 +445,127 @@ test('holderSecondaryIdentity distinguishes pods and containers sharing one owne
     }),
     '',
   );
+});
+
+test('unhealthy MIG cards, unschedulable nodes, and +me special profiles suppress misleading fit counts', () => {
+  const unhealthy = buildDeviceSplit({
+    device: { ...a100, health: false },
+    containers: [],
+  });
+  assert.equal(unhealthy.kind, 'mig');
+  assert.equal(unhealthy.fits, undefined);
+  assert.ok(unhealthy.cells.every((cell) => cell.state === 'unknown'));
+
+  const unhealthyByStatus = buildDeviceSplit({
+    device: a100,
+    containers: [],
+    healthStatus: 'unhealthy',
+  });
+  assert.equal(unhealthyByStatus.fits, undefined);
+
+  const unschedulable = buildDeviceSplit({
+    device: a100,
+    containers: [],
+    nodeSchedulable: false,
+  });
+  assert.equal(unschedulable.fits, undefined);
+  assert.ok(unschedulable.cells.every((cell) => cell.state === 'unknown'));
+
+  // Device-level nodeSchedulable propagates when callers omit the explicit prop,
+  // and missing/unverified nodeSchedulable suppresses fit estimates as well.
+  const cordonedDevice = buildDeviceSplit({
+    device: { ...a100, nodeSchedulable: false },
+    containers: [],
+  });
+  assert.equal(cordonedDevice.fits, undefined);
+  assert.ok(cordonedDevice.cells.every((cell) => cell.state === 'unknown'));
+
+  const unknownNodeDevice = buildDeviceSplit({
+    device: { ...a100, nodeSchedulable: undefined },
+    containers: [],
+  });
+  assert.equal(unknownNodeDevice.fits, undefined);
+  assert.ok(unknownNodeDevice.cells.every((cell) => cell.state === 'unknown'));
+
+  const a30 = {
+    uuid: 'GPU-A30',
+    mode: 'mig',
+    memoryTotal: 24576,
+    nodeSchedulable: true,
+    migProfiles: [
+      { name: '1g.6gb', placements: [0, 1, 2, 3].map((start) => ({ start, size: 1 })) },
+      { name: '1g.6gb+me', placements: [0, 1, 2, 3].map((start) => ({ start, size: 1 })) },
+      { name: '2g.12gb', placements: [0, 2].map((start) => ({ start, size: 2 })) },
+      { name: '4g.24gb', placements: [{ start: 0, size: 4 }] },
+    ],
+  };
+  const a30Split = buildDeviceSplit({ device: a30, containers: [] });
+  assert.deepEqual(a30Split.fits, [
+    { name: '1g.6gb', count: 4 },
+    { name: '2g.12gb', count: 2 },
+    { name: '4g.24gb', count: 1 },
+  ]);
+  assert.equal(a30Split.slots, 4);
+
+  // An exhausted +me profile must not mark remaining slots open when no verified profile fits.
+  const a30MeOnly = {
+    uuid: 'GPU-A30-ME',
+    mode: 'mig',
+    memoryTotal: 24576,
+    nodeSchedulable: true,
+    migProfiles: [
+      { name: '1g.6gb+me', placements: [0, 1, 2, 3].map((start) => ({ start, size: 1 })) },
+      { name: '4g.24gb', placements: [{ start: 0, size: 4 }] },
+    ],
+  };
+  const a30MeExhausted = buildDeviceSplit({
+    device: a30MeOnly,
+    containers: [container('p1', 'media', [mig('GPU-A30-ME', '1g.6gb+me', 0, 1)])],
+  });
+  assert.deepEqual(a30MeExhausted.fits, []);
+  assert.equal(a30MeExhausted.cells[0].state, 'used');
+  assert.ok(a30MeExhausted.cells.slice(1).every((cell) => cell.state === 'unknown'));
+});
+
+test('loadedContainers tracks container count separately from per-allocation holder count', () => {
+  const split = buildDeviceSplit({
+    device: a100,
+    containers: [
+      container('p1', 'dual-mig', [mig('GPU-A', '1g.5gb', 0, 1), mig('GPU-A', '1g.5gb', 1, 1)]),
+    ],
+    totalContainers: 5,
+  });
+  assert.equal(split.holders.length, 2);
+  assert.equal(split.loadedContainers, 1);
+  assert.equal(split.totalContainers, 5);
+  assert.equal(split.truncated, true);
+});
+
+test('MIG fits, maxFitProfile, and compactMigLabel keep summary and narrow blocks concise', () => {
+  const idle = buildDeviceSplit({ device: a100, containers: [] });
+  assert.equal(idle.maxFitProfile, '7g.40gb');
+  assert.equal(idle.hasUnverifiedFits, false);
+  assert.ok(idle.fits.length > 1);
+
+  const partial = buildDeviceSplit({
+    device: a100,
+    containers: [
+      container('p1', 'train', [mig('GPU-A', '3g.20gb', 0, 4)]),
+      container('p2', 'serve', [mig('GPU-A', '1g.5gb', 4, 1)]),
+    ],
+  });
+  assert.deepEqual(partial.fits, [{ name: '1g.5gb', count: 2 }]);
+  assert.equal(partial.maxFitProfile, '1g.5gb');
+
+  const full = buildDeviceSplit({
+    device: a100,
+    containers: [0, 1, 2, 3, 4, 5, 6].map((start) => container(`p${start}`, 'c', [mig('GPU-A', '1g.5gb', start, 1)])),
+  });
+  assert.deepEqual(full.fits, []);
+  assert.equal(full.maxFitProfile, '');
+
+  assert.equal(compactMigLabel('1g.10gb', { start: 0, size: 1 }), '1g');
+  assert.equal(compactMigLabel('1g.10gb+me', { start: 0, size: 1 }), '1g');
+  assert.equal(compactMigLabel('2g.20gb', { start: 0, size: 2 }), '2g.20gb');
+  assert.equal(compactMigLabel('3g.40gb', { start: 0, size: 4 }), '3g.40gb');
 });

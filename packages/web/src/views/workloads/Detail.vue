@@ -279,7 +279,12 @@
     </div>
   </block-box>
 
-  <block-box v-if="deviceSplits.length" :title="$t('card.split.title')" class="workload-split" variant="detail">
+  <block-box
+    v-if="deviceSplits.length"
+    :title="$t('card.split.title')"
+    class="workload-split"
+    variant="detail"
+  >
     <template v-if="deviceSplits.some((split) => split.device.mode === 'mig')" #extra>
       <MetricHelp multiline :description="$t('card.split.help')" :help-label="$t('card.split.title')" />
     </template>
@@ -683,11 +688,31 @@ const resourceOverviewTexts = computed(() => {
   const gpuCards = Number.isFinite(allocatedDevices) && allocatedDevices > 0
     ? `${Math.round(allocatedDevices)}`
     : '--';
-  const computeLimit = isUnreservedSoftSplit(current)
-    ? t('common.notLimited')
-    : current.allocatedCoresKnown !== false && Number.isFinite(allocatedCores)
-      ? `${roundToDecimal(allocatedCores / 100, 2)}`
+  const migSliceDisplay = (() => {
+    if (current.allocationShape !== 'mig' || !Array.isArray(current.devices) || !current.devices.length) return null;
+    let totalUsed = 0;
+    let denominator = 0;
+    for (const dev of current.devices) {
+      const n = Number(dev?.migComputeSlices);
+      const d = Number(dev?.migTotalComputeSlices);
+      if (!Number.isFinite(n) || n <= 0 || !Number.isFinite(d) || d <= 0 || dev?.allocatedCoresKnown === false) {
+        return '--';
+      }
+      if (denominator && denominator !== d) return '--';
+      denominator = d;
+      totalUsed += Math.trunc(n);
+    }
+    return denominator > 0
+      ? t('card.split.migSliceFraction', { used: totalUsed, total: Math.trunc(denominator) })
       : '--';
+  })();
+  const computeLimit = migSliceDisplay !== null
+    ? migSliceDisplay
+    : isUnreservedSoftSplit(current)
+      ? t('common.notLimited')
+      : current.allocatedCoresKnown !== false && Number.isFinite(allocatedCores)
+        ? `${roundToDecimal(allocatedCores / 100, 2)}`
+        : '--';
   const memoryDisplay = resolveContainerMemoryDisplay(current);
   const cpuLimit = formatPositiveNumber(
     current.cpuLimitCores,

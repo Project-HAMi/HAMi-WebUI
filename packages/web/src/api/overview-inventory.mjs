@@ -24,6 +24,8 @@ const optionalFlag = value => value == null || typeof value === 'boolean';
 const optionalRatio = value => value == null || (Number.isFinite(value) && value >= 0 && value <= 1);
 const optionalNonNegative = value => value == null || (Number.isFinite(value) && value >= 0);
 
+const optionalCount = value => value == null || isCount(value);
+
 function validSummary(summary) {
   if (summary == null) return true;
   if (typeof summary !== 'object') return false;
@@ -33,7 +35,9 @@ function validSummary(summary) {
     && optionalNonNegative(summary.memoryCapacityBytes)
     && optionalRatio(summary.utilizationRatio)
     && optionalNonNegative(summary.memoryUsedBytes)
-    && optionalNonNegative(summary.memoryPhysicalBytes);
+    && optionalNonNegative(summary.memoryPhysicalBytes)
+    && optionalCount(summary.computeAllocationDevices)
+    && optionalCount(summary.computeAllocationMigExcluded);
 }
 
 export const physicalDeviceKey = ({ node, provider, deviceId }) => JSON.stringify([node, provider, deviceId]);

@@ -169,7 +169,7 @@ test('device holders show shared meters, MIG diagram, and workload detail highli
       }],
     })
     await page.route('**/api/v1/device?*', (route) => route.fulfill({ json: {
-      uuid: 'gpu-1', type: 'NVIDIA', vendor: 'NVIDIA', nodeName: 'node-1', nodeUid: 'node-1', health: true,
+      uuid: 'gpu-1', type: 'NVIDIA', vendor: 'NVIDIA', nodeName: 'node-1', nodeUid: 'node-1', health: true, nodeSchedulable: true,
       mode: current.mode, vgpuUsed: 1, vgpuTotal: 10, coreTotal: 100, memoryTotal: 16_384,
       migProfiles: [{ name: '1g.5gb', placements: [{ start: 0, size: 1 }, { start: 1, size: 1 }] }],
     } }))
@@ -191,7 +191,9 @@ test('device holders show shared meters, MIG diagram, and workload detail highli
         assert.equal(await split.locator('.split-meter__part.is-active').count(), 2)
       } else {
         assert.equal(await split.locator('.split-mig').count(), 1)
-        assert.match(await split.locator('.device-split__summary').textContent(), /Room for 1g\.5gb ×1/)
+        const migSummary = await split.locator('.device-split__summary').textContent()
+        assert.match(migSummary, /1 instance allocated/)
+        assert.match(migSummary, /Fits 1g\.5gb ×1/)
         assert.equal((await split.locator('.split-row__slot').textContent()).trim(), 'Slice 0')
       }
     }
