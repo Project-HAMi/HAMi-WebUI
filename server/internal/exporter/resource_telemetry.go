@@ -189,31 +189,55 @@ type telemetryKeyGroup struct {
 	devices []resourceview.Device
 }
 
-type telemetryBatch struct {
-	dialect provider.TelemetryDialect
-	groups  []telemetryKeyGroup
+type telemetryQuerySpecFunc func(escapedKeys []string) (families []string, matchers []prom.Matcher)
+
+type telemetryPlanEntry struct {
+	dialect     provider.TelemetryDialect
+	profDialect provider.InstanceProfilingDialect
+	batchKey    func(resourceview.Device) (string, bool)
+	querySpec   telemetryQuerySpecFunc
 }
 
-func telemetryPlan(devices []resourceview.Device, dialects []provider.TelemetryDialect, scope prom.Scope) []telemetryBatch {
+type telemetryBatch struct {
+	dialect     provider.TelemetryDialect
+	profDialect provider.InstanceProfilingDialect
+	querySpec   telemetryQuerySpecFunc
+	groups      []telemetryKeyGroup
+}
+
+type deviceInstanceBindings struct {
+	byDevice      map[resourceview.DeviceIdentity][]uint32
+	incomplete    map[resourceview.DeviceIdentity]bool
+	allIncomplete bool
+}
+
+func (b deviceInstanceBindings) forDevice(id resourceview.DeviceIdentity) ([]uint32, bool) {
+	if b.allIncomplete || b.incomplete[id] {
+		return nil, false
+	}
+	return b.byDevice[id], true
+}
+
+func planTelemetryBatches(devices []resourceview.Device, entries []telemetryPlanEntry, scope prom.Scope) []telemetryBatch {
 	var plan []telemetryBatch
-	for _, dialect := range dialects {
-		if dialect == nil {
+	for _, entry := range entries {
+		if entry.dialect == nil || entry.batchKey == nil || entry.querySpec == nil {
 			continue
 		}
-		providerName := dialect.Name()
+		providerName := entry.dialect.Name()
 		byKey := map[string][]resourceview.Device{}
 		for _, d := range devices {
 			id := d.Identity
 			if d.Kind != "physical" || id.NodeUID == "" || id.Node == "" || id.DeviceID == "" || id.Provider != providerName {
 				continue
 			}
-			key, ok := dialect.BatchKey(d)
+			key, ok := entry.batchKey(d)
 			if !ok {
 				continue
 			}
 			byKey[key] = append(byKey[key], d)
 		}
-		var keys []string
+		keys := make([]string, 0, len(byKey))
 		for key := range byKey {
 			keys = append(keys, key)
 		}
@@ -221,25 +245,70 @@ func telemetryPlan(devices []resourceview.Device, dialects []provider.TelemetryD
 		var groups []telemetryKeyGroup
 		for _, key := range keys {
 			candidate := append(groups, telemetryKeyGroup{key: key, devices: byKey[key]})
-			if len(groups) > 0 && (len(candidate) > telemetryIDsPerQuery || singleFamilyExceedsBudget(dialect, candidate, scope, telemetryMaxQueryBytes)) {
-				plan = append(plan, telemetryBatch{dialect: dialect, groups: groups})
+			if len(groups) > 0 && (len(candidate) > telemetryIDsPerQuery || singleFamilyExceedsBudget(entry.querySpec, candidate, scope, telemetryMaxQueryBytes)) {
+				plan = append(plan, telemetryBatch{
+					dialect:     entry.dialect,
+					profDialect: entry.profDialect,
+					querySpec:   entry.querySpec,
+					groups:      groups,
+				})
 				groups = []telemetryKeyGroup{{key: key, devices: byKey[key]}}
 				continue
 			}
 			groups = candidate
 		}
 		if len(groups) > 0 {
-			plan = append(plan, telemetryBatch{dialect: dialect, groups: groups})
+			plan = append(plan, telemetryBatch{
+				dialect:     entry.dialect,
+				profDialect: entry.profDialect,
+				querySpec:   entry.querySpec,
+				groups:      groups,
+			})
 		}
 	}
 	return plan
 }
 
-func singleFamilyExceedsBudget(dialect provider.TelemetryDialect, groups []telemetryKeyGroup, scope prom.Scope, maxBytes int) bool {
+func telemetryPlan(devices []resourceview.Device, dialects []provider.TelemetryDialect, scope prom.Scope) []telemetryBatch {
+	entries := make([]telemetryPlanEntry, 0, len(dialects))
+	for _, dialect := range dialects {
+		if dialect == nil {
+			continue
+		}
+		entries = append(entries, telemetryPlanEntry{
+			dialect:   dialect,
+			batchKey:  dialect.BatchKey,
+			querySpec: dialect.QuerySpec,
+		})
+	}
+	return planTelemetryBatches(devices, entries, scope)
+}
+
+func instanceProfilingPlan(devices []resourceview.Device, dialects []provider.TelemetryDialect, scope prom.Scope) []telemetryBatch {
+	entries := make([]telemetryPlanEntry, 0, len(dialects))
+	for _, dialect := range dialects {
+		if dialect == nil {
+			continue
+		}
+		profDialect, ok := dialect.(provider.InstanceProfilingDialect)
+		if !ok {
+			continue
+		}
+		entries = append(entries, telemetryPlanEntry{
+			dialect:     dialect,
+			profDialect: profDialect,
+			batchKey:    profDialect.InstanceBatchKey,
+			querySpec:   profDialect.InstanceQuerySpec,
+		})
+	}
+	return planTelemetryBatches(devices, entries, scope)
+}
+
+func singleFamilyExceedsBudget(querySpec telemetryQuerySpecFunc, groups []telemetryKeyGroup, scope prom.Scope, maxBytes int) bool {
 	if len(groups) <= 1 || maxBytes <= 0 {
 		return false
 	}
-	families, matchers, _ := buildBatchSpec(dialect, groups)
+	families, matchers := buildBatchQuerySpec(querySpec, groups)
 	for _, family := range families {
 		valClause, tsClause := familyQueryClauses(family, matchers)
 		if size, ok := renderedByteLen(prom.Or(valClause, tsClause), scope); ok && size > maxBytes {
@@ -249,20 +318,23 @@ func singleFamilyExceedsBudget(dialect provider.TelemetryDialect, groups []telem
 	return false
 }
 
-func buildBatchSpec(dialect provider.TelemetryDialect, groups []telemetryKeyGroup) (families []string, matchers []prom.Matcher, devices []resourceview.Device) {
+func buildBatchQuerySpec(querySpec telemetryQuerySpecFunc, groups []telemetryKeyGroup) (families []string, matchers []prom.Matcher) {
 	ids := make([]string, 0, len(groups))
 	for _, g := range groups {
 		ids = append(ids, regexp.QuoteMeta(g.key))
-		devices = append(devices, g.devices...)
 	}
-	rawFamilies, rawMatchers := dialect.QuerySpec(ids)
+	rawFamilies, rawMatchers := querySpec(ids)
 	families = slices.Clone(rawFamilies)
 	sort.Strings(families)
-	return families, rawMatchers, devices
+	return families, rawMatchers
 }
 
 func groupDevices(groups []telemetryKeyGroup) []resourceview.Device {
-	var devices []resourceview.Device
+	total := 0
+	for _, g := range groups {
+		total += len(g.devices)
+	}
+	devices := make([]resourceview.Device, 0, total)
 	for _, g := range groups {
 		devices = append(devices, g.devices...)
 	}
@@ -289,16 +361,108 @@ func queryChunk(
 	parent context.Context,
 	query queryAtFunc,
 	scope prom.Scope,
-	dialect provider.TelemetryDialect,
+	querySpec telemetryQuerySpecFunc,
 	groups []telemetryKeyGroup,
 	at time.Time,
 	timeout time.Duration,
-) (provider.TelemetryRawFamilies, []resourceview.Device, context.Context, error) {
-	families, matchers, devices := buildBatchSpec(dialect, groups)
+) (provider.TelemetryRawFamilies, context.Context, error) {
+	families, matchers := buildBatchQuerySpec(querySpec, groups)
 	chunkCtx, cancel := context.WithTimeout(parent, timeout)
 	raw, err := queryFamilies(chunkCtx, query, scope, families, matchers, at)
 	cancel()
-	return raw, devices, chunkCtx, err
+	return raw, chunkCtx, err
+}
+
+type telemetryChunkOutcome struct {
+	dialect     provider.TelemetryDialect
+	profDialect provider.InstanceProfilingDialect
+	devices     []resourceview.Device
+	byID        map[string]provider.TelemetryRawFamilies
+	err         error
+}
+
+func indexSamplesByDialect(dialect provider.TelemetryDialect, raw provider.TelemetryRawFamilies, instanceSet map[string]struct{}) map[string]provider.TelemetryRawFamilies {
+	byID := map[string]provider.TelemetryRawFamilies{}
+	for family, rows := range raw {
+		for _, sample := range rows {
+			if inst := sample.Labels["instance"]; inst != "" {
+				instanceSet[inst] = struct{}{}
+			}
+			key := dialect.SampleKey(sample.Labels)
+			if byID[key] == nil {
+				byID[key] = provider.TelemetryRawFamilies{}
+			}
+			byID[key][family] = append(byID[key][family], sample)
+		}
+	}
+	return byID
+}
+
+func (s *MetricsGenerator) executeTelemetryBatches(
+	ctx context.Context,
+	query queryAtFunc,
+	scope prom.Scope,
+	plan []telemetryBatch,
+	at time.Time,
+	chunkTimeout time.Duration,
+	circuitErr *error,
+	errs *[]error,
+	instanceSet map[string]struct{},
+	onOutcome func(telemetryChunkOutcome),
+) {
+	record := func(batch telemetryBatch, groups []telemetryKeyGroup, raw provider.TelemetryRawFamilies, batchErr error) {
+		devices := groupDevices(groups)
+		if batchErr != nil {
+			*errs = append(*errs, batchErr)
+			if errors.Is(batchErr, prom.ErrCircuitOpen) && *circuitErr == nil {
+				*circuitErr = batchErr
+			}
+			onOutcome(telemetryChunkOutcome{
+				dialect:     batch.dialect,
+				profDialect: batch.profDialect,
+				devices:     devices,
+				err:         batchErr,
+			})
+			return
+		}
+		onOutcome(telemetryChunkOutcome{
+			dialect:     batch.dialect,
+			profDialect: batch.profDialect,
+			devices:     devices,
+			byID:        indexSamplesByDialect(batch.dialect, raw, instanceSet),
+		})
+	}
+	for _, batch := range plan {
+		if *circuitErr != nil {
+			onOutcome(telemetryChunkOutcome{
+				dialect:     batch.dialect,
+				profDialect: batch.profDialect,
+				devices:     groupDevices(batch.groups),
+				err:         *circuitErr,
+			})
+			continue
+		}
+		raw, chunkCtx, batchErr := queryChunk(ctx, query, scope, batch.querySpec, batch.groups, at, chunkTimeout)
+		if reason, split := batchSplitReason(batch.groups, ctx, chunkCtx, batchErr); split {
+			s.splitCounts[reason].Add(1)
+			for start := 0; start < len(batch.groups); start += telemetryFallbackIDsPerQuery {
+				subgroups := batch.groups[start:min(start+telemetryFallbackIDsPerQuery, len(batch.groups))]
+				if *circuitErr != nil {
+					onOutcome(telemetryChunkOutcome{
+						dialect:     batch.dialect,
+						profDialect: batch.profDialect,
+						devices:     groupDevices(subgroups),
+						err:         *circuitErr,
+					})
+					continue
+				}
+				subRaw, _, subErr := queryChunk(ctx, query, scope, batch.querySpec, subgroups, at, chunkTimeout)
+				record(batch, subgroups, subRaw, subErr)
+			}
+			continue
+		}
+		record(batch, batch.groups, raw, batchErr)
+	}
 }
 
 const (
@@ -356,7 +520,9 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 		s.observationsMu.Lock()
 		s.resourceSnapshot = nil
 		s.observations = nil
+		s.lastDeviceTargets = nil
 		s.deviceExtras = nil
+		s.instanceProfiling = nil
 		s.observationsMu.Unlock()
 		return err
 	}
@@ -365,69 +531,55 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	at := s.clockNow().Truncate(time.Millisecond)
 	observations := resourceview.DeviceObservations{}
 	previous := s.publishedObservations()
+	previousTargets := s.publishedDeviceTargets()
 	born := map[types.UID]*time.Time{}
 	for _, node := range snapshot.Nodes {
 		born[node.UID] = node.CreatedAt
 	}
-	plan := telemetryPlan(snapshot.Devices, s.activeTelemetryDialects(), scope)
-	type executedChunk struct {
-		dialect provider.TelemetryDialect
-		devices []resourceview.Device
-		byID    map[string]provider.TelemetryRawFamilies
-		err     error
+	dialects := s.activeTelemetryDialects()
+	plan := telemetryPlan(snapshot.Devices, dialects, scope)
+	profPlan := instanceProfilingPlan(snapshot.Devices, dialects, scope)
+	var boundInfo deviceInstanceBindings
+	if len(profPlan) > 0 {
+		boundInfo = s.boundInstanceBindings(ctx, snapshot.Devices)
+	}
+	type executedProfDevice struct {
+		profDialect provider.InstanceProfilingDialect
+		samples     provider.TelemetryRawFamilies
+		err         error
 	}
 	var (
-		executed    []executedChunk
-		errs        []error
-		circuitErr  error
-		instanceSet = map[string]struct{}{}
+		executed     []telemetryChunkOutcome
+		executedProf = map[resourceview.DeviceIdentity]executedProfDevice{}
+		errs         []error
+		circuitErr   error
+		instanceSet  = map[string]struct{}{}
 	)
 	chunkTimeout := s.telemetryChunkTimeout()
-	recordChunk := func(dialect provider.TelemetryDialect, devices []resourceview.Device, raw provider.TelemetryRawFamilies, batchErr error) {
-		if batchErr != nil {
-			errs = append(errs, batchErr)
-			if errors.Is(batchErr, prom.ErrCircuitOpen) && circuitErr == nil {
-				circuitErr = batchErr
+	s.executeTelemetryBatches(ctx, query, scope, plan, at, chunkTimeout, &circuitErr, &errs, instanceSet, func(outcome telemetryChunkOutcome) {
+		executed = append(executed, outcome)
+	})
+	s.executeTelemetryBatches(ctx, query, scope, profPlan, at, chunkTimeout, &circuitErr, &errs, instanceSet, func(outcome telemetryChunkOutcome) {
+		if outcome.err != nil {
+			for _, device := range outcome.devices {
+				executedProf[device.Identity] = executedProfDevice{profDialect: outcome.profDialect, err: outcome.err}
 			}
-			executed = append(executed, executedChunk{dialect: dialect, devices: devices, err: batchErr})
 			return
 		}
-		// Index by the exporter's entity before resolving per-field aliases.
-		byID := map[string]provider.TelemetryRawFamilies{}
-		for family, rows := range raw {
-			for _, sample := range rows {
-				if inst := sample.Labels["instance"]; inst != "" {
-					instanceSet[inst] = struct{}{}
-				}
-				key := dialect.SampleKey(sample.Labels)
-				if byID[key] == nil {
-					byID[key] = provider.TelemetryRawFamilies{}
-				}
-				byID[key][family] = append(byID[key][family], sample)
-			}
+		for _, device := range outcome.devices {
+			key := outcome.dialect.DeviceKey(device)
+			executedProf[device.Identity] = executedProfDevice{profDialect: outcome.profDialect, samples: outcome.byID[key]}
 		}
-		executed = append(executed, executedChunk{dialect: dialect, devices: devices, byID: byID})
-	}
-	for _, batch := range plan {
-		if circuitErr != nil {
-			executed = append(executed, executedChunk{dialect: batch.dialect, devices: groupDevices(batch.groups), err: circuitErr})
+	})
+	for _, chunk := range executed {
+		if chunk.err != nil {
 			continue
 		}
-		raw, devices, chunkCtx, batchErr := queryChunk(ctx, query, scope, batch.dialect, batch.groups, at, chunkTimeout)
-		if reason, split := batchSplitReason(batch.groups, ctx, chunkCtx, batchErr); split {
-			s.splitCounts[reason].Add(1)
-			for start := 0; start < len(batch.groups); start += telemetryFallbackIDsPerQuery {
-				subgroups := batch.groups[start:min(start+telemetryFallbackIDsPerQuery, len(batch.groups))]
-				if circuitErr != nil {
-					executed = append(executed, executedChunk{dialect: batch.dialect, devices: groupDevices(subgroups), err: circuitErr})
-					continue
-				}
-				subRaw, subDevices, _, subErr := queryChunk(ctx, query, scope, batch.dialect, subgroups, at, chunkTimeout)
-				recordChunk(batch.dialect, subDevices, subRaw, subErr)
+		for _, device := range chunk.devices {
+			if prevTarget, ok := previousTargets[device.Identity]; ok && prevTarget.Instance != "" {
+				instanceSet[prevTarget.Instance] = struct{}{}
 			}
-			continue
 		}
-		recordChunk(batch.dialect, devices, raw, batchErr)
 	}
 	instances := make([]string, 0, len(instanceSet))
 	for inst := range instanceSet {
@@ -462,6 +614,8 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 		}
 	}
 	deviceExtras := map[resourceview.DeviceIdentity]deviceTelemetryExtras{}
+	nextTargets := map[resourceview.DeviceIdentity]provider.TelemetryTarget{}
+	nextInstanceProfiling := map[resourceview.DeviceIdentity]provider.DeviceInstanceProfiling{}
 	for _, chunk := range executed {
 		source := chunk.dialect.SourceName()
 		memoryScale := chunk.dialect.MemoryScale()
@@ -480,6 +634,40 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 				r = provider.FailedPhysicalReadings(instErr)
 			} else {
 				r = chunk.dialect.ReadDevice(device, chunk.byID[key], at, born[id.NodeUID], targets)
+			}
+			if profExec, hasProf := executedProf[id]; hasProf && profExec.err == nil && sampleInstanceError(profExec.samples, failedInstances) == nil {
+				boundIDs, boundComplete := boundInfo.forDevice(id)
+				prof := profExec.profDialect.ReadInstanceProfiling(device, profExec.samples, at, born[id.NodeUID], targets, boundIDs, boundComplete)
+				if len(prof.Instances) > 0 || len(prof.AmbiguousInstances) > 0 {
+					nextInstanceProfiling[id] = prof
+				}
+				if chunk.err == nil && failErr == nil && r.Util.Err != nil {
+					if prof.DeviceUtil.Err == nil {
+						r.Util = prof.DeviceUtil
+					} else if errors.Is(r.Util.Err, provider.ErrTelemetryMissing) && !errors.Is(prof.DeviceUtil.Err, provider.ErrTelemetryMissing) {
+						r.Util = prof.DeviceUtil
+					}
+				}
+			}
+			if src, ok := verifiedReadingsTarget(r); ok {
+				nextTargets[id] = src
+			} else if prevTarget, hadPrev := previousTargets[id]; hadPrev {
+				if chunk.err != nil {
+					nextTargets[id] = prevTarget
+				} else if instErr, failed := failedInstances[prevTarget.Instance]; failed {
+					if len(chunk.byID[key]) == 0 {
+						failErr = instErr
+						r = provider.FailedPhysicalReadings(instErr)
+					}
+					nextTargets[id] = prevTarget
+				} else if ev, ok := targets[prevTarget]; ok && !ev.Ambiguous &&
+					(errors.Is(ev.Unavailable, provider.ErrTelemetryTargetDown) || errors.Is(ev.Unavailable, provider.ErrTelemetryStale)) &&
+					targetMatchesNode(ev.TargetLabels, id.Node) {
+					nextTargets[id] = prevTarget
+					if len(chunk.byID[key]) == 0 {
+						applyTargetUnavailable(&r, ev.Unavailable)
+					}
+				}
 			}
 			old := previous[id]
 			obs := resourceview.DeviceObservation{
@@ -528,9 +716,62 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	s.observationsMu.Lock()
 	s.resourceSnapshot = &snapshot
 	s.observations = observations
+	s.lastDeviceTargets = nextTargets
 	s.deviceExtras = deviceExtras
+	s.instanceProfiling = nextInstanceProfiling
 	s.observationsMu.Unlock()
 	return errors.Join(errs...)
+}
+
+func verifiedReadingsTarget(r provider.PhysicalReadings) (provider.TelemetryTarget, bool) {
+	var (
+		found  bool
+		target provider.TelemetryTarget
+	)
+	for _, reading := range []provider.TelemetryReading{
+		r.Util, r.Used, r.Total, r.Temperature, r.MemoryTemperature,
+		r.Power, r.FanSpeedPercent, r.LastErrorCode, r.Health,
+	} {
+		if reading.Err != nil || reading.Selection.SampleAt.IsZero() {
+			continue
+		}
+		src := reading.Selection.Source
+		if src.Job == "" || src.Instance == "" {
+			continue
+		}
+		if found && src != target {
+			return provider.TelemetryTarget{}, false
+		}
+		target = src
+		found = true
+	}
+	return target, found
+}
+
+func targetMatchesNode(targetLabels map[string]string, node string) bool {
+	for _, key := range []string{"Hostname", "hostname", "node"} {
+		if value := targetLabels[key]; value != "" && value != node {
+			return false
+		}
+	}
+	return true
+}
+
+func applyTargetUnavailable(r *provider.PhysicalReadings, err error) {
+	for _, reading := range []*provider.TelemetryReading{&r.Util, &r.Used, &r.Total} {
+		if errors.Is(reading.Err, provider.ErrTelemetryMissing) {
+			reading.Err = err
+		}
+	}
+	for _, reading := range []*provider.TelemetryReading{&r.Temperature, &r.Power, &r.Health} {
+		if reading.Provided() && errors.Is(reading.Err, provider.ErrTelemetryMissing) {
+			reading.Err = err
+		}
+	}
+}
+
+func (s *MetricsGenerator) boundInstanceBindings(context.Context, []resourceview.Device) deviceInstanceBindings {
+	return deviceInstanceBindings{}
 }
 
 func instanceMatchers(instances []string) []prom.Matcher {

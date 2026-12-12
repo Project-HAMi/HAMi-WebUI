@@ -26,6 +26,18 @@ func (s *MetricsGenerator) publishedObservations() resourceview.DeviceObservatio
 	return s.observations
 }
 
+func (s *MetricsGenerator) publishedDeviceTargets() map[resourceview.DeviceIdentity]provider.TelemetryTarget {
+	s.observationsMu.RLock()
+	defer s.observationsMu.RUnlock()
+	return s.lastDeviceTargets
+}
+
+func (s *MetricsGenerator) publishedInstanceProfiling() map[resourceview.DeviceIdentity]provider.DeviceInstanceProfiling {
+	s.observationsMu.RLock()
+	defer s.observationsMu.RUnlock()
+	return s.instanceProfiling
+}
+
 func (s *MetricsGenerator) snapshotObservations() (resourceview.DeviceObservations, resourceview.DeviceObservations) {
 	s.observationsMu.RLock()
 	defer s.observationsMu.RUnlock()
@@ -136,6 +148,9 @@ func unknownObservation(unit, source, reason string) resourceview.Quantity {
 }
 
 func observationQuantity(reading provider.TelemetryReading, scale float64, unit, source string, previous resourceview.Quantity, now time.Time) resourceview.Quantity {
+	if reading.Selection.SourceOverride != "" {
+		source = reading.Selection.SourceOverride
+	}
 	if reading.Err != nil {
 		if errors.Is(reading.Err, errTelemetryQuery) && previous.Value != nil && previous.State != nil && previous.State.ObservedAt != nil {
 			at := previous.State.ObservedAt.AsTime()

@@ -131,7 +131,9 @@ type MetricsGenerator struct {
 	lastHeaderFP             string
 	resourceSnapshot         *resourceview.Snapshot
 	observations             resourceview.DeviceObservations
+	lastDeviceTargets        map[resourceview.DeviceIdentity]provider.TelemetryTarget
 	deviceExtras             map[resourceview.DeviceIdentity]deviceTelemetryExtras
+	instanceProfiling        map[resourceview.DeviceIdentity]provider.DeviceInstanceProfiling
 	supplementalObservations resourceview.DeviceObservations
 }
 
@@ -424,7 +426,9 @@ func (s *MetricsGenerator) pinCycleHeaders(ctx context.Context) (context.Context
 	routeChanged := s.hasHeaderFP && s.lastHeaderFP != fp
 	if routeChanged {
 		s.observations = nil
+		s.lastDeviceTargets = nil
 		s.deviceExtras = nil
+		s.instanceProfiling = nil
 		s.supplementalObservations = nil
 	}
 	s.hasHeaderFP = true
