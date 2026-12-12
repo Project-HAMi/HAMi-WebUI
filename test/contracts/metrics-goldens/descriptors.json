@@ -366,6 +366,21 @@
     ]
   },
   {
+    "name": "hami_webui_device_compute_slices_capacity",
+    "type": "gauge",
+    "labels": [
+      "device_id",
+      "device_kind",
+      "device_uuid",
+      "model",
+      "node",
+      "node_uid",
+      "parent_device_id",
+      "provider",
+      "vendor"
+    ]
+  },
+  {
     "name": "hami_webui_device_compute_unknown_occupancies",
     "type": "gauge",
     "labels": [

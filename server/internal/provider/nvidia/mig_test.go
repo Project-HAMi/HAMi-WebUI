@@ -6,7 +6,11 @@ import (
 
 	"github.com/go-kratos/kratos/v2/log"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"vgpu/internal/devicecatalog"
+	"vgpu/internal/provider"
 )
 
 const reservedGPUM = `[{"containerIndex":1,"deviceIndex":0,"gpuUUID":"GPU-M","profile":"3g.40gb","placement":{"start":4,"size":4},
@@ -131,5 +135,202 @@ func TestRegistrationKeepsGPUsWhoseProfilesDoNotDecode(t *testing.T) {
 	}
 	if RegisteredModes(nil, logger) != nil || RegisteredModes(&corev1.Node{}, logger) != nil {
 		t.Fatal("an unread registration produced modes")
+	}
+}
+
+func TestAlignPodAllocationRemapsCompactMigReservations(t *testing.T) {
+	cat := &devicecatalog.Snapshot{
+		State: devicecatalog.StateLoaded,
+		ResourceNames: map[string]devicecatalog.DeviceResourceNames{
+			NvidiaGPUDevice: {Count: "nvidia.com/gpu"},
+		},
+	}
+	gpuReq := corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+	}
+	registered := map[string]string{"GPU-M": ModeMig, "GPU-N": ModeMig}
+
+	// 1. Compact v2.10 allocation with CPU-only init at slot 0 and MIG worker at slot 1.
+	compactMig := `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-M","profile":"3g.40gb","placement":{"start":4,"size":4}}]`
+	origAnnotations := map[string]string{
+		SupportDevicesAnnos:      "GPU-M,NVIDIA,40192,43:;",
+		MigAllocationsAnnotation: compactMig,
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mig-pod", Annotations: origAnnotations},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "cpu-init"}},
+			Containers:     []corev1.Container{{Name: "mig-worker", Resources: gpuReq}},
+		},
+	}
+	aligned := AlignPodAllocation(pod, cat)
+	if aligned.Annotations[SupportDevicesAnnos] != ";GPU-M,NVIDIA,40192,43:;" {
+		t.Fatalf("aligned devices = %q, want empty slot 0 + slot 1", aligned.Annotations[SupportDevicesAnnos])
+	}
+	if got := ReadAllocations(aligned, registered).Device(1, 0, "GPU-M"); got.Mode != ModeMig || got.Profile != "3g.40gb" || got.Start != 4 || got.Size != 4 {
+		t.Fatalf("aligned MIG lookup at slot 1 = %+v, want 3g.40gb [4,4]", got)
+	}
+	// Original informer Pod must stay untouched.
+	if pod.Annotations[MigAllocationsAnnotation] != compactMig {
+		t.Fatalf("input pod annotations mutated: %q", pod.Annotations[MigAllocationsAnnotation])
+	}
+
+	// 2. Multiple GPU containers separated by CPU-only slots remap 0->1 and 1->3 cleanly.
+	multiPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "multi-mig",
+			Annotations: map[string]string{
+				SupportDevicesAnnos: "GPU-M,NVIDIA,10240,15:;GPU-N,NVIDIA,20480,29:;",
+				MigAllocationsAnnotation: `[
+					{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-M","profile":"1g.10gb","placement":{"start":0,"size":1}},
+					{"containerIndex":1,"deviceIndex":0,"gpuUUID":"GPU-N","profile":"2g.20gb","placement":{"start":2,"size":2}}
+				]`,
+			},
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "cpu-init"}},
+			Containers: []corev1.Container{
+				{Name: "mig-a", Resources: gpuReq},
+				{Name: "cpu-sidecar"},
+				{Name: "mig-b", Resources: gpuReq},
+			},
+		},
+	}
+	alignedMulti := AlignPodAllocation(multiPod, cat)
+	allocMulti := ReadAllocations(alignedMulti, registered)
+	if got := allocMulti.Device(1, 0, "GPU-M"); got.Mode != ModeMig || got.Profile != "1g.10gb" || got.Start != 0 {
+		t.Fatalf("slot 1 = %+v", got)
+	}
+	if got := allocMulti.Device(3, 0, "GPU-N"); got.Mode != ModeMig || got.Profile != "2g.20gb" || got.Start != 2 {
+		t.Fatalf("slot 3 = %+v", got)
+	}
+
+	// 3. Full-slot vgpu-devices-allocated is never double-shifted.
+	fullSlot := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "full-slot",
+			Annotations: map[string]string{
+				SupportDevicesAnnos:      ";GPU-M,NVIDIA,40192,43:;",
+				MigAllocationsAnnotation: reservedGPUM,
+			},
+		},
+		Spec: pod.Spec,
+	}
+	if got := AlignPodAllocation(fullSlot, cat); got.Annotations[MigAllocationsAnnotation] != reservedGPUM {
+		t.Fatalf("full-slot MIG annotation was modified: %q", got.Annotations[MigAllocationsAnnotation])
+	}
+
+	// 4. Compact devices with already spec-indexed MIG containerIndex (out of compact range) must not double-shift.
+	alreadySpecMig := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "already-spec",
+			Annotations: map[string]string{
+				SupportDevicesAnnos:      "GPU-M,NVIDIA,40192,43:;",
+				MigAllocationsAnnotation: reservedGPUM, // containerIndex=1 while len(slots)==1
+			},
+		},
+		Spec: pod.Spec,
+	}
+	if got := AlignPodAllocation(alreadySpecMig, cat); got.Annotations[MigAllocationsAnnotation] != reservedGPUM {
+		t.Fatalf("already spec-indexed MIG annotation was shifted: %q", got.Annotations[MigAllocationsAnnotation])
+	}
+
+	// 5. Corrupt MIG JSON stays untouched so ReadAllocations reports ReasonMigReservationInvalid.
+	corruptMig := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "corrupt-mig",
+			Annotations: map[string]string{
+				SupportDevicesAnnos:      "GPU-M,NVIDIA,40192,43:;",
+				MigAllocationsAnnotation: `[{"containerIndex":"bad"}]`,
+			},
+		},
+		Spec: pod.Spec,
+	}
+	alignedCorrupt := AlignPodAllocation(corruptMig, cat)
+	if got := ReadAllocations(alignedCorrupt, registered).Device(1, 0, "GPU-M"); got.Reason != ReasonMigReservationInvalid {
+		t.Fatalf("corrupt MIG device = %+v, want %q", got, ReasonMigReservationInvalid)
+	}
+}
+
+func TestExtractMigComputeSliceFractionsAndMissingReservationGuard(t *testing.T) {
+	regJSON := `[{"id":"GPU-0","count":7,"devmem":40960,"devcore":100,"type":"NVIDIA A100-SXM4-40GB","mode":"mig","health":true,"migProfiles":[{"name":"1g.5gb","memoryMB":4864,"core":15,"sliceCount":1,"placements":[{"start":0,"size":1},{"start":1,"size":1},{"start":2,"size":1},{"start":3,"size":1},{"start":4,"size":1},{"start":5,"size":1},{"start":6,"size":1}]},{"name":"3g.20gb","memoryMB":20096,"core":43,"sliceCount":3,"placements":[{"start":0,"size":4},{"start":4,"size":4}]},{"name":"7g.40gb","memoryMB":40320,"core":100,"sliceCount":7,"placements":[{"start":0,"size":8}]}]}]`
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-a100",
+			UID:  "node-uid-1",
+			Annotations: map[string]string{
+				RegisterAnnos: regJSON,
+			},
+		},
+	}
+
+	// 1. Verified MIG card exposes exact 1/1 compute capacity and ComputeSlicesTotal=7.
+	inv := NewInventoryDialect().ExtractNode(node, nil, true, nil, metav1.Now().Time)
+	if len(inv.Devices) != 1 || inv.Devices[0].ComputeSlicesTotal != 7 {
+		t.Fatalf("ExtractNode MIG device = %+v, want ComputeSlicesTotal=7", inv.Devices)
+	}
+	if capRat, ok := inv.Devices[0].ComputeCapacityShare.Rat(); !ok || capRat.String() != "1/1" {
+		t.Fatalf("ComputeCapacityShare = (%v, %v), want 1/1", capRat, ok)
+	}
+
+	// 2. Valid MIG reservation produces exact rational 300/7 percent (3/7 share) and non-zero PlacementMask.
+	validPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "mig-3g-a", UID: "pod-1", Namespace: "e2e",
+			Annotations: map[string]string{
+				"hami.io/vgpu-node":      "node-a100",
+				SupportDevicesAnnos:      "GPU-0,NVIDIA,20096,43:;",
+				MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-0","profile":"3g.20gb","placement":{"start":4,"size":4}}]`,
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-a100", Containers: []corev1.Container{{Name: "worker"}}},
+	}
+	res := NewAllocationDialect().ExtractPodAllocations(provider.PodAllocationContext{
+		Pod: validPod, Node: node, ContainerNames: []string{"worker"},
+	})
+	rec := res.Allocations[0].Records[0]
+	if r, ok := rec.Quantities["compute"].Rat(); !ok || r.RatString() != "300/7" {
+		t.Fatalf("valid MIG compute = (%v, %v), want 300/7", r, ok)
+	}
+	if rec.PlacementMask != 0b11110000 {
+		t.Fatalf("valid MIG PlacementMask = %b, want 11110000", rec.PlacementMask)
+	}
+
+	// 3. Missing MIG reservation on a MIG-registered card must NEVER leak rounded 15%.
+	missingMigPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "mig-missing", UID: "pod-2", Namespace: "e2e",
+			Annotations: map[string]string{
+				"hami.io/vgpu-node": "node-a100",
+				SupportDevicesAnnos: "GPU-0,NVIDIA,4864,15:;",
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-a100", Containers: []corev1.Container{{Name: "worker"}}},
+	}
+	missingRes := NewAllocationDialect().ExtractPodAllocations(provider.PodAllocationContext{
+		Pod: missingMigPod, Node: node, ContainerNames: []string{"worker"},
+	})
+	missingRec := missingRes.Allocations[0].Records[0]
+	if _, ok := missingRec.Quantities["compute"].Rat(); ok {
+		t.Fatalf("missing MIG reservation leaked rounded compute %+v", missingRec.Quantities["compute"])
+	}
+
+	// 4. Mismatched parent UUID in MIG reservation must ALSO clear rounded 15%.
+	wrongUUIDPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "mig-wrong-uuid", UID: "pod-3", Namespace: "e2e",
+			Annotations: map[string]string{
+				"hami.io/vgpu-node":      "node-a100",
+				SupportDevicesAnnos:      "GPU-0,NVIDIA,4864,15:;",
+				MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-OTHER","profile":"1g.5gb","placement":{"start":0,"size":1}}]`,
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-a100", Containers: []corev1.Container{{Name: "worker"}}},
+	}
+	wrongRes := NewAllocationDialect().ExtractPodAllocations(provider.PodAllocationContext{
+		Pod: wrongUUIDPod, Node: node, ContainerNames: []string{"worker"},
+	})
+	if _, ok := wrongRes.Allocations[0].Records[0].Quantities["compute"].Rat(); ok {
+		t.Fatalf("mismatched MIG parent UUID leaked rounded compute %+v", wrongRes.Allocations[0].Records[0].Quantities["compute"])
 	}
 }

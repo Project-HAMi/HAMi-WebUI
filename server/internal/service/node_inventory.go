@@ -146,7 +146,9 @@ func observeNodeAllocation(n *inventoryNode, group resourceview.PhysicalGroup) s
 	}
 	used, covered := group.Occupancy()
 	n.allocations.slots.add(device.SlotsCapacity, used.Slots, covered)
-	n.allocations.compute.add(device.ComputeCapacityShare, used.Compute, covered)
+	if device.Mode != "mig" || device.States["mode"].GetState() != resourceview.Known || device.ComputeSlicesTotal > 0 {
+		n.allocations.compute.add(device.ComputeCapacityShare, used.Compute, covered)
+	}
 	n.allocations.memory.add(device.MemoryCapacityBytes, used.Memory, covered)
 	return model
 }

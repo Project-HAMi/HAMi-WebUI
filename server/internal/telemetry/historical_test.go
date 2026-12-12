@@ -329,6 +329,9 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	if len(seenQueries) != 4 || !strings.Contains(seenQueries[2], "(100) * (avg(") || strings.Contains(seenQueries[2], "sum_over_time") {
 		t.Fatalf("cluster compute_utilization_percent must evaluate 100 * avg(...) at outer step: %v", seenQueries)
 	}
+	if !strings.Contains(seenQueries[0], `mode!="mig"`) {
+		t.Fatalf("cluster compute_allocation_percent must exclude MIG devices: %s", seenQueries[0])
+	}
 	for i, q := range seenQueries {
 		if strings.Contains(q, "min by") {
 			t.Fatalf("cluster query[%d] still uses min==max instead of producer uniqueness: %s", i, q)

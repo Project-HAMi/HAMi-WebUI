@@ -562,7 +562,7 @@ func TestSplitModeIsReportedForBothVendors(t *testing.T) {
 		Spec: corev1.PodSpec{NodeName: "node-1", InitContainers: []corev1.Container{{Name: "prepare"}}, Containers: []corev1.Container{{Name: "worker"}}},
 	}
 	modes := map[string]string{"GPU-0": nvidia.ModeHamiCore, "GPU-1": nvidia.ModeMig}
-	devices := bizPodDevices(nvidia.ReadAllocations(pod, modes), mustDecodePodDevices(t, pod))
+	devices := bizPodDevices(nvidia.ReadAllocations(pod, modes), nil, mustDecodePodDevices(t, pod))
 	slots := devices[biz.NvidiaGPUDevice]
 	if len(slots) != 2 {
 		t.Fatalf("slots = %v", slots)
@@ -585,7 +585,7 @@ func TestMigReservationsStayOnNVIDIAGPUs(t *testing.T) {
 		}},
 		Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "worker"}}},
 	}
-	devices := bizPodDevices(nvidia.ReadAllocations(pod, map[string]string{"GPU-1": nvidia.ModeMig}), mustDecodePodDevices(t, pod))
+	devices := bizPodDevices(nvidia.ReadAllocations(pod, map[string]string{"GPU-1": nvidia.ModeMig}), nil, mustDecodePodDevices(t, pod))
 	// A UUID recorded before HAMi v2.10 names its GPU once the suffix is removed.
 	if got := devices[biz.NvidiaGPUDevice][0][0]; got.UUID != "GPU-1" || got.Shape != biz.SplitShapeMig || got.Template != "" {
 		t.Fatalf("NVIDIA device = %+v", got)
@@ -608,7 +608,7 @@ func TestLegacyAndCurrentMigAllocationsCountOnlyOnTheirParent(t *testing.T) {
 		}},
 		Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "a"}, {Name: "b"}}},
 	}
-	slots := bizPodDevices(nvidia.ReadAllocations(pod, map[string]string{parent: nvidia.ModeMig}), mustDecodePodDevices(t, pod))[biz.NvidiaGPUDevice]
+	slots := bizPodDevices(nvidia.ReadAllocations(pod, map[string]string{parent: nvidia.ModeMig}), nil, mustDecodePodDevices(t, pod))[biz.NvidiaGPUDevice]
 	containers := []*biz.Container{{ContainerDevices: slots[0]}, {ContainerDevices: slots[1]}}
 	if count, _, mem, _ := biz.ContainersStatisticsInfo(containers, parent); count != 2 || mem != 51200 {
 		t.Fatalf("parent: got %d allocations and %d MiB, want 2 and 51200", count, mem)
@@ -673,7 +673,7 @@ func TestNvidiaZeroCoreUnlimitedMarksCardCoreUnknownWhilePreservingContainerZero
 		}},
 		Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "worker"}}},
 	}
-	slots := bizPodDevices(nvidia.ReadAllocations(pod, map[string]string{"GPU-a": nvidia.ModeHamiCore}), mustDecodePodDevices(t, pod))[biz.NvidiaGPUDevice]
+	slots := bizPodDevices(nvidia.ReadAllocations(pod, map[string]string{"GPU-a": nvidia.ModeHamiCore}), nil, mustDecodePodDevices(t, pod))[biz.NvidiaGPUDevice]
 	dev := slots[0][0]
 	if dev.Usedcores != 0 || dev.CoreAllocationUnknown || dev.Shape != biz.SplitShapeSoft || !dev.ComputeUnlimited {
 		t.Fatalf("unexpected container device: %+v", dev)
@@ -687,7 +687,7 @@ func TestNvidiaZeroCoreUnlimitedMarksCardCoreUnknownWhilePreservingContainerZero
 	// Unread node registration with only a Pod vgpu-mode hint must not claim confirmed unlimited.
 	podWithHint := pod.DeepCopy()
 	podWithHint.Annotations[nvidia.VGPUModeAnnotation] = nvidia.ModeHamiCore
-	unconfirmed := bizPodDevices(nvidia.ReadAllocations(podWithHint, nil), mustDecodePodDevices(t, podWithHint))[biz.NvidiaGPUDevice][0][0]
+	unconfirmed := bizPodDevices(nvidia.ReadAllocations(podWithHint, nil), nil, mustDecodePodDevices(t, podWithHint))[biz.NvidiaGPUDevice][0][0]
 	if unconfirmed.ComputeUnlimited {
 		t.Fatalf("expected unread registration to keep ComputeUnlimited=false, got %+v", unconfirmed)
 	}

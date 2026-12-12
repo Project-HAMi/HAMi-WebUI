@@ -1,6 +1,7 @@
 package nvidia
 
 import (
+	"math/big"
 	"strings"
 	"time"
 
@@ -56,7 +57,22 @@ func (inventoryDialect) ExtractNode(node *corev1.Node, catalog *devicecatalog.Sn
 				dev.States["mode"] = provider.UnknownState("node_registration", "device", "unverified")
 				dev.States["mode"].Params = map[string]string{"raw": reg.RawMode}
 			}
-			provider.SetPercentCompute(&dev, reg)
+			// MIG devices reserve discrete hardware slices; expose whole-card compute
+			// capacity only when registered migProfiles corroborate the exact slice denominator D.
+			if dev.Mode == ModeMig {
+				if spec, ok := VerifiedMigComputeSlices(reg.Device.MigProfiles, reg.Device.Count); ok {
+					dev.ComputeCapacityShare = resourceview.NewRatQuantity(
+						big.NewRat(1, 1),
+						"share",
+						provider.KnownState("node_registration", "device"),
+					)
+					dev.ComputeSlicesTotal = spec.TotalSlices
+				} else {
+					dev.ComputeCapacityShare = provider.UnknownQuantity("share", "node_registration", "device", "mig_mode")
+				}
+			} else {
+				provider.SetPercentCompute(&dev, reg)
+			}
 			return dev
 		},
 	)

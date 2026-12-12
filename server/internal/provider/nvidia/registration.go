@@ -54,24 +54,43 @@ func registeredDevices(encoded string, logger *log.Helper) ([]*util.DeviceInfo, 
 	return devices, nil
 }
 
-// RegisteredModes maps each GPU on the node to the mode its plugin registered.
-// It returns nil when the node or its registration cannot be read.
-func RegisteredModes(node *corev1.Node, logger *log.Helper) map[string]string {
+// RegisteredDeviceSpecs decodes a node's NVIDIA registration once and returns
+// both per-GPU operating modes and verified MIG compute slice geometry. A GPU
+// whose MIG profiles fail verification keeps its registered mode while being
+// omitted from migSpecs.
+func RegisteredDeviceSpecs(node *corev1.Node, logger *log.Helper) (map[string]string, map[string]MigComputeSpec) {
 	if node == nil {
-		return nil
+		return nil, nil
 	}
 	encoded, ok := node.Annotations[RegisterAnnos]
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	devices, err := registeredDevices(encoded, logger)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	modes := make(map[string]string, len(devices))
+	var specs map[string]MigComputeSpec
 	for _, device := range devices {
 		modes[device.ID] = device.Mode
+		if device.Mode != ModeMig {
+			continue
+		}
+		if spec, ok := VerifiedMigComputeSlices(device.MigProfiles, device.Count); ok {
+			if specs == nil {
+				specs = make(map[string]MigComputeSpec)
+			}
+			specs[device.ID] = spec
+		}
 	}
+	return modes, specs
+}
+
+// RegisteredModes maps each GPU on the node to the mode its plugin registered.
+// It returns nil when the node or its registration cannot be read.
+func RegisteredModes(node *corev1.Node, logger *log.Helper) map[string]string {
+	modes, _ := RegisteredDeviceSpecs(node, logger)
 	return modes
 }
 

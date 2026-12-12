@@ -91,6 +91,7 @@ func (inv overviewInventory) compactInventory() *pb.InventoryReply {
 type summaryAccumulator struct {
 	computeAllocatedRat, computeCapacityRat *big.Rat
 	computeAllocCount                       int
+	computeAllocMigExcluded                 int
 	memoryAllocatedSum, memoryCapacitySum   float64
 	memoryAllocCount                        int
 	utilSum                                 float64
@@ -104,27 +105,36 @@ func validFiniteNonNeg(v float64) bool {
 }
 
 func (a *summaryAccumulator) add(group resourceview.PhysicalGroup, sample resourceview.DeviceObservation, utilRatio *float64) {
-	if totals, valid := group.Occupancy(); valid && len(group.Members) == 1 {
+	if len(group.Members) == 1 {
 		member := group.Members[0]
-		if totals.Compute.Unknown == 0 {
-			allocRat := totals.Compute.RatValue()
-			if capRat, ok := member.ComputeCapacityShare.Rat(); ok && capRat.Sign() > 0 && allocRat.Sign() >= 0 {
-				if a.computeAllocatedRat == nil {
-					a.computeAllocatedRat = new(big.Rat)
-					a.computeCapacityRat = new(big.Rat)
+		isMIG := member.Mode == "mig" && member.States["mode"].GetState() == resourceview.Known
+		migComputeVerified := !isMIG || member.ComputeSlicesTotal > 0
+		countedCompute := false
+		if totals, valid := group.Occupancy(); valid {
+			if migComputeVerified && totals.Compute.Unknown == 0 {
+				allocRat := totals.Compute.RatValue()
+				if capRat, ok := member.ComputeCapacityShare.Rat(); ok && capRat.Sign() > 0 && allocRat.Sign() >= 0 {
+					if a.computeAllocatedRat == nil {
+						a.computeAllocatedRat = new(big.Rat)
+						a.computeCapacityRat = new(big.Rat)
+					}
+					a.computeAllocatedRat.Add(a.computeAllocatedRat, allocRat)
+					a.computeCapacityRat.Add(a.computeCapacityRat, capRat)
+					a.computeAllocCount++
+					countedCompute = true
 				}
-				a.computeAllocatedRat.Add(a.computeAllocatedRat, allocRat)
-				a.computeCapacityRat.Add(a.computeCapacityRat, capRat)
-				a.computeAllocCount++
+			}
+			if totals.Memory.Unknown == 0 {
+				alloc := totals.Memory.Sum.AsApproximateFloat64()
+				if capVal, ok := member.MemoryCapacityBytes.KnownValue(); ok && capVal > 0 && validFiniteNonNeg(alloc) {
+					a.memoryAllocatedSum += alloc
+					a.memoryCapacitySum += capVal
+					a.memoryAllocCount++
+				}
 			}
 		}
-		if totals.Memory.Unknown == 0 {
-			alloc := totals.Memory.Sum.AsApproximateFloat64()
-			if capVal, ok := member.MemoryCapacityBytes.KnownValue(); ok && capVal > 0 && validFiniteNonNeg(alloc) {
-				a.memoryAllocatedSum += alloc
-				a.memoryCapacitySum += capVal
-				a.memoryAllocCount++
-			}
+		if isMIG && !countedCompute {
+			a.computeAllocMigExcluded++
 		}
 	}
 	if utilRatio != nil && validFiniteNonNeg(*utilRatio) {
@@ -143,7 +153,7 @@ func (a *summaryAccumulator) add(group resourceview.PhysicalGroup, sample resour
 }
 
 func (a *summaryAccumulator) build() *pb.InventoryResourceSummary {
-	if a.computeAllocCount == 0 && a.memoryAllocCount == 0 && a.utilCount == 0 && a.memoryUsageCount == 0 {
+	if a.computeAllocCount == 0 && a.computeAllocMigExcluded == 0 && a.memoryAllocCount == 0 && a.utilCount == 0 && a.memoryUsageCount == 0 {
 		return nil
 	}
 	out := &pb.InventoryResourceSummary{}
@@ -152,6 +162,12 @@ func (a *summaryAccumulator) build() *pb.InventoryResourceSummary {
 		capVal, _ := a.computeCapacityRat.Float64()
 		out.ComputeAllocatedRatio = proto.Float64(allocVal)
 		out.ComputeCapacityRatio = proto.Float64(capVal)
+	}
+	if a.computeAllocCount > 0 || a.computeAllocMigExcluded > 0 {
+		out.ComputeAllocationDevices = proto.Int32(int32(a.computeAllocCount))
+	}
+	if a.computeAllocMigExcluded > 0 {
+		out.ComputeAllocationMigExcluded = proto.Int32(int32(a.computeAllocMigExcluded))
 	}
 	if a.memoryAllocCount > 0 {
 		out.MemoryAllocatedBytes = proto.Float64(a.memoryAllocatedSum)

@@ -309,11 +309,12 @@ func (r *podRepo) decodePodInfo(pod *corev1.Pod, node *corev1.Node, snapshot *de
 		allocationDecodeErrors.WithLabelValues(failure.DeviceType).Inc()
 		r.log.Warnf("cannot decode %s allocation of pod %s/%s: %v", failure.DeviceType, pod.Namespace, pod.Name, failure.Err)
 	}
-	gpus := nvidia.ReadAllocations(pod, nvidia.RegisteredModes(node, r.log))
+	modes, migSpecs := nvidia.RegisteredDeviceSpecs(node, r.log)
+	gpus := nvidia.ReadAllocations(pod, modes)
 	if err := gpus.Err(); err != nil {
 		r.log.Warnf("ignore MIG reservations of pod %s/%s: %v", pod.Namespace, pod.Name, err)
 	}
-	bizPodDev := bizPodDevices(gpus, podDev)
+	bizPodDev := bizPodDevices(gpus, migSpecs, podDev)
 	decoder := ascend.Decoder{Catalog: devicecatalog.Static{Current: snapshot}, Policy: r.ascend.Policy}
 	ascendDevices, err := decoder.Decode(pod, node)
 	if err != nil {
@@ -330,7 +331,7 @@ func (r *podRepo) decodePodInfo(pod *corev1.Pod, node *corev1.Node, snapshot *de
 }
 
 // Explicit conversion: copier silently drops devices once the structs differ.
-func bizPodDevices(gpus nvidia.Allocations, devices util.PodDevices) biz.PodDevices {
+func bizPodDevices(gpus nvidia.Allocations, migSpecs map[string]nvidia.MigComputeSpec, devices util.PodDevices) biz.PodDevices {
 	result := make(biz.PodDevices, len(devices))
 	for deviceType, slots := range devices {
 		converted := make(biz.PodSingleDevice, len(slots))
@@ -354,9 +355,37 @@ func bizPodDevices(gpus nvidia.Allocations, devices util.PodDevices) biz.PodDevi
 					allocated.ShapeReason = gpu.Reason
 					allocated.Template = gpu.Profile
 					allocated.MigPlacement = biz.MigPlacement{Start: gpu.Start, Size: gpu.Size}
-					allocated.ComputeUnlimited = gpu.Mode == nvidia.ModeHamiCore &&
-						gpus.RegisteredMode(device.UUID) == nvidia.ModeHamiCore &&
-						device.Usedcores == 0
+					_, legacyMIG := nvidia.LegacyMigUUID(device.UUID)
+					isMigContext := gpu.Mode == nvidia.ModeMig ||
+						gpus.RegisteredMode(gpu.UUID) == nvidia.ModeMig ||
+						gpus.RegisteredMode(device.UUID) == nvidia.ModeMig ||
+						legacyMIG
+					if isMigContext {
+						// Clear raw rounded MIG core percentage first so 15%/29%/43%
+						// never leaks when a MIG reservation or profile spec is unverified.
+						allocated.Usedcores = 0
+						allocated.UsedCoresRat = nil
+						allocated.CoreAllocationUnknown = true
+						allocated.CoreReason = "mig_mode"
+						if !legacyMIG && gpu.Mode == nvidia.ModeMig && gpu.Reason == "" && gpu.Profile != "" && gpu.Size > 0 &&
+							gpus.RegisteredMode(gpu.UUID) == nvidia.ModeMig {
+							if spec, hasSpec := migSpecs[gpu.UUID]; hasSpec {
+								if n, ok := spec.SliceCount(gpu.Profile); ok && spec.HasPlacement(gpu.Profile, gpu.Start, gpu.Size) {
+									rat := big.NewRat(100*int64(n), int64(spec.TotalSlices))
+									allocated.MigComputeSlices = n
+									allocated.MigTotalComputeSlices = spec.TotalSlices
+									allocated.UsedCoresRat = rat
+									allocated.Usedcores = biz.RoundRatHalfUpInt32(rat)
+									allocated.CoreAllocationUnknown = false
+									allocated.CoreReason = ""
+								}
+							}
+						}
+					} else {
+						allocated.ComputeUnlimited = gpu.Mode == nvidia.ModeHamiCore &&
+							gpus.RegisteredMode(device.UUID) == nvidia.ModeHamiCore &&
+							device.Usedcores == 0
+					}
 				} else if deviceType == util.MetaxGPUDevice {
 					// Native MetaX allocates whole cards and writes a hardcoded 65536 MiB placeholder;
 					// isolate that placeholder so workloads never report fabricated VRAM reservations.
@@ -758,7 +787,7 @@ func (r *podRepo) NodeHolders(_ context.Context, name, uid string) (biz.NodeHold
 		return biz.NodeHolders{}, err
 	}
 	result := biz.NodeHolders{Reservations: make(map[string]biz.DeviceReservation), UncertainDeviceIDs: make(map[string]bool)}
-	coreRats := make(map[string]*big.Rat)
+	usedMasks := make(map[string]uint32)
 	snapshot := r.ascend.Snapshot()
 	revision := factInputRevision(snapshot, node)
 	for _, obj := range pods {
@@ -800,7 +829,7 @@ func (r *podRepo) NodeHolders(_ context.Context, name, uid string) (biz.NodeHold
 		}
 		result.UnreadableAllocations = append(result.UnreadableAllocations, allocation.Unreadable...)
 		initDevices := activeInitDevices(current.Spec.InitContainers, pod.Devices, allocation.InitReleased)
-		countedPeaks := addInitReservationsExact(&result, coreRats, initDevices, allocation, name, uid)
+		countedPeaks := addInitReservationsWithMasks(&result, usedMasks, initDevices, allocation, name, uid)
 		for _, container := range pod.Ctrs {
 			if string(allocation.UID) != uid || (container.NodeName != "" && container.NodeName != name) {
 				for _, device := range container.ContainerDevices {
@@ -822,20 +851,30 @@ func (r *podRepo) NodeHolders(_ context.Context, name, uid string) (biz.NodeHold
 				if d.CoreAllocationUnknown || d.ComputeUnlimited {
 					total.CoreUnknown = true
 					total.CoreUnknownCount++
+				} else {
+					if total.CoreRat == nil {
+						total.CoreRat = new(big.Rat)
+					}
+					total.CoreRat.Add(total.CoreRat, biz.ExactDeviceCoreRat(d))
+				}
+				if d.Shape == biz.SplitShapeMig {
+					if mask, ok := biz.MigPlacementMask(d.MigPlacement.Start, d.MigPlacement.Size); ok {
+						if usedMasks[d.UUID]&mask != 0 {
+							total.MigPlacementConflict = true
+							total.CoreUnknown = true
+						}
+						usedMasks[d.UUID] |= mask
+					}
 				}
 				result.Reservations[d.UUID] = total
-				rat := coreRats[d.UUID]
-				if rat == nil {
-					rat = new(big.Rat)
-					coreRats[d.UUID] = rat
-				}
-				rat.Add(rat, biz.ExactDeviceCoreRat(d))
 			}
 		}
 	}
-	for id, rat := range coreRats {
-		total := result.Reservations[id]
-		total.Cores = biz.RoundRatHalfUpInt32(rat)
+	for id, total := range result.Reservations {
+		if total.CoreRat == nil {
+			total.CoreRat = new(big.Rat)
+		}
+		total.Cores = biz.RoundRatHalfUpInt32(total.CoreRat)
 		result.Reservations[id] = total
 	}
 	return result, nil
@@ -862,17 +901,20 @@ func activeInitDevices(init []corev1.Container, devices biz.PodDevices, released
 }
 
 func addInitReservations(h *biz.NodeHolders, ids map[string]bool, allocation podfacts.NodeAllocation, name, uid string) map[string]bool {
-	coreRats := make(map[string]*big.Rat, len(ids))
-	counted := addInitReservationsExact(h, coreRats, ids, allocation, name, uid)
-	for id, rat := range coreRats {
+	usedMasks := make(map[string]uint32, len(ids))
+	counted := addInitReservationsWithMasks(h, usedMasks, ids, allocation, name, uid)
+	for id := range counted {
 		total := h.Reservations[id]
-		total.Cores += biz.RoundRatHalfUpInt32(rat)
+		if total.CoreRat == nil {
+			total.CoreRat = new(big.Rat)
+		}
+		total.Cores = biz.RoundRatHalfUpInt32(total.CoreRat)
 		h.Reservations[id] = total
 	}
 	return counted
 }
 
-func addInitReservationsExact(h *biz.NodeHolders, coreRats map[string]*big.Rat, ids map[string]bool, allocation podfacts.NodeAllocation, name, uid string) map[string]bool {
+func addInitReservationsWithMasks(h *biz.NodeHolders, usedMasks map[string]uint32, ids map[string]bool, allocation podfacts.NodeAllocation, name, uid string) map[string]bool {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -907,6 +949,11 @@ func addInitReservationsExact(h *biz.NodeHolders, coreRats map[string]*big.Rat, 
 		total.HasInit = true
 		total.Slots += int32(slots.Value.Value())
 		total.MemoryMiB += int32(memory.Value.Value() / (1 << 20))
+		if peak.PlacementConflict || (peak.PlacementMask != 0 && usedMasks[id]&peak.PlacementMask != 0) {
+			total.MigPlacementConflict = true
+			total.CoreUnknown = true
+		}
+		usedMasks[id] |= peak.PlacementMask
 		if (cores.Value == nil && cores.Exact == nil) || cores.Unit != "percent" {
 			total.CoreUnknown = true
 			total.CoreUnknownCount++
@@ -915,12 +962,10 @@ func addInitReservationsExact(h *biz.NodeHolders, coreRats map[string]*big.Rat, 
 			if !ok {
 				rat = big.NewRat(int64(math.Round(cores.Value.AsApproximateFloat64())), 1)
 			}
-			acc := coreRats[id]
-			if acc == nil {
-				acc = new(big.Rat)
-				coreRats[id] = acc
+			if total.CoreRat == nil {
+				total.CoreRat = new(big.Rat)
 			}
-			acc.Add(acc, rat)
+			total.CoreRat.Add(total.CoreRat, rat)
 		}
 		h.Reservations[id] = total
 		counted[id] = true

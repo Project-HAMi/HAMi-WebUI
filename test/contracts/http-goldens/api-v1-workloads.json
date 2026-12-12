@@ -183,7 +183,8 @@
       "memoryMib": "20480",
       "computeCores": 50,
       "coresKnown": true,
-      "memoryKnown": true
+      "memoryKnown": true,
+      "computeCoresExact": 50
     },
     {
       "namespace": "serving",
@@ -191,7 +192,8 @@
       "memoryMib": "10240",
       "computeCores": 25,
       "coresKnown": true,
-      "memoryKnown": true
+      "memoryKnown": true,
+      "computeCoresExact": 25
     }
   ],
   "clusterCapacity": {

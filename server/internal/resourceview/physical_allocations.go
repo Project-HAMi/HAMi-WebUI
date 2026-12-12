@@ -67,6 +67,10 @@ func (g PhysicalGroup) Occupancy() (OccupancyTotals, bool) {
 		uid    types.UID
 	}
 	seen := make(map[key]struct{}, len(device.EffectiveOccupancies))
+	var (
+		usedMask          uint32
+		placementConflict bool
+	)
 	for _, o := range device.EffectiveOccupancies {
 		k := key{o.Source, o.PodUID}
 		if o.Source == "" || o.PodUID == "" || o.Device != device.Identity {
@@ -76,9 +80,18 @@ func (g PhysicalGroup) Occupancy() (OccupancyTotals, bool) {
 			return OccupancyTotals{}, false
 		}
 		seen[k] = struct{}{}
+		if o.PlacementConflict || (o.PlacementMask != 0 && usedMask&o.PlacementMask != 0) {
+			placementConflict = true
+		}
+		usedMask |= o.PlacementMask
 		totals.Slots.add(o.SlotsAllocated)
 		totals.Compute.add(o.ComputeAllocatedShare)
 		totals.Memory.add(o.MemoryAllocatedBytes)
+	}
+	if device.ComputeSlicesTotal > 0 {
+		if placementConflict || totals.Compute.RatValue().Cmp(big.NewRat(1, 1)) > 0 {
+			totals.Compute.Unknown++
+		}
 	}
 	return totals, true
 }

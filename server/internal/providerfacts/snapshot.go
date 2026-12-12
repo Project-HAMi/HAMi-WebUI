@@ -330,6 +330,8 @@ func attachAllocations(out *resourceview.Snapshot, pods podfacts.Inventory, inde
 			device.EffectiveOccupancies = append(device.EffectiveOccupancies, resourceview.EffectiveOccupancy{
 				PodUID: f.Metadata.UID, Source: occupancy.Source, Device: device.Identity,
 				Resource: device.Resource, Complete: occupancy.Complete,
+				PlacementMask:         occupancy.PlacementMask,
+				PlacementConflict:     occupancy.PlacementConflict,
 				SlotsAllocated:        allocationQuantity(occupancy.Quantities, "slots", "slots"),
 				ComputeAllocatedShare: allocationQuantity(occupancy.Quantities, "compute", "share"),
 				MemoryAllocatedBytes:  allocationQuantity(occupancy.Quantities, "memory", "bytes"),
