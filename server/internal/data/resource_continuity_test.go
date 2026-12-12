@@ -312,19 +312,20 @@ func TestCapturePreservesCompletenessAcrossBookmarksAndMidBuildUpdates(t *testin
 				},
 			}
 
-			type captureResult struct {
-				cap *ClusterCapture
-				err error
+			// First pause: test bookmark/update during read/build.
+			type snapshotResult struct {
+				snap resourceview.Snapshot
+				err  error
 			}
-			done := make(chan captureResult, 1)
+			done := make(chan snapshotResult, 1)
 			go func() {
-				c, err := src.Capture(ctx)
-				done <- captureResult{c, err}
+				s, err := src.Snapshot(ctx)
+				done <- snapshotResult{s, err}
 			}()
 			select {
 			case <-entered:
 			case <-time.After(3 * time.Second):
-				t.Fatal("Capture did not reach pause point")
+				t.Fatal("Snapshot did not reach pause point")
 			}
 
 			switch mode {
@@ -358,12 +359,9 @@ func TestCapturePreservesCompletenessAcrossBookmarksAndMidBuildUpdates(t *testin
 
 			res := <-done
 			if res.err != nil {
-				t.Fatalf("Capture() error = %v", res.err)
+				t.Fatalf("Snapshot() error = %v", res.err)
 			}
-			snap := res.cap.Resources
-			if !res.cap.Pods.Coverage.GetComplete() {
-				t.Fatalf("Pods.Coverage degraded on %s: %+v", mode, res.cap.Pods.Coverage)
-			}
+			snap := res.snap
 			if !snap.NodeCoverage.GetComplete() || !snap.DeviceCoverage.GetComplete() {
 				t.Fatalf("inventory coverage degraded on %s: node=%+v dev=%+v", mode, snap.NodeCoverage, snap.DeviceCoverage)
 			}
@@ -403,14 +401,14 @@ func TestCaptureDegradesWithExactReasonOnMidBuildWatchClose(t *testing.T) {
 				},
 			}
 
-			type captureResult struct {
-				cap *ClusterCapture
-				err error
+			type snapshotResult struct {
+				snap resourceview.Snapshot
+				err  error
 			}
-			done := make(chan captureResult, 1)
+			done := make(chan snapshotResult, 1)
 			go func() {
-				c, err := src.Capture(context.Background())
-				done <- captureResult{c, err}
+				s, err := src.Snapshot(context.Background())
+				done <- snapshotResult{s, err}
 			}()
 			<-entered
 
@@ -425,9 +423,9 @@ func TestCaptureDegradesWithExactReasonOnMidBuildWatchClose(t *testing.T) {
 
 			res := <-done
 			if res.err != nil {
-				t.Fatalf("Capture() error = %v", res.err)
+				t.Fatalf("Snapshot() error = %v", res.err)
 			}
-			snap := res.cap.Resources
+			snap := res.snap
 			hasReason := func(c *pb.Coverage, want string) bool {
 				for _, s := range c.GetSources() {
 					if s.GetParams()["continuity"] == want {
@@ -440,18 +438,12 @@ func TestCaptureDegradesWithExactReasonOnMidBuildWatchClose(t *testing.T) {
 				if !snap.NodeCoverage.GetComplete() || !snap.DeviceCoverage.GetComplete() {
 					t.Fatal("mid-Build Pod watch close must not degrade physical Node/Device inventory")
 				}
-				if res.cap.Pods.Coverage.GetComplete() || res.cap.Pods.Coverage.Total != nil || !hasReason(res.cap.Pods.Coverage, "watch_closed") {
-					t.Fatalf("Pods.Coverage = %+v, want incomplete with nil total and watch_closed", res.cap.Pods.Coverage)
-				}
 				for _, d := range snap.Devices {
-					if d.AllocationCoverage.GetComplete() || !hasReason(d.AllocationCoverage, "watch_closed") {
-						t.Fatalf("device %s AllocationCoverage = %+v, want incomplete with watch_closed", d.Identity.DeviceID, d.AllocationCoverage)
+					if d.AllocationCoverage.GetComplete() || d.AllocationCoverage.Total != nil || !hasReason(d.AllocationCoverage, "watch_closed") {
+						t.Fatalf("device %s AllocationCoverage = %+v, want incomplete with nil total and watch_closed", d.Identity.DeviceID, d.AllocationCoverage)
 					}
 				}
 			} else {
-				if !res.cap.Pods.Coverage.GetComplete() {
-					t.Fatalf("node watch close must not degrade Pods.Coverage: %+v", res.cap.Pods.Coverage)
-				}
 				if snap.NodeCoverage.GetComplete() || !hasReason(snap.NodeCoverage, "watch_closed") {
 					t.Fatalf("NodeCoverage = %+v, want incomplete with watch_closed", snap.NodeCoverage)
 				}
@@ -618,14 +610,14 @@ func TestCaptureLateTerminalWatchReasonReplacesEarlierTransientOnExactSource(t *
 				},
 			}
 
-			type captureResult struct {
-				cap *ClusterCapture
-				err error
+			type snapshotResult struct {
+				snap resourceview.Snapshot
+				err  error
 			}
-			done := make(chan captureResult, 1)
+			done := make(chan snapshotResult, 1)
 			go func() {
-				c, err := src.Capture(ctx)
-				done <- captureResult{c, err}
+				s, err := src.Snapshot(ctx)
+				done <- snapshotResult{s, err}
 			}()
 
 			// First pause (pre-unchanged): trigger consumer_pending_or_changed on target source.
@@ -670,9 +662,9 @@ func TestCaptureLateTerminalWatchReasonReplacesEarlierTransientOnExactSource(t *
 
 			res := <-done
 			if res.err != nil {
-				t.Fatalf("Capture() error = %v", res.err)
+				t.Fatalf("Snapshot() error = %v", res.err)
 			}
-			snap := res.cap.Resources
+			snap := res.snap
 			findSource := func(c *pb.Coverage, name string) *pb.SourceState {
 				for _, s := range c.GetSources() {
 					if s.GetSource() == name {
@@ -695,15 +687,10 @@ func TestCaptureLateTerminalWatchReasonReplacesEarlierTransientOnExactSource(t *
 					t.Fatalf("healthy shared_pod_informer was falsely degraded: %+v", podSrc)
 				}
 			} else {
-				podsCov := res.cap.Pods.Coverage
-				podsSrc := findSource(podsCov, "shared_pod_informer")
-				if podsCov.GetComplete() || podsCov.Total != nil || podsSrc == nil || podsSrc.GetState() != resourceview.Unknown || podsSrc.GetReason() != "no_permission" || podsSrc.GetParams()["continuity"] != "watch_forbidden" {
-					t.Fatalf("Pods.Coverage = %+v, want incomplete with nil total and unknown/no_permission/watch_forbidden", podsCov)
-				}
 				allocCov := snap.Devices[0].AllocationCoverage
 				podSrc := findSource(allocCov, "shared_pod_informer")
-				if podSrc == nil || podSrc.GetState() != resourceview.Unknown || podSrc.GetReason() != "no_permission" || podSrc.GetParams()["continuity"] != "watch_forbidden" {
-					t.Fatalf("shared_pod_informer = %+v, want unknown/no_permission/watch_forbidden", podSrc)
+				if allocCov.GetComplete() || allocCov.Total != nil || podSrc == nil || podSrc.GetState() != resourceview.Unknown || podSrc.GetReason() != "no_permission" || podSrc.GetParams()["continuity"] != "watch_forbidden" {
+					t.Fatalf("shared_pod_informer = %+v, want incomplete with nil total and unknown/no_permission/watch_forbidden", podSrc)
 				}
 				if allocTransient {
 					t.Fatal("watch_forbidden on AllocationCoverage must not be classified as transient")

@@ -1,17 +1,24 @@
 package data
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/go-kratos/kratos/v2/log"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 
+	viewv1 "vgpu/api/observability/v1"
+	"vgpu/internal/devicecatalog"
 	"vgpu/internal/podfacts"
 	"vgpu/internal/resourceview"
 )
@@ -32,19 +39,19 @@ func buildRealisticScalePods(podCount, nodeCount int) []*corev1.Pod {
 		}
 		pods[i] = &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Namespace:       "ml-training",
-				Name:            fmt.Sprintf("trainer-%05d", i),
-				UID:             podUID,
-				ResourceVersion: fmt.Sprintf("%d", 10000+i),
+				Namespace:         "ml-training",
+				Name:              fmt.Sprintf("trainer-%05d", i),
+				UID:               podUID,
+				ResourceVersion:   fmt.Sprintf("%d", 10000+i),
 				CreationTimestamp: now,
 				Labels: map[string]string{
 					"app.kubernetes.io/name": "trainer",
 					"team":                   "ai-platform",
 				},
 				Annotations: map[string]string{
-					lastAppliedConfigAnnotation:        lastApplied,
-					"hami.io/vgpu-devices-allocated":   fmt.Sprintf("GPU-%03d,NVIDIA,4096,25:;", (i%nodeCount)*8+(i%8)),
-					"hami.io/vgpu-time":                "1700000000",
+					lastAppliedConfigAnnotation:      lastApplied,
+					"hami.io/vgpu-devices-allocated": fmt.Sprintf("GPU-%03d,NVIDIA,4096,25:;", (i%nodeCount)*8+(i%8)),
+					"hami.io/vgpu-time":              "1700000000",
 				},
 				OwnerReferences: []metav1.OwnerReference{{
 					APIVersion: "apps/v1",
@@ -100,57 +107,6 @@ func buildRealisticScalePods(podCount, nodeCount int) []*corev1.Pod {
 	return pods
 }
 
-func buildScaleCaptureInputs(podCount, nodeCount, devicesPerNode int) (resourceview.Snapshot, podfacts.Inventory) {
-	nodes := make([]resourceview.Node, nodeCount)
-	devices := make([]resourceview.Device, 0, nodeCount*devicesPerNode)
-	for n := range nodeCount {
-		nodeName := fmt.Sprintf("gpu-node-%03d", n)
-		nodeUID := types.UID(fmt.Sprintf("node-uid-%03d", n))
-		nodes[n] = resourceview.Node{
-			UID:  nodeUID,
-			Name: nodeName,
-		}
-		for d := range devicesPerNode {
-			devices = append(devices, resourceview.Device{
-				Identity: resourceview.DeviceIdentity{
-					Provider: "NVIDIA",
-					Node:     nodeName,
-					NodeUID:  nodeUID,
-					DeviceID: fmt.Sprintf("GPU-%03d-%d", n, d),
-				},
-				Vendor: "NVIDIA",
-				Model:  "A100",
-			})
-		}
-	}
-	entries := make([]podfacts.Entry, podCount)
-	for p := range podCount {
-		podUID := types.UID(fmt.Sprintf("pod-uid-%05d", p))
-		entries[p] = podfacts.Entry{
-			Facts: &podfacts.Facts{
-				Metadata: metav1.ObjectMeta{
-					Namespace:       "ml-training",
-					Name:            fmt.Sprintf("trainer-%05d", p),
-					UID:             podUID,
-					ResourceVersion: fmt.Sprintf("%d", 10000+p),
-				},
-				NodeName: fmt.Sprintf("gpu-node-%03d", p%nodeCount),
-				Containers: []podfacts.Container{{
-					Key:  podfacts.ContainerKey{PodUID: podUID, Name: "worker"},
-					Kind: podfacts.Regular,
-				}},
-			},
-		}
-	}
-	snap := resourceview.Snapshot{
-		At:      time.Unix(1700000000, 0).UTC(),
-		Nodes:   nodes,
-		Devices: devices,
-	}
-	inv := podfacts.Inventory{Entries: entries}
-	return snap, inv
-}
-
 func BenchmarkInformerTransformPods(b *testing.B) {
 	for _, tc := range []struct {
 		name      string
@@ -175,68 +131,106 @@ func BenchmarkInformerTransformPods(b *testing.B) {
 	}
 }
 
-func BenchmarkClusterCapturePublish(b *testing.B) {
+func buildScaleSnapshotSource(b *testing.B, podCount, nodeCount, devicesPerNode int) *resourceSnapshotSource {
+	b.Helper()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	catalog := &mutableCatalog{current: &devicecatalog.Snapshot{
+		ResourceNames: map[string]devicecatalog.DeviceResourceNames{"NVIDIA": {Count: "nvidia.com/gpu"}},
+	}}
+	ledger := podfacts.NewLedger()
+	now := metav1.Now()
+	for n := range nodeCount {
+		nodeName := fmt.Sprintf("gpu-node-%03d", n)
+		var reg strings.Builder
+		for d := range devicesPerNode {
+			fmt.Fprintf(&reg, "GPU-%03d-%d,10,81920,100,NVIDIA-A100-SXM4-80GB,0,true:", n, d)
+		}
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              nodeName,
+				UID:               types.UID(fmt.Sprintf("node-uid-%03d", n)),
+				ResourceVersion:   "1",
+				CreationTimestamp: now,
+				Labels:            map[string]string{"gpu": "on"},
+				Annotations:       map[string]string{"hami.io/node-nvidia-register": reg.String()},
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		if err := indexer.Add(node); err != nil {
+			b.Fatal(err)
+		}
+		rev := factInputRevision(catalog.current, node)
+		podsPerNode := podCount / nodeCount
+		for p := range podsPerNode {
+			idx := n*podsPerNode + p
+			devIdx := p % devicesPerNode
+			uid := types.UID(fmt.Sprintf("pod-uid-%05d", idx))
+			facts := &podfacts.Facts{
+				Metadata: metav1.ObjectMeta{
+					Namespace:       "ml",
+					Name:            fmt.Sprintf("trainer-%05d", idx),
+					UID:             uid,
+					ResourceVersion: "1",
+				},
+				NodeName: nodeName,
+				Containers: []podfacts.Container{{
+					Key:  podfacts.ContainerKey{PodUID: uid, Name: "worker"},
+					Kind: podfacts.Regular,
+					Allocations: []podfacts.AllocationSet{{
+						Source:   &viewv1.SourceState{Source: "hami_annotation:NVIDIA", State: resourceview.Known},
+						Complete: true,
+						Records: []podfacts.Allocation{{
+							Container:   "worker",
+							RecordID:    "0/0",
+							Node:        nodeName,
+							NodeUID:     node.UID,
+							Resource:    "nvidia.com/gpu",
+							DeviceID:    fmt.Sprintf("GPU-%03d-%d", n, devIdx),
+							RawDeviceID: fmt.Sprintf("GPU-%03d-%d", n, devIdx),
+							Quantities: map[string]podfacts.Quantity{
+								"slots":   {Value: resource.NewQuantity(1, resource.DecimalSI), Unit: "slots"},
+								"memory":  {Value: resource.NewQuantity(4096*1024*1024, resource.BinarySI), Unit: "bytes"},
+								"compute": {Value: resource.NewQuantity(20, resource.DecimalSI), Unit: "percent"},
+							},
+						}},
+					}},
+				}},
+			}
+			ledger.PutWithRevision(facts, func() bool { return true }, rev)
+		}
+	}
+	return &resourceSnapshotSource{
+		nodes:     listers.NewNodeLister(indexer),
+		pods:      ledger,
+		catalog:   catalog,
+		selectors: map[string]labels.Selector{"NVIDIA": labels.Everything()},
+		log:       log.NewHelper(log.NewStdLogger(io.Discard)),
+	}
+}
+
+func BenchmarkResourceSnapshot(b *testing.B) {
 	for _, tc := range []struct {
 		name      string
 		podCount  int
 		nodeCount int
 	}{
+		{name: "2000_pods_100_nodes", podCount: 2000, nodeCount: 100},
 		{name: "5000_pods_100_nodes", podCount: 5000, nodeCount: 100},
-		{name: "10000_pods_200_nodes", podCount: 10000, nodeCount: 200},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			snap, inv := buildScaleCaptureInputs(tc.podCount, tc.nodeCount, 8)
-			store := NewCaptureStore()
-			ts := time.Unix(1700000001, 0).UTC()
-
+			src := buildScaleSnapshotSource(b, tc.podCount, tc.nodeCount, 8)
+			ctx := context.Background()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				capSnap := store.Publish("rv-bench", snap, inv, ts)
-				runtime.KeepAlive(capSnap)
+				snap, err := src.Snapshot(ctx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				runtime.KeepAlive(snap)
 			}
 		})
 	}
-}
-
-func BenchmarkClusterCaptureConcurrentLookup(b *testing.B) {
-	const (
-		podCount       = 10000
-		nodeCount      = 200
-		devicesPerNode = 8
-	)
-	snap, inv := buildScaleCaptureInputs(podCount, nodeCount, devicesPerNode)
-	store := NewCaptureStore()
-	store.Publish("rv-bench", snap, inv, time.Unix(1700000001, 0).UTC())
-
-	probeDeviceID, err := resourceview.DeviceID("NVIDIA", "gpu-node-042", "GPU-042-3")
-	if err != nil {
-		b.Fatal(err)
-	}
-	probeNodeUID := types.UID("node-uid-042")
-	probePodUID := types.UID("pod-uid-04242")
-	probeCtrKey := podfacts.ContainerKey{PodUID: probePodUID, Name: "worker"}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			capture := store.Load()
-			if _, ok := capture.LookupDevice(probeDeviceID); !ok {
-				b.Fatal("LookupDevice miss")
-			}
-			if _, ok := capture.LookupNode(probeNodeUID); !ok {
-				b.Fatal("LookupNode miss")
-			}
-			if _, ok := capture.LookupNodeByName("gpu-node-042"); !ok {
-				b.Fatal("LookupNodeByName miss")
-			}
-			if _, ok := capture.LookupPod(probePodUID); !ok {
-				b.Fatal("LookupPod miss")
-			}
-			if _, ok := capture.LookupContainer(probeCtrKey); !ok {
-				b.Fatal("LookupContainer miss")
-			}
-		}
-	})
 }
