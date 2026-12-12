@@ -66,7 +66,12 @@ import Gauge from '@/components/gauge.vue';
 import { startVisibleSnapshots } from './visible-snapshots.mjs';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
 import OverviewInventory from './OverviewInventory.vue';
-import { readContainerSummary, readOverviewGauges, readResourceInventory } from './resource-summary.mjs';
+import {
+  describeOverviewGaugeCoverage,
+  readContainerSummary,
+  readOverviewGauges,
+  readResourceInventory,
+} from './resource-summary.mjs';
 
 const { t } = useI18n();
 
@@ -123,25 +128,42 @@ const workloadState = useInventorySource(
   readContainerSummary,
 );
 
-const cardGaugeConfig = computed(() =>
-  readOverviewGauges(inventoryState.value.data?.resourceSummary, inventoryState.value.status).map((item) => {
-    let asideNote = '';
+const cardGaugeConfig = computed(() => {
+  const deviceSummary = inventoryState.value.data?.summary?.devices;
+  return readOverviewGauges(inventoryState.value.data?.resourceSummary, inventoryState.value.status).map((item) => {
+    const cov = describeOverviewGaugeCoverage(item, deviceSummary);
+    const metaRows = [];
+    if (cov.mode === 'subset' || cov.mode === 'partial-subset') {
+      metaRows.push({ label: t('dashboard.kpiMetaCoverage'), value: `${cov.included} / ${cov.total}` });
+    } else if (cov.mode === 'partial-all') {
+      metaRows.push({
+        label: t('dashboard.kpiMetaCoverage'),
+        value: t('dashboard.kpiMetaGpuCount', { count: cov.included }, cov.included),
+      });
+    }
     if (item.id === 'compute-allocation' && item.migExcluded > 0) {
-      asideNote = item.includedDevices > 0
-        ? t('dashboard.computeAllocMigExcluded', { included: item.includedDevices, mig: item.migExcluded })
-        : t('dashboard.computeAllocMigOnly', { mig: item.migExcluded });
+      metaRows.push({
+        label: t('dashboard.kpiMetaMigExcluded'),
+        value: t('dashboard.kpiMetaMigCount', { count: item.migExcluded }, item.migExcluded),
+      });
+    }
+    if (cov.mode === 'partial-subset' || cov.mode === 'partial-all') {
+      metaRows.push({
+        label: t('dashboard.kpiMetaInventory'),
+        value: t('dashboard.kpiMetaSomeUnreported'),
+      });
     }
     return {
       ...item,
       title: t(item.titleKey),
       description: t(item.descriptionKey),
-      asideNote,
+      metaRows,
       metricHelpLabel: t('dashboard.metricHelpLabel', {
         metric: t(item.titleKey),
       }),
     };
-  }),
-);
+  });
+});
 
 // Only detail links need the device registration list. Inventory totals and graphs can render on their own.
 const issueDetailsOpen = ref(false);

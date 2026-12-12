@@ -55,6 +55,11 @@ message NodeReply {
   optional double memory_usage_percent = 27;
   // Sorted accelerator providers observed on physical devices of this node.
   repeated string providers = 28;
+  // Paired compute shares (card-equivalents) and memory bytes backing the allocation percentages above.
+  optional double core_allocated_share = 29;
+  optional double core_capacity_share = 30;
+  optional int64 memory_allocated_bytes = 31;
+  optional int64 memory_capacity_bytes = 32;
 }
 
 message NodesReply {

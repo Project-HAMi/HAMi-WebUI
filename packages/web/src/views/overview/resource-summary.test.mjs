@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readContainerSummary, readOverviewGauges, readResourceInventory } from './resource-summary.mjs';
+import {
+  describeOverviewGaugeCoverage,
+  readContainerSummary,
+  readOverviewGauges,
+  readResourceInventory,
+} from './resource-summary.mjs';
 
 const coverage = (entity, observed, complete) => ({ entity, observed, complete, ...(complete ? { total: observed } : {}) });
 const inventory = (nodes, devices, nodeComplete = true, deviceComplete = true) => ({
@@ -90,8 +95,11 @@ test('only reported issues affect the entry; missing health and readings are not
   assert.deepEqual(healthy.devices.map(({ compute, memory }) => [compute, memory]), [[null, null]]);
 
   const unknown = readResourceInventory(inventory([node], [{ ...device, healthy: null, utilizationRatio: 0 }]));
-  assert.equal(unknown.issueStatus, 'ready');
+  assert.equal(unknown.issueStatus, 'unknown');
+  assert.deepEqual(unknown.issues, []);
   assert.equal(unknown.devices[0].compute, 0);
+  const mixedHealth = readResourceInventory(inventory([node], [device, { ...device, deviceId: 'gpu-2', healthy: null }]));
+  assert.equal(mixedHealth.issueStatus, 'ready');
   assert.equal(readResourceInventory(inventory([], [])).issueStatus, 'empty');
   assert.equal(readResourceInventory(inventory([], [], true, false)).issueStatus, 'empty');
   assert.equal(readResourceInventory(inventory([node], [])).issueStatus, 'ready');
@@ -131,12 +139,16 @@ test('readOverviewGauges maps summary fields to the four overview gauges and han
     utilizationRatio: 0.42,
     memoryUsedBytes: 16 * giB,
     memoryPhysicalBytes: 64 * giB,
+    computeAllocationDevices: 4,
+    memoryAllocationDevices: 4,
+    utilizationDevices: 3,
+    memoryUsageDevices: 2,
   }, 'ready');
-  assert.deepEqual(ready.map(g => [g.id, g.status, g.used, g.total, g.percent]), [
-    ['compute-allocation', 'ready', 1, 4, 25],
-    ['memory-allocation', 'ready', 32, 64, 50],
-    ['compute-utilization', 'ready', 42, 100, 42],
-    ['memory-utilization', 'ready', 16, 64, 25],
+  assert.deepEqual(ready.map(g => [g.id, g.status, g.used, g.total, g.percent, g.includedDevices]), [
+    ['compute-allocation', 'ready', 1, 4, 25, 4],
+    ['memory-allocation', 'ready', 32, 64, 50, 4],
+    ['compute-utilization', 'ready', 42, 100, 42, 3],
+    ['memory-utilization', 'ready', 16, 64, 25, 2],
   ]);
 
   const partial = readOverviewGauges({ utilizationRatio: 0.5 }, 'ready');
@@ -166,4 +178,12 @@ test('readOverviewGauges maps summary fields to the four overview gauges and han
   assert.equal(migOnly[0].status, 'missing');
   assert.equal(migOnly[0].includedDevices, 0);
   assert.equal(migOnly[0].migExcluded, 3);
+});
+
+test('describeOverviewGaugeCoverage distinguishes complete subsets from incomplete inventories', () => {
+  assert.deepEqual(describeOverviewGaugeCoverage({ includedDevices: 4 }, { count: 4, partial: false }), { mode: 'none' });
+  assert.deepEqual(describeOverviewGaugeCoverage({ includedDevices: 2 }, { count: 4, partial: false }), { mode: 'subset', included: 2, total: 4 });
+  assert.deepEqual(describeOverviewGaugeCoverage({ includedDevices: 1 }, { count: 2, partial: true }), { mode: 'partial-subset', included: 1, total: 2 });
+  assert.deepEqual(describeOverviewGaugeCoverage({ includedDevices: 2 }, { count: 2, partial: true }), { mode: 'partial-all', included: 2, total: 2 });
+  assert.deepEqual(describeOverviewGaugeCoverage({ includedDevices: 0 }, { count: 2, partial: true }), { mode: 'none' });
 });

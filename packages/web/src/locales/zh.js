@@ -373,6 +373,8 @@ export default {
     issueSummary: {
       count: '{count} 个节点有异常',
       healthy: '未发现节点与设备异常',
+      healthUnknown: '设备健康暂未上报',
+      healthUnknownTooltip: '未发现离线节点，但当前设备尚未上报健康状态。',
       loading: '状态读取中',
       unavailable: '状态暂不可用',
       close: '关闭异常详情',
@@ -419,16 +421,23 @@ export default {
     vgpuAllocRateDescription:
       '已分配 vGPU 槽位 ÷ HAMi 注册的可调度槽位。槽位容量来自设备拆分配置，不等于物理加速卡数量。',
     computeAllocRateDescription:
-      '已分配算力份额 ÷ 已登记算力份额。MIG 卡按已核实的硬件计算切片占整卡比例（如 5/7）计入，缺少完整切分规格的 MIG 卡不计入。',
+      '已分配算力份额 ÷ 已上报算力份额。\n已核实规格的 MIG 卡按硬件计算切片比例（如 5/7）计入，未核实的 MIG 卡不计入。',
     computeAllocMigExcluded: '含 {included} 卡，不含 {mig} 张未核实 MIG 卡',
     computeAllocMigOnly: '不含 {mig} 张未核实 MIG 卡',
+    kpiMetaCoverage: '统计覆盖',
+    kpiMetaGpuCount: '{count} 张',
+    kpiMetaMigExcluded: '未计入未核实 MIG',
+    kpiMetaMigCount: '{count} 张',
+    kpiMetaInventory: '采集状态',
+    kpiMetaSomeUnreported: '部分节点未上报',
     overviewMemAllocRateDescription:
-      '已分配显存 ÷ 可调度显存（含超配容量）。只统计两项数据都可用的卡。',
+      '已分配显存 ÷ 已上报显存容量（含超配容量）。\n只统计两项数据都可用的卡。',
     memAllocRateDescription:
-      '已分配给工作负载的显存 ÷ HAMi 注册的可调度显存。启用显存超配时，分母包含扩展后的虚拟容量。',
-    computeUsageRateDescription: '当前物理卡算力利用率的平均值。只统计有读数的卡；MIG 卡按各实例占整卡的计算切片比例加权，未切出部分按空闲计。',
+      '已分配给工作负载的显存 ÷ HAMi 已上报的显存容量。启用显存超配时，分母包含扩展后的虚拟容量。',
+    computeUsageRateDescription:
+      '当前物理卡算力利用率的平均值。\n只统计有读数的卡；MIG 卡按各实例的计算切片比例加权，未切出部分按空闲计。',
     overviewMemUsageRateDescription:
-      '已用物理显存 ÷ 物理显存总量。只统计两项数据都可用的卡。',
+      '已用物理显存 ÷ 物理显存总量。\n只统计两项数据都可用的卡。',
     memUsageRateDescription: '已用物理显存 ÷ 物理显存总量。',
     telemetryReason: {
       targetDown: '原因：对应监控采集目标离线或未就绪（up = 0）。',

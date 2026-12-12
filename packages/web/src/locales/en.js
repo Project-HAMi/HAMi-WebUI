@@ -375,6 +375,8 @@ export default {
     issueSummary: {
       count: 'No affected nodes | {count} node with issues | {count} nodes with issues',
       healthy: 'No node or device issues detected',
+      healthUnknown: 'Device health unreported',
+      healthUnknownTooltip: 'No unhealthy nodes were detected, but device health has not been reported yet.',
       loading: 'Loading status',
       unavailable: 'Status unavailable',
       close: 'Close issue details',
@@ -421,16 +423,23 @@ export default {
     vgpuAllocRateDescription:
       'Allocated vGPU slots divided by the schedulable slots registered by HAMi. Slot capacity comes from device splitting and is not the physical accelerator count.',
     computeAllocRateDescription:
-      'Total allocated compute shares ÷ total registered compute shares. Verified MIG cards are counted by hardware compute slice fraction (for example 5/7); MIG cards without verified profiles are excluded.',
+      'Allocated compute share ÷ reported compute share.\nVerified MIG cards are counted by hardware compute slice fraction (for example 5/7); unverified MIG cards are excluded.',
     computeAllocMigExcluded: '{included} cards, excl. {mig} unverified MIG',
     computeAllocMigOnly: 'Excl. {mig} unverified MIG',
+    kpiMetaCoverage: 'Coverage',
+    kpiMetaGpuCount: '{count} GPU | {count} GPUs',
+    kpiMetaMigExcluded: 'Unverified MIG excluded',
+    kpiMetaMigCount: '{count}',
+    kpiMetaInventory: 'Inventory',
+    kpiMetaSomeUnreported: 'Some nodes unreported',
     overviewMemAllocRateDescription:
-      'Total allocated memory ÷ total schedulable memory (including overcommit). Only cards with both values are included.',
+      'Allocated memory ÷ reported memory capacity (incl. overcommit).\nOnly cards with both values are included.',
     memAllocRateDescription:
-      'Accelerator memory allocated to workloads divided by the schedulable memory registered by HAMi. With memory overcommit, the denominator includes expanded virtual capacity.',
-    computeUsageRateDescription: 'Average compute utilization of physical devices in the current snapshot. Only devices with a reading are included. For MIG cards, active instances are weighted by their share of whole-card compute slices, with unallocated slices counted as idle.',
+      'Accelerator memory allocated to workloads divided by the memory budget registered by HAMi. With memory overcommit, the denominator includes expanded virtual capacity.',
+    computeUsageRateDescription:
+      'Average compute utilization of physical cards.\nOnly cards with a reading are included; MIG cards weight active instances by compute slice share, with unallocated slices counted as idle.',
     overviewMemUsageRateDescription:
-      'Total physical memory in use ÷ total physical memory. Only cards with both values are included.',
+      'Used physical memory ÷ total physical memory.\nOnly cards with both values are included.',
     memUsageRateDescription: 'Used physical memory divided by total physical memory.',
     telemetryReason: {
       targetDown: 'Reason: the monitoring scrape target is down or not ready (up = 0).',

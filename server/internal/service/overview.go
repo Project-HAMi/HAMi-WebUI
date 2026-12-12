@@ -172,13 +172,16 @@ func (a *summaryAccumulator) build() *pb.InventoryResourceSummary {
 	if a.memoryAllocCount > 0 {
 		out.MemoryAllocatedBytes = proto.Float64(a.memoryAllocatedSum)
 		out.MemoryCapacityBytes = proto.Float64(a.memoryCapacitySum)
+		out.MemoryAllocationDevices = proto.Int32(int32(a.memoryAllocCount))
 	}
 	if a.utilCount > 0 {
 		out.UtilizationRatio = proto.Float64(a.utilSum / float64(a.utilCount))
+		out.UtilizationDevices = proto.Int32(int32(a.utilCount))
 	}
 	if a.memoryUsageCount > 0 {
 		out.MemoryUsedBytes = proto.Float64(a.memoryUsedSum)
 		out.MemoryPhysicalBytes = proto.Float64(a.memoryPhysicalSum)
+		out.MemoryUsageDevices = proto.Int32(int32(a.memoryUsageCount))
 	}
 	return out
 }

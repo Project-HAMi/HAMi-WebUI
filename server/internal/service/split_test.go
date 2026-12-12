@@ -199,6 +199,12 @@ func TestMIGDevicesExitSoftQuotaComputeAllocationAcrossOverviewAndNodes(t *testi
 	if s.GetComputeAllocationDevices() != 1 || s.GetComputeAllocationMigExcluded() != 1 {
 		t.Fatalf("overview compute coverage = (devices=%d, migExcluded=%d), want (1, 1)", s.GetComputeAllocationDevices(), s.GetComputeAllocationMigExcluded())
 	}
+	if s.GetMemoryAllocationDevices() != 2 {
+		t.Fatalf("overview memory allocation devices = %d, want 2", s.GetMemoryAllocationDevices())
+	}
+	if s.UtilizationDevices != nil || s.MemoryUsageDevices != nil {
+		t.Fatalf("overview telemetry coverage without observations = (%v, %v), want (nil, nil)", s.UtilizationDevices, s.MemoryUsageDevices)
+	}
 	wantMemAlloc := float64(migAlloc.Value() + softAlloc.Value())
 	wantMemCap := float64(migCap.Value() + softCap.Value())
 	if s.GetMemoryAllocatedBytes() != wantMemAlloc || s.GetMemoryCapacityBytes() != wantMemCap {

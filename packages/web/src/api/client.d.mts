@@ -71,6 +71,11 @@ export interface InventoryResourceSummary {
   utilizationRatio?: number;
   memoryUsedBytes?: number;
   memoryPhysicalBytes?: number;
+  computeAllocationDevices?: number;
+  computeAllocationMigExcluded?: number;
+  memoryAllocationDevices?: number;
+  utilizationDevices?: number;
+  memoryUsageDevices?: number;
 }
 
 export interface OverviewInventoryReply {
@@ -153,6 +158,10 @@ export interface NodeItem {
   computeUtilizationPercent?: number;
   memoryUsagePercent?: number;
   providers?: string[];
+  coreAllocatedShare?: number;
+  coreCapacityShare?: number;
+  memoryAllocatedBytes?: number | string;
+  memoryCapacityBytes?: number | string;
 }
 
 export interface NodesReply {

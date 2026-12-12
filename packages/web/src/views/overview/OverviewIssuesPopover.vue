@@ -12,7 +12,7 @@
       ref="trigger"
       type="button"
       class="issues-trigger"
-      :aria-label="panelTitle === label ? label : `${panelTitle} · ${label}`"
+      :aria-label="panelTitle === label ? label : `${panelTitle}: ${label}`"
       :title="label"
       :aria-expanded="open"
       :aria-controls="open ? panelId : undefined"
@@ -60,6 +60,22 @@
       @keydown.esc="clearHint"
     >
       <CheckCircleIcon aria-hidden="true" />
+    </span>
+  </t-tooltip>
+  <t-tooltip v-else-if="view === 'unknown'" overlay-class-name="overview-healthy-tooltip" :content="t('healthUnknownTooltip')" :visible="hintHovered || hintFocused" placement="bottom-right">
+    <span
+      ref="staticStatus"
+      class="issues-state"
+      role="status"
+      tabindex="0"
+      :aria-label="t('healthUnknown')"
+      @mouseenter="hintHovered = true"
+      @mouseleave="hintHovered = false"
+      @focus="hintFocused = true"
+      @blur="hintFocused = false"
+      @keydown.esc="clearHint"
+    >
+      {{ t('healthUnknown') }}
     </span>
   </t-tooltip>
   <span v-else-if="status !== 'empty'" ref="staticStatus" class="issues-state" role="status" tabindex="-1">

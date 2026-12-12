@@ -4,10 +4,20 @@
       <span>{{ title }}</span>
       <t-tooltip
         v-if="description"
-        :content="description"
         :visible="helpVisible"
         :overlay-inner-style="LONG_TEXT_TOOLTIP_STYLE"
       >
+        <template #content>
+          <div class="gauge-tooltip">
+            <div class="gauge-tooltip__desc">{{ description }}</div>
+            <div v-if="metaRows.length" class="gauge-tooltip__meta">
+              <div v-for="(row, idx) in metaRows" :key="idx" class="gauge-tooltip__row">
+                <span class="gauge-tooltip__label">{{ row.label }}</span>
+                <span class="gauge-tooltip__value">{{ row.value }}</span>
+              </div>
+            </div>
+          </div>
+        </template>
         <button
           type="button"
           class="gauge-card__help"
@@ -27,7 +37,7 @@
         :id="helpDescriptionId"
         class="gauge-card__sr-only"
       >
-        {{ description }}
+        {{ accessibleDescription }}
       </span>
     </div>
     <div class="gauge-card__value">
@@ -45,12 +55,10 @@
         <span v-if="detailMode !== 'value'" class="gauge-card__aside">
           <b>{{ amount.used }}</b> / {{ amount.total }}<template v-if="amount.unit">&nbsp;{{ amount.unit }}</template>
         </span>
-        <span v-else-if="asideNote" class="gauge-card__aside">{{ asideNote }}</span>
       </template>
       <template v-else>
         <span class="gauge-card__number gauge-card__number--empty">—</span>
-        <span v-if="asideNote && status === 'missing'" class="gauge-card__aside">{{ asideNote }}</span>
-        <span v-else :class="status === 'missing' ? 'gauge-card__sr-only' : 'gauge-card__aside'">{{ $t(stateTextKey) }}</span>
+        <span :class="status === 'missing' ? 'gauge-card__sr-only' : 'gauge-card__aside'">{{ $t(stateTextKey) }}</span>
       </template>
     </div>
     <t-skeleton
@@ -99,7 +107,7 @@ const props = defineProps({
   unit: { type: String, default: '' },
   gaugeUnit: { type: String, default: '%' },
   percent: { type: [Number, String], default: 0 },
-  asideNote: { type: String, default: '' },
+  metaRows: { type: Array, default: () => [] },
   showProgress: { type: Boolean, default: true },
 });
 
@@ -107,6 +115,11 @@ const helpDescriptionId = useId();
 const helpHovered = ref(false);
 const helpFocused = ref(false);
 const helpVisible = computed(() => helpHovered.value || helpFocused.value);
+const accessibleDescription = computed(() => {
+  if (!props.metaRows.length) return props.description;
+  const metaText = props.metaRows.map((row) => `${row.label}: ${row.value}`).join('; ');
+  return props.description ? `${props.description} ${metaText}` : metaText;
+});
 const showProgress = computed(() => props.showProgress !== false);
 const numericPercent = computed(() => Number(props.percent));
 const isReady = computed(
@@ -243,6 +256,41 @@ const progressColor = computed(() => (
   &__progress-skeleton {
     min-height: 4px;
   }
+}
 
+:global(.gauge-tooltip__desc) {
+  white-space: pre-line;
+  line-height: 18px;
+}
+
+:global(.gauge-tooltip__meta) {
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  margin-top: 8px;
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+:global(.gauge-tooltip__row) {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+:global(.gauge-tooltip__label) {
+  color: rgba(255, 255, 255, 0.68);
+  white-space: nowrap;
+}
+
+:global(.gauge-tooltip__value) {
+  color: #fff;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-align: right;
 }
 </style>
