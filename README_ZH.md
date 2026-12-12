@@ -18,11 +18,27 @@ HAMi-WebUI 用于查看 Kubernetes 节点上的加速器清单、分配状态，
 - **加速器可见性：** 查看每个设备的分配情况和厂商监控数据。
 - **工作负载可见性：** 查看当前 HAMi Pod/容器的设备分配，以及对应设备可提供的监控数据。
 
-当前适配 NVIDIA GPU、HAMi 设备配置中的华为昇腾 NPU、海光 DCU/HCU、寒武纪 MLU，以及沐曦 GPU/sGPU。不同设备类型可展示的指标取决于对应的 HAMi 适配和 exporter。
+当前适配 NVIDIA GPU、HAMi 设备配置中的华为昇腾 NPU、海光 DCU/HCU、寒武纪 MLU，以及沐曦 GPU/sGPU（已完成 HAMi v2.11.1 兼容性验证）。
+
+## 厂商能力支持矩阵
+
+| 厂商 / 模式 | 设备清单 | 预约与分配视图 | 物理卡遥测 | 容器级遥测 | 历史趋势 |
+| --- | --- | --- | --- | --- | --- |
+| NVIDIA（`hami-core`） | 支持（节点注册） | 显存、算力配额、槽位 | 支持（DCGM，兼容 PodMapper 整卡序列） | 双视角算力（配额利用率 + 整卡 SM 活动）、显存（`vGPUmonitor`） | 设备、节点、集群、容器 |
+| NVIDIA（`mig`） | 支持（节点注册 + `migProfiles`） | HAMi 调度预约格位布局、显存 | 支持（DCGM，支持 MIG 实例显存汇总） | 实例 SM 活动、显存（按运行时 `MIG-...` UUID 查询） | 设备/节点/集群显存与利用率、容器实例活动与显存 |
+| 华为昇腾 Ascend | 支持（`device-config` + 节点注册） | 整卡、模板（`aiCore` 精确有理数）、HAMi-core、ENPU 模式与配额（ENPU 运行时 `:9395/metrics` 与 `mem-swap` 详情计划后续迭代） | 支持（`npu-exporter`） | WebUI 暂未接入 | 设备、节点、集群 |
+| 海光 HCU / DCU | 支持（节点注册，兼容 `resourcePrefix` 与旧 `dcu`） | 显存、算力、槽位 | 支持（`hcu-exporter` / `dcu-exporter`） | HCU 虚拟设备忙碌率与显存（`vhcu_*`/`hcu_*`）；DCU 暂未接入 | 设备、节点、集群；HCU 容器 |
+| 寒武纪 MLU（动态 SMLU） | 支持（纯 K8s 成对 `smlu.vcore`/`vmemory` 容量；仅注册 `cambricon.com/mlu` 整卡节点暂不纳入） | 显存、算力、槽位 | 支持（`mlu-exporter`） | WebUI 暂未接入 | 设备、节点、集群 |
+| 沐曦 sGPU | 支持（`metax-tech.com/node-gpu-devices`） | 显存、算力、槽位 | 支持（`mxExporter`，限单 die C500/MXC500 `die_id="0"`） | 虚拟设备忙碌率与显存（`mx_sgpu_*`） | 设备、节点、集群、容器 |
+| 沐曦原生整卡 GPU | 支持（`metax-tech.com/gpu` 容量） | 整卡数量 | 支持（`mxExporter`，限单 die C500/MXC500 `die_id="0"`） | 不支持 | 设备、节点、集群 |
+
+厂商详细说明：[NVIDIA](docs/providers/nvidia.md)、[华为昇腾](docs/providers/ascend.md)、[海光 DCU/HCU](docs/providers/hygon.md)。
 
 ## 范围与安全边界
 
 HAMi-WebUI 是只读界面，不负责调度资源、创建或修改工作负载、变更节点，也不内置登录、用户 RBAC 或多集群聚合。每个集群应独立部署一个实例；除非仅在可信网络内访问，否则请在前方配置带身份认证的 Ingress 或代理。
+
+当单集群 HAMi-WebUI 对接企业共享/中心化 Prometheus 或 VictoriaMetrics（包含多个集群数据）时，请在 Helm 中配置 `externalPrometheus.externalLabelMatchers`（以及可选的 Secret 托管 `headers`），使全部遥测与趋势 PromQL 自动限定到当前集群。唯一例外是 About 页面作用域自检：当前范围内未找到相关指标时，About 可能使用相同租户凭据发起一次带缓存的全局 `count(up)` 探测；若存在上游抓取目标则提示核对过滤条件（`scope_mismatch`），否则显示暂时无法确认（`indeterminate`）。HA 多副本去重由监控查询层（Thanos、VictoriaMetrics、Mimir）负责。详见[安装指南](docs/installation/helm/index.md)。
 
 ## 开始使用
 

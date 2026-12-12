@@ -33,7 +33,8 @@ To install HAMi-WebUI using Helm, ensure you meet these requirements:
 | HAMi-WebUI version | Supported HAMi version | Metrics schema | Notes |
 | --- | --- | --- | --- |
 | <= v1.1.0 | >= 2.4.0, < 2.9.0 | old labels: `deviceuuid`, `devicetype`, `podnamespace`, `podname`, `ctrname` | For existing HAMi deployments before the metrics rename |
-| v1.2.0+ | >= 2.9.0 | new labels: `device_uuid`, `device_type`, `namespace`, `pod`, `container` | Required after the HAMi 2.9.0 metrics rename |
+| >= v1.2.0, < v2.0.0 | >= 2.9.0 | new labels: `device_uuid`, `device_type`, `namespace`, `pod`, `container` | Required after the HAMi 2.9.0 metrics rename |
+| v2.0.0 | 2.10.x, 2.11.x (verified with v2.11.1) | schema-2 `hami_webui_*` + HAMi 2.9.0+ labels | Metrics labels follow HAMi 2.9.0+, while About recognizes 2.10.x and 2.11.x; adds scoped shared-monitoring, pure-K8s MLU/MetaX inventory, MIG layouts, dual-view NVIDIA compute, and Ascend ENPU |
 
 3. External mode requires a reachable Prometheus-compatible HTTP API
    (Prometheus > 2.8.0 or VictoriaMetrics). Using the Chart's `ServiceMonitor`
