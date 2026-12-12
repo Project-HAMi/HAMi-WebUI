@@ -16,6 +16,7 @@ import (
 const (
 	defaultHCUSelector = "hcu=on"
 	defaultDCUSelector = "dcu=on"
+	ModeNativeSharing  = "native-sharing"
 )
 
 // Selectors holds the parsed Kubernetes node label selectors used to separate
@@ -243,9 +244,9 @@ func registrationFacts(raw, node string, hcu bool, idPrefix string, allowIndexed
 				device.AliasId = fmt.Sprintf("%s-dcu-%d", node, number)
 			}
 		}
-		// The common registration's default mode is not this provider's actual mode.
-		device.Mode = ""
-		fact.Known["mode"] = false
+		// The common registration's default mode is replaced with Hygon's native sharing mode.
+		device.Mode = ModeNativeSharing
+		fact.Known["mode"] = true
 		result = append(result, fact)
 	}
 	return result, errors.Join(errs...)

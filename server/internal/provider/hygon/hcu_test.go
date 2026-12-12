@@ -38,9 +38,9 @@ func TestHCURegistrationPreservesPhysicalSerialAndAllocationIdentity(t *testing.
 	if device.Count != 4 || device.Devmem != 65536 || device.Devcore != 100 || device.Type != "HCU-K100_AI" || !device.Health {
 		t.Fatalf("HCU registered capacity/model/health changed: %+v", device)
 	}
-	// The registered mode is a format default, not a HAMi split mode.
-	if device.Mode != "" {
-		t.Fatalf("HCU mode = %q, want none", device.Mode)
+	// The registered mode default is normalized to Hygon's native sharing mode.
+	if device.Mode != ModeNativeSharing {
+		t.Fatalf("HCU mode = %q, want %q", device.Mode, ModeNativeSharing)
 	}
 	if provider.GetProvider() != "HCU" {
 		t.Fatalf("provider = %q, want HCU", provider.GetProvider())
@@ -138,7 +138,7 @@ func TestLegacyDCUInventoryAndAllocationStillUseMinorNumberAlias(t *testing.T) {
 	if err != nil || len(devices) != 1 {
 		t.Fatalf("legacy DCU inventory = %v, %v", devices, err)
 	}
-	if devices[0].ID != "legacy-serial" || devices[0].AliasId != "legacy-dcu-node-dcu-3" || devices[0].Mode != "" {
+	if devices[0].ID != "legacy-serial" || devices[0].AliasId != "legacy-dcu-node-dcu-3" || devices[0].Mode != ModeNativeSharing {
 		t.Fatalf("legacy DCU identity = %+v", devices[0])
 	}
 	pod := &corev1.Pod{
@@ -271,8 +271,8 @@ func TestHCUConfiguredPrefixOwnershipAndCanonicalIdentity(t *testing.T) {
 				if err != nil || len(devices) != 1 {
 					t.Fatalf("FetchDevices() = (%+v, %v)", devices, err)
 				}
-				if devices[0].Mode != "" {
-					t.Fatalf("expected cleared DCU mode, got %+v", devices[0])
+				if devices[0].Mode != ModeNativeSharing {
+					t.Fatalf("expected %q DCU mode, got %+v", ModeNativeSharing, devices[0])
 				}
 				if devices[0].AliasId != tc.wantAllocID {
 					t.Fatalf("FetchDevices alias = %q, want %q (%+v)", devices[0].AliasId, tc.wantAllocID, devices[0])
@@ -587,5 +587,50 @@ func TestLegacyDCUNumericAliasSurvivesIncompleteOrCanceledEnrichment(t *testing.
 	}
 	if got5[0].ID != "DCU-5" || got5[0].AliasId != "legacy-dcu-node-dcu-5" {
 		t.Fatalf("canceled enrichment device = %+v, want ID=DCU-5 AliasId=legacy-dcu-node-dcu-5", got5[0])
+	}
+}
+
+func TestLegacyDCUFetchDevicesPreservesNodeAliasWhenPrometheusMissing(t *testing.T) {
+	promServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer promServer.Close()
+	client, err := prom.NewClient(promServer.URL, time.Second, prom.HTTPConfig{}, log.DefaultLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "legacy-dcu-node",
+			Annotations: map[string]string{
+				RegisterAnnos: "DCU-3,4,32768,100,DCU-K100,0,true:",
+			},
+		},
+	}
+	provider := NewHygon(client, log.NewHelper(log.DefaultLogger), "")
+	devices, err := provider.FetchDevices(node)
+	if err != nil || len(devices) != 1 {
+		t.Fatalf("FetchDevices() = (%+v, %v), want 1 device", devices, err)
+	}
+	if devices[0].AliasId != "legacy-dcu-node-dcu-3" || devices[0].Mode != ModeNativeSharing {
+		t.Fatalf("device = %+v, want AliasId=legacy-dcu-node-dcu-3 Mode=%q", devices[0], ModeNativeSharing)
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "dcu-job",
+			Annotations: map[string]string{
+				util.AssignedNodeAnnotations:    node.Name,
+				"hami.io/dcu-devices-allocated": "DCU-3,DCU,4096,0:;",
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "worker"}}},
+	}
+	kind, slots, err := DecodePodAllocation(pod, node, nil, ParseSelectors("", ""))
+	if err != nil || kind != HygonDCUDevice || len(slots) != 1 || len(slots[0]) != 1 {
+		t.Fatalf("DecodePodAllocation() = (%q, %+v, %v)", kind, slots, err)
+	}
+	if got := slots[0][0]; got.UUID != devices[0].AliasId || got.Usedcores != 0 {
+		t.Fatalf("allocation = %+v, want UUID=%q Usedcores=0", got, devices[0].AliasId)
 	}
 }
