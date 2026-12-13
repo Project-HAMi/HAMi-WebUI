@@ -23,6 +23,7 @@ import (
 	"vgpu/internal/provider/registry"
 	"vgpu/internal/provider/util"
 
+	kratoserrors "github.com/go-kratos/kratos/v2/errors"
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
@@ -1025,6 +1026,67 @@ func BuildPodOwnerMetaFromPods(pods []*corev1.Pod) map[string]biz.PodOwnerMeta {
 	return out
 }
 
+func unavailablePodSource(reason string) error {
+	if reason == "" {
+		return kratoserrors.ServiceUnavailable("POD_SOURCE_UNAVAILABLE", "Pod informer source unavailable")
+	}
+	return kratoserrors.ServiceUnavailable("POD_SOURCE_UNAVAILABLE", fmt.Sprintf("Pod informer source unavailable (%s)", reason))
+}
+
+func (s *informerContinuity) beginPodRead() (uint64, error) {
+	if s == nil {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sourceFailed {
+		return 0, unavailablePodSource(s.sourceFailureReason)
+	}
+	return s.confirmedPodEpoch, nil
+}
+
+// Opening WATCH proves only that a relist reached DeltaFIFO. After an outage,
+// require the caller's own Indexer snapshot to match the current UID/RV set
+// based on the epoch captured when the read started, even if another reader
+// has already caught up.
+func (s *informerContinuity) confirmPodRead(epoch uint64, pods []*corev1.Pod) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sourceFailed {
+		return unavailablePodSource(s.sourceFailureReason)
+	}
+	if epoch == s.failureEpoch {
+		return nil
+	}
+	if !s.ready || len(s.objects) != len(pods) {
+		return unavailablePodSource("consumer_pending")
+	}
+	seen := make(map[string]struct{}, len(pods))
+	for _, pod := range pods {
+		if pod == nil {
+			return unavailablePodSource("consumer_pending")
+		}
+		version, ok := versionOf(pod)
+		if !ok {
+			return unavailablePodSource("consumer_pending")
+		}
+		key := objectKey(pod)
+		if _, dup := seen[key]; dup {
+			return unavailablePodSource("consumer_pending")
+		}
+		expected, exists := s.objects[key]
+		if !exists || expected != version {
+			return unavailablePodSource("consumer_pending")
+		}
+		seen[key] = struct{}{}
+	}
+	s.confirmedPodEpoch = s.failureEpoch
+	return nil
+}
+
 // ListPodOwnerMeta returns the current informer-backed Pod controlling owner, readiness,
 // and spec-complete container summary projection keyed by Pod UID.
 func (r *podRepo) ListPodOwnerMeta(ctx context.Context) (map[string]biz.PodOwnerMeta, error) {
@@ -1034,8 +1096,19 @@ func (r *podRepo) ListPodOwnerMeta(ctx context.Context) (map[string]biz.PodOwner
 	if r == nil || r.podLister == nil {
 		return map[string]biz.PodOwnerMeta{}, nil
 	}
+	var tracker *informerContinuity
+	if r.data != nil && r.data.continuity != nil {
+		tracker = r.data.continuity.pods
+	}
+	epoch, err := tracker.beginPodRead()
+	if err != nil {
+		return nil, err
+	}
 	pods, err := r.podLister.List(labels.Everything())
 	if err != nil {
+		return nil, err
+	}
+	if err := tracker.confirmPodRead(epoch, pods); err != nil {
 		return nil, err
 	}
 	recognized := r.recognizedGPUDispatchResources()
