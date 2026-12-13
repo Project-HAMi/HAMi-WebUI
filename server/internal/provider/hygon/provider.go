@@ -8,6 +8,7 @@ import (
 	"github.com/prometheus/common/model"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,33 @@ func (h *Hygon) GetNodeDevicePluginLabels() (labels.Selector, error) {
 
 func (h *Hygon) GetProvider() string {
 	return HygonDCUDevice
+}
+
+// SameRegistrationInputs reports whether every node field read by legacy DCU
+// registration decoding is unchanged between prev and next. Unrelated node
+// annotations (such as scheduling locks or handshakes) do not invalidate
+// cached Prometheus serial mappings on local-only refreshes.
+func (h *Hygon) SameRegistrationInputs(prev, next *corev1.Node) bool {
+	if prev == nil || next == nil || prev.UID != next.UID || prev.Name != next.Name {
+		return false
+	}
+	if !maps.Equal(prev.Labels, next.Labels) {
+		return false
+	}
+	var snapshot *devicecatalog.Snapshot
+	if h.catalog != nil {
+		snapshot = h.catalog.Snapshot()
+	}
+	configuredKey, _ := configuredRegistrationAnnotation(snapshot)
+	return sameAnnotation(prev, next, RegisterAnnos) &&
+		sameAnnotation(prev, next, HCURegisterAnnos) &&
+		sameAnnotation(prev, next, configuredKey)
+}
+
+func sameAnnotation(prev, next *corev1.Node, key string) bool {
+	prevVal, prevOK := prev.Annotations[key]
+	nextVal, nextOK := next.Annotations[key]
+	return prevOK == nextOK && prevVal == nextVal
 }
 
 type DeviceMeta struct {

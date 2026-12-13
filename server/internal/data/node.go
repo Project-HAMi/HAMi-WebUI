@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-kratos/kratos/v2/log"
@@ -30,14 +31,27 @@ import (
 const defaultNodeRefreshInterval = 30 * time.Second
 
 type nodeRepo struct {
-	data            *Data
-	nodeNotify      chan struct{}
-	refreshInterval time.Duration
-	nodeLister      listerscorev1.NodeLister
-	nodes           map[k8stypes.UID]*biz.Node
-	log             *log.Helper
-	mutex           sync.RWMutex
-	providers       []nodeProvider
+	data                  *Data
+	nodeNotify            chan struct{}
+	refreshInterval       time.Duration
+	nodeLister            listerscorev1.NodeLister
+	nodes                 map[k8stypes.UID]*biz.Node
+	rawNodes              map[k8stypes.UID]*corev1.Node
+	nodeCatalogVersion    uint64
+	log                   *log.Helper
+	mutex                 sync.RWMutex
+	syncMu                sync.Mutex
+	localVersion          atomic.Uint64
+	publishedLocalVersion atomic.Uint64
+	catalogVersion        atomic.Uint64
+	hasSeeded             atomic.Bool
+	providers             []nodeProvider
+}
+
+type nodeReuseSnapshot struct {
+	nodes          map[k8stypes.UID]*biz.Node
+	rawNodes       map[k8stypes.UID]*corev1.Node
+	catalogVersion uint64
 }
 
 type nodeProvider struct {
@@ -81,12 +95,18 @@ func NewNodeRepo(data *Data, providers []nodeProvider, logger log.Logger, catalo
 	}
 	// Subscribe first: the initial node sync must not miss a catalog change.
 	catalog.Subscribe(func(_, _ *devicecatalog.Snapshot) {
-		nodeRepo.notifyNodeChange()
+		nodeRepo.catalogVersion.Add(1)
+		nodeRepo.markLocalChange()
 	})
 	if err := nodeRepo.init(); err != nil {
 		return nil, err
 	}
 	return nodeRepo, nil
+}
+
+func (r *nodeRepo) markLocalChange() {
+	r.localVersion.Add(1)
+	r.notifyNodeChange()
 }
 
 func (r *nodeRepo) notifyNodeChange() {
@@ -127,7 +147,55 @@ func (r *nodeRepo) updateLocalNodes() {
 	}
 }
 
+func (r *nodeRepo) seedLocalNodes() {
+	r.syncLocalNodes()
+}
+
+func (r *nodeRepo) ensureFreshLocalNodes() {
+	if !r.hasSeeded.Load() || r.publishedLocalVersion.Load() == r.localVersion.Load() {
+		return
+	}
+	r.syncLocalNodes()
+}
+
+func (r *nodeRepo) syncLocalNodes() {
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	// Load localVersion before catalogVersion: catalog.Subscribe increments
+	// catalogVersion before markLocalChange, so observing a newer localVersion
+	// guarantees observing the corresponding catalogVersion too.
+	targetVersion := r.localVersion.Load()
+	if r.hasSeeded.Load() && r.publishedLocalVersion.Load() >= targetVersion {
+		return
+	}
+	r.mutex.RLock()
+	reuse := &nodeReuseSnapshot{
+		nodes:          r.nodes,
+		rawNodes:       r.rawNodes,
+		catalogVersion: r.nodeCatalogVersion,
+	}
+	r.mutex.RUnlock()
+	curCatalogVersion := r.catalogVersion.Load()
+	// A pre-canceled context lets ContextProvider implementations decode local
+	// Kubernetes node registrations without blocking on Prometheus.
+	localCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if n, raw, ok := r.buildLocalNodes(localCtx, r.stopChan(), reuse, curCatalogVersion); ok {
+		r.mutex.Lock()
+		if !r.hasSeeded.Load() || r.publishedLocalVersion.Load() < targetVersion {
+			r.nodes = n
+			r.rawNodes = raw
+			r.nodeCatalogVersion = curCatalogVersion
+			r.publishedLocalVersion.Store(targetVersion)
+			r.hasSeeded.Store(true)
+		}
+		r.mutex.Unlock()
+	}
+}
+
 func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
+	startVersion := r.localVersion.Load()
+	curCatalogVersion := r.catalogVersion.Load()
 	baseCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if stopCh != nil {
@@ -150,11 +218,35 @@ func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
 		}
 	}
 
+	if n, raw, ok := r.buildLocalNodes(refreshCtx, stopCh, nil, curCatalogVersion); ok {
+		r.mutex.Lock()
+		if r.hasSeeded.Load() && r.localVersion.Load() != startVersion {
+			// Local Kubernetes state moved ahead while Prometheus enrichment was in
+			// flight; do not overwrite the newer local snapshot with an older pass.
+			r.mutex.Unlock()
+			r.notifyNodeChange()
+			return
+		}
+		r.nodes = n
+		r.rawNodes = raw
+		r.nodeCatalogVersion = curCatalogVersion
+		r.publishedLocalVersion.Store(startVersion)
+		r.mutex.Unlock()
+	}
+}
+
+func (r *nodeRepo) buildLocalNodes(
+	fetchCtx context.Context,
+	stopCh <-chan struct{},
+	reuse *nodeReuseSnapshot,
+	catalogVersion uint64,
+) (map[k8stypes.UID]*biz.Node, map[k8stypes.UID]*corev1.Node, bool) {
 	n := map[k8stypes.UID]*biz.Node{}
+	raw := map[k8stypes.UID]*corev1.Node{}
 	for _, p := range r.providers {
 		select {
 		case <-stopCh:
-			return
+			return nil, nil, false
 		default:
 		}
 		nodes, err := r.nodeLister.List(p.selector)
@@ -162,19 +254,35 @@ func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
 			r.log.Warnf("list node info error: %s", err)
 			continue
 		}
+		providerName := p.GetProvider()
 		for _, node := range nodes {
 			select {
 			case <-stopCh:
-				return
+				return nil, nil, false
 			default:
 			}
-			bizNode := r.fetchNodeInfo(node)
 			if _, ok := n[node.UID]; !ok {
-				n[node.UID] = bizNode
+				n[node.UID] = r.fetchNodeInfo(node)
+				raw[node.UID] = node
+			}
+			// On local-only refreshes, preserve prior Prometheus-enriched devices
+			// (such as legacy DCU serial mappings and Ascend health) whenever this
+			// exact node's registration inputs and the device catalog did not change.
+			if reuse != nil && reuse.catalogVersion == catalogVersion {
+				prevRaw := reuse.rawNodes[node.UID]
+				prevBiz := reuse.nodes[node.UID]
+				if prevRaw != nil && prevBiz != nil && providerCanReuseDevices(p.Provider, prevRaw, node) {
+					for _, prevDev := range prevBiz.Devices {
+						if prevDev.Provider == providerName {
+							n[node.UID].Devices = append(n[node.UID].Devices, prevDev)
+						}
+					}
+					continue
+				}
 			}
 			var devices []*util.DeviceInfo
 			if ctxProvider, ok := p.Provider.(provider.ContextProvider); ok {
-				devices, err = ctxProvider.FetchDevicesContext(refreshCtx, node)
+				devices, err = ctxProvider.FetchDevicesContext(fetchCtx, node)
 			} else {
 				devices, err = p.FetchDevices(node)
 			}
@@ -198,7 +306,7 @@ func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
 					Health:                  device.Health,
 					NodeName:                node.Name,
 					NodeUid:                 string(node.UID),
-					Provider:                p.GetProvider(),
+					Provider:                providerName,
 					Driver:                  device.Driver,
 					MigProfiles:             bizMigProfiles(device.MigProfiles),
 					Unconfigured:            device.Unconfigured,
@@ -206,9 +314,7 @@ func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
 			}
 		}
 	}
-	r.mutex.Lock()
-	r.nodes = n
-	r.mutex.Unlock()
+	return n, raw, true
 }
 
 func bizMigProfiles(profiles []util.MigProfile) []biz.MigProfile {
@@ -251,24 +357,32 @@ func (r *nodeRepo) init() error {
 	if err := r.data.startInformers(); err != nil {
 		return err
 	}
+	r.seedLocalNodes()
 	go r.updateLocalNodes()
 	r.notifyNodeChange()
 	return nil
 }
 
 func (r *nodeRepo) onAddNode(obj interface{}) {
-	r.notifyNodeChange()
+	r.markLocalChange()
 }
 
 func (r *nodeRepo) onUpdateNode(old interface{}, new interface{}) {
 	if !nodeUpdateAffectsInventory(old, new) {
 		return
 	}
-	r.notifyNodeChange()
+	r.markLocalChange()
 }
 
 func (r *nodeRepo) onDeletedNode(obj interface{}) {
-	r.notifyNodeChange()
+	r.markLocalChange()
+}
+
+func providerCanReuseDevices(p provider.Provider, prev, next *corev1.Node) bool {
+	if matcher, ok := p.(provider.RegistrationInputsMatcher); ok {
+		return matcher.SameRegistrationInputs(prev, next)
+	}
+	return !nodeUpdateAffectsInventory(prev, next)
 }
 
 func nodeUpdateAffectsInventory(oldObj, newObj interface{}) bool {
@@ -352,6 +466,7 @@ func (r *nodeRepo) fetchNodeInfo(node *corev1.Node) *biz.Node {
 }
 
 func (r *nodeRepo) ListAll(context.Context) ([]*biz.Node, error) {
+	r.ensureFreshLocalNodes()
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 	var nodeList []*biz.Node
@@ -362,6 +477,7 @@ func (r *nodeRepo) ListAll(context.Context) ([]*biz.Node, error) {
 }
 
 func (r *nodeRepo) GetNode(_ context.Context, uid string) (*biz.Node, error) {
+	r.ensureFreshLocalNodes()
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 	node, ok := r.nodes[k8stypes.UID(uid)]
@@ -372,6 +488,7 @@ func (r *nodeRepo) GetNode(_ context.Context, uid string) (*biz.Node, error) {
 }
 
 func (r *nodeRepo) ListAllDevices(context.Context) ([]*biz.DeviceInfo, error) {
+	r.ensureFreshLocalNodes()
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 	var deviceList []*biz.DeviceInfo
@@ -385,6 +502,7 @@ func (r *nodeRepo) FindDeviceByAliasId(aliasId string) (*biz.DeviceInfo, error) 
 	if aliasId == "" {
 		return nil, errors.New("empty device alias")
 	}
+	r.ensureFreshLocalNodes()
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 	for _, node := range r.nodes {

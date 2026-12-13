@@ -206,19 +206,10 @@ const namespaceFacetOptions = computed(() => {
   }
   return [...names]
     .sort((a, b) => a.localeCompare(b))
-    .map((ns) => {
-      const count = counts && Object.hasOwn(counts, ns) && Number.isInteger(counts[ns]) && counts[ns] >= 0
-        ? counts[ns]
-        : undefined;
-      return {
-        value: ns,
-        label: ns,
-        ...(count !== undefined ? {
-          count,
-          countLabel: t('task.workloadCount', { count }, count),
-        } : {}),
-      };
-    });
+    .map((ns) => ({
+      value: ns,
+      label: ns,
+    }));
 });
 const nodeFacetOptions = computed(() => rawNodes.value.map((node) => ({
   value: node.name,

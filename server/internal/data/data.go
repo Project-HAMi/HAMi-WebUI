@@ -19,8 +19,10 @@ import (
 )
 
 const (
-	informerResyncPeriod     = time.Hour
-	informerCacheSyncTimeout = 30 * time.Second
+	informerResyncPeriod = time.Hour
+	// Allow up to two minutes per sync stage (nodes, then pods) so cold starts on
+	// large clusters fit comfortably inside the five-minute Helm startup probe.
+	informerCacheSyncTimeout = 2 * time.Minute
 )
 
 // ProviderSet is data providers.

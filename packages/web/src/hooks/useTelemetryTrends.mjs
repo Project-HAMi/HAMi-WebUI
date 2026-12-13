@@ -108,6 +108,21 @@ function hasRequiredScopeParams(scope, params) {
   return false;
 }
 
+function sharedStepSeconds(drawableGroups, groupSteps) {
+  if (drawableGroups.size === 0) return null;
+  let shared = null;
+  for (const gKey of drawableGroups) {
+    const step = groupSteps.get(gKey);
+    if (!Number.isFinite(step) || step <= 0) return null;
+    if (shared === null) {
+      shared = step;
+    } else if (shared !== step) {
+      return null;
+    }
+  }
+  return shared;
+}
+
 /**
  * Subscribe a reactive chart series list to /api/v1/telemetry/trends.
  */
@@ -118,6 +133,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
   let activeController = null;
   let resolvedScopeKey = null;
   let drawableGroups = new Set();
+  let groupSteps = new Map();
   const metricGroups = groupIndicesBySection(metrics);
 
   const resolvedParams = computed(() => {
@@ -151,6 +167,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
     if (!hasRequiredScopeParams(currentScope, currentParams)) {
       resolvedScopeKey = null;
       drawableGroups = new Set();
+      groupSteps = new Map();
       data.value = initialSeries(metrics);
       stepSeconds.value = null;
       return;
@@ -159,6 +176,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
     const sameScope = resolvedScopeKey === currentKey;
     if (!sameScope) {
       drawableGroups = new Set();
+      groupSteps = new Map();
       stepSeconds.value = null;
     }
     data.value = metrics.map((config, index) => (
@@ -184,7 +202,8 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
 
       const projected = projectTrendSeries(reply, metrics);
       const nextSeries = new Array(metrics.length);
-      let appliedReply = false;
+      const parsedStep = Number(reply?.stepSeconds);
+      const replyStep = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : null;
       for (const [gKey, indices] of metricGroups.entries()) {
         const wasDrawable = sameScope && drawableGroups.has(gKey);
         const groupProjected = indices.map((index) => projected[index]);
@@ -198,7 +217,6 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
           }
           continue;
         }
-        appliedReply = true;
         for (const index of indices) {
           nextSeries[index] = {
             ...projected[index],
@@ -206,16 +224,16 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
             refreshError: null,
           };
         }
-        if (hasDrawableOutcome(groupProjected)) drawableGroups.add(gKey);
-        else drawableGroups.delete(gKey);
+        if (hasDrawableOutcome(groupProjected)) {
+          drawableGroups.add(gKey);
+          groupSteps.set(gKey, replyStep);
+        } else {
+          drawableGroups.delete(gKey);
+          groupSteps.delete(gKey);
+        }
       }
 
-      if (appliedReply) {
-        const parsedStep = Number(reply?.stepSeconds);
-        stepSeconds.value = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : null;
-      } else if (drawableGroups.size === 0) {
-        stepSeconds.value = null;
-      }
+      stepSeconds.value = sharedStepSeconds(drawableGroups, groupSteps);
       data.value = nextSeries;
       resolvedScopeKey = currentKey;
     } catch (error) {
@@ -228,9 +246,12 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
             ? { ...data.value[index], refreshing: false, refreshError: error }
             : { ...metrics[index], status: REQUEST_STATUS.ERROR, data: [], refreshing: false, refreshError: null };
         }
-        if (!wasDrawable) drawableGroups.delete(gKey);
+        if (!wasDrawable) {
+          drawableGroups.delete(gKey);
+          groupSteps.delete(gKey);
+        }
       }
-      if (drawableGroups.size === 0) stepSeconds.value = null;
+      stepSeconds.value = sharedStepSeconds(drawableGroups, groupSteps);
       data.value = nextSeries;
       resolvedScopeKey = currentKey;
     } finally {

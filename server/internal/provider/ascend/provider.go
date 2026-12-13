@@ -7,6 +7,8 @@ import (
 	"github.com/prometheus/common/model"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -38,6 +40,67 @@ func (a *Ascend) GetNodeDevicePluginLabels() (labels.Selector, error) {
 
 func (a *Ascend) GetProvider() string {
 	return AscendDevice
+}
+
+// SameRegistrationInputs reports whether every node field read by Ascend
+// registration decoding is unchanged between prev and next. Unrelated node
+// annotations (such as scheduling locks) do not invalidate cached Prometheus
+// health on local-only refreshes.
+func (a *Ascend) SameRegistrationInputs(prev, next *corev1.Node) bool {
+	if prev == nil || next == nil || prev.UID != next.UID || prev.Name != next.Name {
+		return false
+	}
+	if !maps.Equal(prev.Labels, next.Labels) {
+		return false
+	}
+	if !sameAnnotation(prev, next, NodeHamiCoreAnnotation) || !sameAnnotation(prev, next, NodeENPUAnnotation) {
+		return false
+	}
+	var snapshot *devicecatalog.Snapshot
+	if a.catalog != nil {
+		snapshot = a.catalog.Snapshot()
+	}
+	prevWords := ascendRegistrationWords(prev, snapshot)
+	nextWords := ascendRegistrationWords(next, snapshot)
+	if !slices.Equal(prevWords, nextWords) {
+		return false
+	}
+	for _, word := range prevWords {
+		if !sameAnnotation(prev, next, registerAnnotationPrefix+word) {
+			return false
+		}
+		if len(prevWords) > 1 && !sameAnnotation(prev, next, handshakeAnnotationPrefix+word) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameAnnotation(prev, next *corev1.Node, key string) bool {
+	prevVal, prevOK := prev.Annotations[key]
+	nextVal, nextOK := next.Annotations[key]
+	return prevOK == nextOK && prevVal == nextVal
+}
+
+func ascendRegistrationWords(node *corev1.Node, snapshot *devicecatalog.Snapshot) []string {
+	words := map[string]bool{}
+	for _, word := range snapshot.AscendCommonWords() {
+		if _, ok := node.Annotations[registerAnnotationPrefix+word]; ok {
+			words[word] = true
+		}
+	}
+	for annotationKey := range node.Annotations {
+		word := strings.TrimPrefix(annotationKey, registerAnnotationPrefix)
+		if strings.HasPrefix(annotationKey, registerAnnotationPrefix) && strings.HasPrefix(word, legacyCommonWordPrefix) {
+			words[word] = true
+		}
+	}
+	ordered := make([]string, 0, len(words))
+	for word := range words {
+		ordered = append(ordered, word)
+	}
+	sort.Strings(ordered)
+	return ordered
 }
 
 type DeviceMeta struct {
@@ -132,25 +195,9 @@ func decodeRegisteredDevices(node *corev1.Node, snapshot *devicecatalog.Snapshot
 	candidates := make(map[string]candidate)
 	caps := ResolveNodeCapabilities(node, snapshot)
 	mode := caps.SplitMode()
-	words := map[string]bool{}
-	for _, word := range snapshot.AscendCommonWords() {
-		if _, ok := node.Annotations[registerAnnotationPrefix+word]; ok {
-			words[word] = true
-		}
-	}
-	for annotationKey := range node.Annotations {
-		word := strings.TrimPrefix(annotationKey, registerAnnotationPrefix)
-		if strings.HasPrefix(annotationKey, registerAnnotationPrefix) && strings.HasPrefix(word, legacyCommonWordPrefix) {
-			words[word] = true
-		}
-	}
-	annotationKeys := make([]string, 0, len(words))
-	for word := range words {
-		annotationKeys = append(annotationKeys, registerAnnotationPrefix+word)
-	}
-	sort.Strings(annotationKeys)
-	for _, annotationKey := range annotationKeys {
-		commonWord := strings.TrimPrefix(annotationKey, registerAnnotationPrefix)
+	words := ascendRegistrationWords(node, snapshot)
+	for _, commonWord := range words {
+		annotationKey := registerAnnotationPrefix + commonWord
 		_, configured := snapshot.AscendModel(commonWord)
 		annotation := node.Annotations[annotationKey]
 		nodeDevices, err := util.UnMarshalNodeDevices(annotation)

@@ -23,7 +23,7 @@
           <h2 class="sd-title">{{ identityPod.name }}</h2>
           <div class="sd-header-actions">
             <t-button
-              v-if="!identityError"
+              v-if="!hideDiagnosis"
               class="sd-ghost-btn"
               variant="text"
               size="small"
@@ -50,22 +50,22 @@
         </div>
 
         <div class="sd-meta-line">
-          <span v-if="!identityError" class="sd-state" :class="`is-${tone}`" data-testid="sd-stage">
+          <span v-if="!hideDiagnosis" class="sd-state" :class="`is-${tone}`" data-testid="sd-stage">
             <svg-icon v-if="stageIcon" :icon="stageIcon" class="sd-state-icon" aria-hidden="true" />
             <span v-else class="sd-dot" aria-hidden="true" />
             <span>{{ t(stageLabelKey) }}</span>
           </span>
-          <span v-if="!identityError" class="sd-sep" aria-hidden="true" />
+          <span v-if="!hideDiagnosis" class="sd-sep" aria-hidden="true" />
           <span class="sd-meta-mono">{{ identityPod.namespace }}</span>
           <template v-if="containerName">
             <span class="sd-sep" aria-hidden="true" />
             <span class="sd-meta-mono">{{ containerName }}</span>
           </template>
-          <template v-if="!identityError && pod.schedulerName">
+          <template v-if="!hideDiagnosis && pod.schedulerName">
             <span class="sd-sep" aria-hidden="true" />
             <span class="sd-meta-mono">{{ pod.schedulerName }}</span>
           </template>
-          <template v-if="!identityError && waitDuration">
+          <template v-if="!hideDiagnosis && waitDuration">
             <span class="sd-sep" aria-hidden="true" />
             <span class="sd-meta-num">{{ t('scheduling.waitedFor', { duration: waitDuration }) }}</span>
           </template>
@@ -80,7 +80,9 @@
         </div>
       </header>
 
-      <p v-if="identityError" class="sd-notice" role="alert">{{ t(`scheduling.${identityError}`) }}</p>
+      <p v-if="loading && diagnosisInvalidated" class="sd-status-line" role="status">{{ t('scheduling.loading') }}</p>
+      <p v-else-if="identityError" class="sd-notice" role="alert">{{ t(`scheduling.${identityError}`) }}</p>
+      <p v-else-if="diagnosisInvalidated" class="sd-notice" role="alert">{{ t('scheduling.loadFailed') }}</p>
       <template v-else>
         <p v-if="loadError" class="sd-notice" role="alert">{{ t(response ? 'scheduling.previous' : 'scheduling.loadFailed') }}</p>
 
@@ -444,6 +446,8 @@ const response = ref(null);
 const loading = ref(false);
 const loadError = ref(false);
 const identityError = ref('');
+const diagnosisInvalidated = ref(false);
+const hideDiagnosis = computed(() => Boolean(identityError.value) || diagnosisInvalidated.value);
 const copyStatus = ref('');
 const copiedKey = ref('');
 const showAllEvents = ref(false);
@@ -646,14 +650,21 @@ const refresh = async () => {
     response.value = result;
     now.value = Date.now();
     identityError.value = '';
+    diagnosisInvalidated.value = false;
     syncRecordsOpen();
     syncConstraintsOpen();
     emit('updated', result.pod);
   } catch (error) {
     if (requestController.signal.aborted || current !== generation) return;
     const kind = getSchedulingDetailError(error);
-    if (['gone', 'recreated'].includes(kind)) identityError.value = kind;
-    else loadError.value = true;
+    if (['gone', 'recreated', 'notConfigured'].includes(kind)) {
+      identityError.value = kind;
+      response.value = null;
+      diagnosisInvalidated.value = true;
+    } else {
+      identityError.value = '';
+      loadError.value = true;
+    }
   } finally {
     if (controller === requestController) controller = null;
     if (current === generation) loading.value = false;
@@ -707,6 +718,7 @@ watch(() => schedulingIdentity(props.identityPod || {}), () => {
   response.value = null;
   loading.value = false;
   identityError.value = '';
+  diagnosisInvalidated.value = false;
   loadError.value = false;
   copyStatus.value = '';
   copiedKey.value = '';

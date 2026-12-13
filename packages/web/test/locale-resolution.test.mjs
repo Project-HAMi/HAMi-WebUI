@@ -65,7 +65,7 @@ test('English and Chinese expose the same translation keys', () => {
   assert.deepEqual(leafKeyPaths(en), leafKeyPaths(zh));
 });
 
-test('PR 2 workload and overview locale keys align across English and Chinese', () => {
+test('workload and overview locale keys align across English and Chinese', () => {
   const requiredKeys = [
     ['task.group.unreadyCount', en.task.group.unreadyCount, zh.task.group.unreadyCount],
     ['task.group.schedulingResourceNamesHint', en.task.group.schedulingResourceNamesHint, zh.task.group.schedulingResourceNamesHint],
