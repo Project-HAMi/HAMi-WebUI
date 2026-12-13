@@ -83,15 +83,18 @@ To set up the HAMi-WebUI Helm repository so that you download the correct HAMi-W
      --set externalPrometheus.enabled=true \
      --set-string externalPrometheus.address="${PROMETHEUS_ADDRESS}" \
      --set-string serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
-     --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
-     --set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
+     --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
    ```
 
    Replace both placeholders. This example uses an existing
    kube-prometheus-stack release whose default selector is
    `release=<Helm release>`. If your Prometheus uses another selector, apply its
-   labels to all three ServiceMonitors instead. Its
+   labels to the enabled ServiceMonitors instead. Its
    `serviceMonitorNamespaceSelector` must include the HAMi-WebUI namespace.
+   The bundled `dcgm-exporter` subchart is disabled by default; on NVIDIA
+   clusters that do not already deploy a `dcgm-exporter`, also add
+   `--set dcgm-exporter.enabled=true` and
+   `--set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"`.
    Do not copy the `main` values file into an older Chart release.
 
 3. Verify both the workload and the scrape contract:
@@ -132,18 +135,35 @@ Chart 2 replaces the Chart 1.x frontend/backend image pair with one application
 image and one container. This is an intentional major-version boundary: do not
 pass a Chart 1.x values file to Chart 2 and do not use `--reuse-values`.
 
-First save the values and revision used by the current release:
+First save the effective values, rendered manifest, and revision used by the
+current release (use `-a` so Chart 1.x defaults such as `dcgm-exporter.enabled: true`
+are visible):
 
 ```bash
-helm get values my-hami-webui --namespace kube-system --output yaml > values-v1-backup.yaml
+helm get values my-hami-webui --namespace kube-system -a --output yaml > values-v1-backup.yaml
+helm get manifest my-hami-webui --namespace kube-system > manifest-v1-backup.yaml
 helm history my-hami-webui --namespace kube-system
 ```
 
 Create a new `values-v2.yaml` from the Chart 2 defaults, then copy only the
-settings you still need. Chart 2 supports external Prometheus authentication
-and TLS settings, ServiceMonitor labels, Ingress, scheduling, security contexts,
-`frontend.basePath`, and `frontend.frameAncestors`; copy only settings that are
-actually present in your deployment.
+settings you still need. Chart 2 disables the bundled DCGM exporter by default.
+If your Chart 1.x release relied on its DaemonSet, enable it in the existing
+`dcgm-exporter` section of `values-v2.yaml` before upgrading with `--reset-values`:
+
+```yaml
+dcgm-exporter:
+  enabled: true
+```
+
+Carry over its `nodeSelector` and `serviceMonitor` labels. If you scrape without
+the Operator, also set `enabled: false` under the exporter's `serviceMonitor`
+section. Leave the exporter disabled if another deployment provides it.
+
+Chart 2 also supports
+external Prometheus authentication and TLS settings, ServiceMonitor labels,
+Ingress, scheduling, security contexts, `frontend.basePath`, and
+`frontend.frameAncestors`; copy only settings that are actually present in your
+deployment.
 
 Do not copy these Chart 1.x settings:
 
@@ -214,7 +234,7 @@ guessed Service that the Chart never created.
 
 The recommended production path is an independently managed Prometheus and
 Prometheus Operator. Enable `externalPrometheus` as shown in the installation
-command, then make the Operator's Prometheus resource select all three generated
+command, then make the Operator's Prometheus resource select the enabled
 ServiceMonitors and their namespaces. Keep this Chart's `hamiServiceMonitor`
 enabled and leave the HAMi Chart's `prometheus.enabled=false` default: this
 monitor sets `honorLabels: true`. Disable it only when another selected monitor
@@ -441,7 +461,8 @@ running Prometheus resource must select their labels through
 `serviceMonitorSelector` and must select the HAMi-WebUI namespace through
 `serviceMonitorNamespaceSelector`. A common kube-prometheus-stack installation
 selects `release=<its Helm release>`; the first-install command above applies
-that label to all three generated ServiceMonitors.
+that label to the WebUI and HAMi ServiceMonitors. If you enable the bundled
+DCGM exporter, apply the same label to its ServiceMonitor as shown above.
 
 HAMi's vgpu-monitor exposes workload identity as `namespace`, `pod`, and
 `container`. When Prometheus adds scrape-target labels with the same names and
@@ -477,7 +498,10 @@ leave HAMi's `prometheus.enabled=false`. Use another owner only after confirming
 that its monitor preserves the workload labels, and select exactly one.
 
 For a Prometheus installation without the Operator, keep external mode enabled
-but turn off every Operator custom resource:
+and turn off the Operator custom resources (the bundled `dcgm-exporter` subchart
+is already disabled by default). To opt in without a ServiceMonitor, add
+`--set dcgm-exporter.enabled=true --set dcgm-exporter.serviceMonitor.enabled=false`
+to the install command:
 
 ```yaml
 externalPrometheus:
@@ -487,9 +511,6 @@ serviceMonitor:
   enabled: false
 hamiServiceMonitor:
   enabled: false
-dcgm-exporter:
-  serviceMonitor:
-    enabled: false
 ```
 
 The manually managed scrape configuration must collect all of these targets:
@@ -554,17 +575,19 @@ when external DCGM profiling is enabled for MIG container utilization and
 slice-weighted whole-card MIG utilization.
 
 The bundled `dcgm-exporter` subchart stays on `3.5.0` for broad baseline
-compatibility. If the cluster already runs an NVIDIA GPU Operator
-`dcgm-exporter`, reuse that exporter and disable the bundled subchart
-(`dcgm-exporter.enabled=false`) rather than installing a second collector. On
-MIG clusters that also want whole-card parent temperature and power sensors
-alongside MIG metrics, ensure the reused or standalone external `dcgm-exporter`
-is `4.10.0+` (with `dcgm-exporter.enabled=false`) and verify that the selected
-Prometheus scrapes that target. If a **custom** counter CSV is configured on
-`dcgm-exporter` `4.8.3` or `4.8.4`, select `DCGM_FI_DEV_GPU_UTIL` instead of
-`DCGM_FI_DEV_GPU_UTIL_RATIO`: those two releases map the `_RATIO` name to the
-legacy percentage field, so a ratio-based decoder cannot distinguish `1%` from
-`100%`.
+compatibility and is **disabled by default** (`dcgm-exporter.enabled=false`). If
+the cluster already runs an NVIDIA GPU Operator `dcgm-exporter`, leave the
+bundled subchart disabled and reuse that exporter rather than installing a
+second collector. On NVIDIA clusters without an existing `dcgm-exporter`, enable
+the bundled subchart with `--set dcgm-exporter.enabled=true` (and confirm it is
+scraped by the selected Prometheus). On MIG clusters that also want whole-card
+parent temperature and power sensors alongside MIG metrics, leave
+`dcgm-exporter.enabled=false`, deploy a standalone external `dcgm-exporter`
+`4.10.0+`, and verify that the selected Prometheus scrapes that target. If a
+**custom** counter CSV is configured on `dcgm-exporter` `4.8.3` or `4.8.4`,
+select `DCGM_FI_DEV_GPU_UTIL` instead of `DCGM_FI_DEV_GPU_UTIL_RATIO`: those two
+releases map the `_RATIO` name to the legacy percentage field, so a ratio-based
+decoder cannot distinguish `1%` from `100%`.
 
 For HAMi-core NVIDIA workloads, also query `hami_container_device_utilization_ratio`
 while a workload is active (for MIG workloads, container compute utilization comes

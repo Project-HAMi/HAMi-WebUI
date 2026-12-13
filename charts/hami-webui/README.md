@@ -76,7 +76,7 @@ The command removes all the Kubernetes components associated with the chart and 
 | affinity | object | `{}`                                                                               |  |
 | ascend.annotationlessPodMode | string | `"unknown"` | How to read Ascend Pods without `huawei.com/vnpu-mode` on `hami-vnpu-core` nodes: `unknown`, `node` (ascend-device-plugin v1.4.1 and later) or `template` (v1.4.0). See the [Ascend guide](../../docs/providers/ascend.md). |
 | backend.http.timeout | string | `"60s"` | Timeout applied to each incoming API request context. |
-| dcgm-exporter.enabled | bool | `true`                                                                             |  |
+| dcgm-exporter.enabled | bool | `false` | Deploy the bundled NVIDIA `dcgm-exporter` subchart (`3.5.0`). Disabled by default; enable only on NVIDIA clusters without an existing `dcgm-exporter`. |
 | dcgm-exporter.nodeSelector.gpu | string | `"on"`                                                                             |  |
 | dcgm-exporter.serviceMonitor.additionalLabels.jobRelease | string | `"hami-webui-prometheus"`                                                          |  |
 | dcgm-exporter.serviceMonitor.enabled | bool | `true`                                                                             | Create a DCGM ServiceMonitor; disable in raw/manual scrape mode. |
@@ -199,17 +199,26 @@ values.
 
 ### 1. About `dcgm-exporter`
 
-If `dcgm-exporter` is already installed in your cluster (for example, managed by
-the NVIDIA GPU Operator), disable HAMi-WebUI's bundled subchart so only the
-existing exporter runs:
+The bundled `dcgm-exporter` subchart (`3.5.0`) is **disabled by default** so
+clusters that already run `dcgm-exporter` (for example, managed by the NVIDIA
+GPU Operator), non-NVIDIA clusters, and raw-scrape installations do not deploy a
+conflicting collector.
+
+If your NVIDIA cluster does not already run a `dcgm-exporter`, enable the
+bundled subchart explicitly:
 
 ```yaml
 dcgm-exporter:
-  enabled: false
+  enabled: true
 ```
 
-Verify that the selected Prometheus scrapes that existing `dcgm-exporter`
-target with the presence query `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}`,
+On NVIDIA MIG clusters that also need whole-card parent temperature and power
+sensors, keep `dcgm-exporter.enabled: false` and deploy an external
+`dcgm-exporter` `4.10.0+`.
+
+Verify that the selected Prometheus scrapes exactly one `dcgm-exporter` target
+per GPU with `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}` (or
+`{__name__=~"DCGM_FI_DEV_FB_USED(_BYTES)?",GPU_I_ID!=""}` on pure-MIG nodes),
 which matches both legacy (`3.x` through `4.8.4`) and `4.9.0+` default metric
 names. If an external `dcgm-exporter` `4.8.3` or `4.8.4` installation uses a
 custom collector CSV, select `DCGM_FI_DEV_GPU_UTIL` rather than

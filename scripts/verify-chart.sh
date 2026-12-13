@@ -75,10 +75,27 @@ service_monitor_render="$(render_template templates/servicemonitor.yaml)"
 hami_service_monitor_render="$(render_template templates/hamiservicemonitor.yaml)"
 dcgm_service_monitor_render="$(helm template test "${work_dir}/hami-webui" \
   --namespace hami-webui-test \
+  --set 'dcgm-exporter.enabled=true' \
   --show-only charts/dcgm-exporter/templates/service-monitor.yaml)"
+default_full_render="$(helm template test "${work_dir}/hami-webui" \
+  --namespace hami-webui-test)"
+if grep -Fq 'kind: DaemonSet' <<<"${default_full_render}" ||
+  grep -Fq '# Source: hami-webui/charts/dcgm-exporter/' <<<"${default_full_render}"; then
+  echo "Default Chart 2 render must leave bundled dcgm-exporter disabled" >&2
+  exit 1
+fi
 default_deployment_render="$(render_template templates/deployment.yaml)"
 default_config_render="$(render_template templates/configmap.yaml)"
 default_install_notes_render="$(render_template templates/test-install-notes.yaml)"
+if ! grep -Fq 'bundled dcgm-exporter subchart is disabled by default' <<<"${default_install_notes_render}"; then
+  echo "Default install notes must explain that bundled dcgm-exporter is disabled by default" >&2
+  exit 1
+fi
+dcgm_enabled_install_notes_render="$(render_template templates/test-install-notes.yaml --set 'dcgm-exporter.enabled=true')"
+if grep -Fq 'bundled dcgm-exporter subchart is disabled by default' <<<"${dcgm_enabled_install_notes_render}"; then
+  echo "Install notes must omit the disabled-dcgm-exporter notice when dcgm-exporter.enabled=true" >&2
+  exit 1
+fi
 
 deployment_containers="$(awk '
   /^      containers:$/ { in_containers = 1; next }
@@ -378,12 +395,24 @@ raw_prometheus_render="$(helm template test "${work_dir}/hami-webui" \
   --set 'externalPrometheus.enabled=true' \
   --set-string "externalPrometheus.address=${external_address}" \
   --set 'serviceMonitor.enabled=false' \
-  --set 'hamiServiceMonitor.enabled=false' \
-  --set 'dcgm-exporter.serviceMonitor.enabled=false')"
+  --set 'hamiServiceMonitor.enabled=false')"
 if grep -Fq 'kind: ServiceMonitor' <<<"${raw_prometheus_render}" ||
-  ! grep -Fq 'kind: DaemonSet' <<<"${raw_prometheus_render}" ||
+  grep -Fq 'kind: DaemonSet' <<<"${raw_prometheus_render}" ||
   ! grep -Fq "address: ${external_address}" <<<"${raw_prometheus_render}"; then
-  echo "Manual-scrape mode did not remove only the Operator custom resources" >&2
+  echo "Manual-scrape default mode must render no ServiceMonitor and no bundled dcgm-exporter DaemonSet" >&2
+  exit 1
+fi
+raw_prometheus_with_dcgm_render="$(helm template test "${work_dir}/hami-webui" \
+  --set 'externalPrometheus.enabled=true' \
+  --set-string "externalPrometheus.address=${external_address}" \
+  --set 'serviceMonitor.enabled=false' \
+  --set 'hamiServiceMonitor.enabled=false' \
+  --set 'dcgm-exporter.enabled=true' \
+  --set 'dcgm-exporter.serviceMonitor.enabled=false')"
+if grep -Fq 'kind: ServiceMonitor' <<<"${raw_prometheus_with_dcgm_render}" ||
+  ! grep -Fq 'kind: DaemonSet' <<<"${raw_prometheus_with_dcgm_render}" ||
+  ! grep -Fq "address: ${external_address}" <<<"${raw_prometheus_with_dcgm_render}"; then
+  echo "Manual-scrape mode with bundled dcgm-exporter enabled did not remove only the Operator custom resources" >&2
   exit 1
 fi
 
@@ -1169,7 +1198,7 @@ done
 
 # Minimal RBAC hard gate: render with shipped defaults (before upgrade mutation) and verify
 # exact least-privilege RBAC objects, namespaces, subjects, roleRefs, and no aggregationRule.
-all_default_manifests="$(helm template test "${work_dir}/hami-webui" --namespace hami-webui-test --set dcgm-exporter.enabled=false)"
+all_default_manifests="$(helm template test "${work_dir}/hami-webui" --namespace hami-webui-test)"
 python3 - "${all_default_manifests}" <<'PY'
 import sys
 import yaml

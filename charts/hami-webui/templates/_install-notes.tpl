@@ -39,4 +39,12 @@
   echo "Visit http://127.0.0.1:3000{{ $basePath }} to use HAMi-WebUI"
   kubectl --namespace {{ $namespace }} port-forward service/{{ $fullName }} 3000:http
 {{- end }}
+{{- $dcgm := default (dict) (index .Values "dcgm-exporter") -}}
+{{- if not (get $dcgm "enabled") }}
+
+NOTE: The bundled dcgm-exporter subchart is disabled by default. On NVIDIA
+clusters without an existing dcgm-exporter (such as NVIDIA GPU Operator), enable
+it with --set dcgm-exporter.enabled=true, or deploy an external dcgm-exporter
+4.10.0+ for MIG parent-card temperature and power sensors.
+{{- end }}
 {{- end -}}
