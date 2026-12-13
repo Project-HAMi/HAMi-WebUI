@@ -28,7 +28,7 @@ if docker buildx imagetools inspect "${target_reference}" --raw >"${raw_file}" 2
   exit 0
 fi
 
-release_is_not_found_error "${error_file}" || {
+release_is_image_not_found_error "${error_file}" || {
   cat "${error_file}" >&2
   release_die "cannot determine whether ${target_reference} exists"
 }

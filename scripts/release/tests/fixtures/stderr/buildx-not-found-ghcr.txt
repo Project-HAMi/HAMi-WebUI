@@ -1,0 +1,1 @@
+ERROR: ghcr.io/project-hami/hami-webui:v0.0.0-nonexistent: not found

@@ -23,7 +23,7 @@ if tag_record="$(gh api "repos/${repository}/git/ref/tags/${tag}" 2>"${tag_error
   fi
   [[ "${tag_sha}" == "${target_sha}" ]] || \
     release_die "Git tag ${tag} already points to ${tag_sha}"
-elif ! release_is_not_found_error "${tag_error}"; then
+elif ! release_is_gh_not_found_error "${tag_error}"; then
   cat "${tag_error}" >&2
   release_die "cannot determine whether Git tag ${tag} exists"
 fi

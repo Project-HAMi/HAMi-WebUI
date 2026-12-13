@@ -28,8 +28,11 @@ jobs:
           filters: |
             release:
               - '.github/workflows/ci.yaml'
-              - '.github/workflows/release.yaml'
+              - '.github/workflows/pr-chart.yaml'
+              - '.github/workflows/pr-frontend.yaml'
+              - '.github/workflows/pr-go.yaml'
               - '.github/workflows/pr-release.yaml'
+              - '.github/workflows/release.yaml'
               - 'charts/hami-webui/Chart.yaml'
               - 'charts/hami-webui/README.md'
               - 'docs/installation/helm/index.md'
@@ -57,7 +60,7 @@ jobs:
           echo "${tool_dir}" >>"${GITHUB_PATH}"
 
       - name: Validate workflow syntax and expressions
-        run: actionlint .github/workflows/ci.yaml .github/workflows/release.yaml .github/workflows/pr-release.yaml
+        run: actionlint .github/workflows/*.yaml
 
       - name: Check release shell scripts
         run: shellcheck scripts/verify-install-docs.sh scripts/release/*.sh scripts/release/tests/*.sh
@@ -74,8 +77,12 @@ jobs:
     if: needs.changes.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      artifact_prefix: ${{ steps.fixtures.outputs.artifact_prefix }}
+      pages_artifact: ${{ steps.fixtures.outputs.pages_artifact }}
     steps:
       - name: Create distinct handoff fixtures
+        id: fixtures
         run: |
           mkdir -p "${RUNNER_TEMP}/artifact-contract/part-a"
           mkdir -p "${RUNNER_TEMP}/artifact-contract/part-b"
@@ -83,11 +90,15 @@ jobs:
           printf 'artifact-part-a\n' >"${RUNNER_TEMP}/artifact-contract/part-a/part-a.txt"
           printf 'artifact-part-b\n' >"${RUNNER_TEMP}/artifact-contract/part-b/part-b.txt"
           printf 'pages-artifact-v5\n' >"${RUNNER_TEMP}/artifact-contract/pages/index.html"
+          {
+            echo "artifact_prefix=pr-release-artifact-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "pages_artifact=pr-release-pages-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >>"${GITHUB_OUTPUT}"
 
       - name: Upload part A
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pr-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}-part-a
+          name: ${{ steps.fixtures.outputs.artifact_prefix }}-part-a
           path: ${{ runner.temp }}/artifact-contract/part-a/
           if-no-files-found: error
           retention-days: 1
@@ -95,7 +106,7 @@ jobs:
       - name: Upload part B
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pr-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}-part-b
+          name: ${{ steps.fixtures.outputs.artifact_prefix }}-part-b
           path: ${{ runner.temp }}/artifact-contract/part-b/
           if-no-files-found: error
           retention-days: 1
@@ -103,7 +114,7 @@ jobs:
       - name: Upload Pages fixture
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          name: pr-release-pages-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.fixtures.outputs.pages_artifact }}
           path: ${{ runner.temp }}/artifact-contract/pages/
           retention-days: 1
 
@@ -122,20 +133,20 @@ jobs:
       - name: Download one part by name
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: pr-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}-part-a
+          name: ${{ needs.artifact-producer.outputs.artifact_prefix }}-part-a
           path: ${{ runner.temp }}/artifact-contract/by-name
 
       - name: Download and merge all parts by pattern
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: pr-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}-part-*
+          pattern: ${{ needs.artifact-producer.outputs.artifact_prefix }}-part-*
           path: ${{ runner.temp }}/artifact-contract/merged
           merge-multiple: true
 
       - name: Download through the authenticated handoff path
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: pr-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}-part-b
+          name: ${{ needs.artifact-producer.outputs.artifact_prefix }}-part-b
           path: ${{ runner.temp }}/artifact-contract/authenticated
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
@@ -143,7 +154,7 @@ jobs:
       - name: Download the Pages fixture
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: pr-release-pages-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.artifact-producer.outputs.pages_artifact }}
           path: ${{ runner.temp }}/artifact-contract/pages-download
 
       - name: Verify every downloaded byte and layout

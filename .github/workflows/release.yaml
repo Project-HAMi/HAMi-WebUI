@@ -171,6 +171,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Install pinned yq
+        run: |
+          yq_path="$(bash scripts/release/install-yq.sh)"
+          dirname "${yq_path}" >>"${GITHUB_PATH}"
+
       - name: Require the exact current main commit
         id: source
         env:
@@ -185,11 +190,16 @@ jobs:
           main_sha="$(git rev-parse refs/remotes/origin/main)"
           [[ "${source_sha}" == "${SOURCE_SHA_INPUT}" ]]
           [[ "${source_sha}" == "${main_sha}" ]]
+          chart_version="$(git show "${source_sha}:charts/hami-webui/Chart.yaml" | yq -r '.version' -)"
+          app_version="$(git show "${source_sha}:charts/hami-webui/Chart.yaml" | yq -r '.appVersion' -)"
+          [[ "${app_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "${app_version%%.*}" -ge 2 ]]
+          [[ "${chart_version}" == "${app_version}" ]]
           candidate_tag="candidate-${source_sha:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           {
             echo "source_sha=${source_sha}"
             echo "candidate_tag=${candidate_tag}"
-            echo "build_version=git-${source_sha:0:12}"
+            echo "build_version=v${app_version}"
           } >>"${GITHUB_OUTPUT}"
 
       - name: Require public unified image repositories
@@ -307,6 +317,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ needs.candidate-preflight.outputs.source_sha }}
           CANDIDATE_TAG: ${{ needs.candidate-preflight.outputs.candidate_tag }}
+          BUILD_VERSION: ${{ needs.candidate-preflight.outputs.build_version }}
         run: |
           bash scripts/release/seal-candidate-manifest.sh \
             candidate-parts \
@@ -315,7 +326,8 @@ jobs:
             "${SOURCE_SHA}" \
             "${CANDIDATE_TAG}" \
             "${GITHUB_RUN_ID}" \
-            "${GITHUB_RUN_ATTEMPT}"
+            "${GITHUB_RUN_ATTEMPT}" \
+            "${BUILD_VERSION}"
 
       - name: Upload sealed candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

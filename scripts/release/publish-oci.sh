@@ -26,7 +26,7 @@ if pull_chart "${pull_dir}" 2>"${error_file}"; then
     release_die "OCI ${chart_name}:${version} exists with different bytes"
   echo "OCI chart already contains the canonical package."
 else
-  release_is_not_found_error "${error_file}" || {
+  release_is_helm_oci_not_found_error "${error_file}" || {
     cat "${error_file}" >&2
     release_die "cannot determine whether OCI chart ${version} exists"
   }
@@ -41,11 +41,15 @@ pulled_path="${pull_dir}/${chart_name}-${version}.tgz"
   release_die "authenticated OCI pull-back hash differs from the canonical package"
 
 # A stable chart must be usable without the workflow's registry credentials.
+public_home_dir="${pull_dir}/public-home"
+public_docker_dir="${pull_dir}/public-docker"
 public_registry_config="${pull_dir}/public-registry.json"
-printf '{}\n' >"${public_registry_config}"
 public_pull_dir="${pull_dir}/public"
-mkdir -p "${public_pull_dir}"
-HELM_REGISTRY_CONFIG="${public_registry_config}" \
+mkdir -p "${public_home_dir}" "${public_docker_dir}" "${public_pull_dir}"
+printf '{}\n' >"${public_registry_config}"
+HOME="${public_home_dir}" \
+  DOCKER_CONFIG="${public_docker_dir}" \
+  HELM_REGISTRY_CONFIG="${public_registry_config}" \
   helm pull "${oci_parent}/${chart_name}" --version "${version}" --destination "${public_pull_dir}"
 [[ "$(release_sha256_file "${public_pull_dir}/${chart_name}-${version}.tgz")" == "${expected_sha}" ]] || \
   release_die "public OCI pull-back hash differs from the canonical package"

@@ -31,14 +31,19 @@ Every publication step follows the same retry rule:
 - present and byte/digest/commit identical: do nothing;
 - present but different: stop; never overwrite it.
 
-If publication is interrupted, use GitHub's **re-run failed jobs** on the same
-workflow run so `prepare-release` is not rerun and the canonical artifact is
-reused. A brand-new dispatch may package different archive bytes and is safe
-only before any stable destination was written. If the canonical artifact is
-lost after a partial publication, recover those exact bytes from the staged
-destination or cut a new patch version. A bad published version always receives
-a new patch version; tags, images, packages, assets, and index entries are never
-replaced.
+If a **candidate** run fails, start a brand-new `phase=candidate` workflow
+dispatch instead of rerunning the failed attempt so candidate tag and manifest
+attempt numbers always match.
+
+If **publication** is interrupted after the first draft or tag write, keep
+`main` frozen and use GitHub's **re-run failed jobs** on the same workflow run
+so `prepare-release` is not rerun and the canonical `.tgz` artifact is reused. A
+brand-new dispatch may package different archive bytes and is safe only before
+any stable destination or draft asset was written. If `main` drifts or the
+canonical artifact is lost after a partial publication, stop and recover those
+exact bytes from the staged destination or cut a new patch version. A bad
+published version always receives a new patch version; tags, images, packages,
+assets, and index entries are never replaced.
 
 ## Release identity contract
 
@@ -61,10 +66,20 @@ equal.
 
 ## Phase 1: candidate image
 
+Before starting `phase=candidate`, ensure `charts/hami-webui/Chart.yaml` on
+`main` already carries the target stable `version` and matching `appVersion`
+(`X.Y.Z`, major `>= 2`). Candidate preflight reads `appVersion` from that exact
+commit, builds the unified binary with `VERSION=vX.Y.Z` (while keeping
+`COMMIT=<source_sha>`), and records `buildVersion: "vX.Y.Z"` in
+`candidate.json`.
+
 Run **Verified Stable Release** with:
 
 - `phase`: `candidate`
 - `source_sha`: the full, current `main` commit SHA
+
+Freeze `main` (including Dependabot and unrelated PRs) as soon as the candidate
+is cut until publication completes.
 
 The workflow refuses a branch, abbreviated SHA, stale `main`, or fork. It builds
 the unified `webui` image for `linux/amd64` and `linux/arm64`, pushing only a
@@ -74,24 +89,33 @@ unique candidate tag:
 candidate-<source-sha-prefix>-<run-id>-<attempt>
 ```
 
-Both Docker Hub and GHCR manifest digests are sealed into the
-`release-candidate-<run-id>` artifact. Keep that run ID.
+Both Docker Hub and GHCR manifest digests and `buildVersion` are sealed into the
+`release-candidate-<run-id>` artifact. Keep that run ID. If the candidate run
+fails, start a new `phase=candidate` dispatch rather than rerunning the failed
+attempt. If the candidate image build stalls on a corrupted GitHub Actions
+BuildKit cache entry (for example a hanging `buildkit-blob-*` download in the
+`stable-webui` cache scope), delete the stalled cache entry via
+`gh cache delete <id>` before dispatching a fresh `phase=candidate` run.
 
-Create a small release-metadata PR that sets the next Chart version,
-`appVersion`, default image tag, and Docker Hub digest from the candidate.
-After the candidate source, only these paths may change:
+Create a small release-metadata PR that pins `image.tag` (`vX.Y.Z`) and the
+Docker Hub `image.digest` from the candidate in `charts/hami-webui/values.yaml`,
+updates `charts/hami-webui/README.md` if needed, and adds curated release notes
+under `docs/releases/vX.Y.Z.md` (plus `CHANGELOG.md` if applicable). After the
+candidate source, only these paths may change:
 
 - `charts/hami-webui/Chart.yaml`
 - `charts/hami-webui/values.yaml`
 - `charts/hami-webui/README.md`
 - `CHANGELOG.md`
-- `docs/releases/**`
+- `docs/releases/*`
 
 Any application, build, dependency, workflow, or template change invalidates
-the candidate; build a new one instead. Within `Chart.yaml`, only `version` and
-`appVersion` may differ. Within `values.yaml`, only the `image.tag` and
-`image.digest` fields may differ; the controller compares the remaining YAML
-structure to the candidate commit.
+the candidate; build a new one instead. `verify-release-contract.sh` enforces
+that `candidate.json.buildVersion` matches both the candidate `Chart.appVersion`
+and the release `Chart.version`, so bumping the version after building a
+candidate is rejected. Within `values.yaml`, only `image.tag` and
+`image.digest` may differ; the controller compares the remaining YAML structure
+to the candidate commit.
 
 ## Phase 2: canonical chart and protected publication
 
@@ -130,14 +154,26 @@ acceptance.
 
 The acceptance matrix must cover installation and lifecycle safety on a
 representative supported GPU/Kubernetes environment, plus device discovery,
-allocation, workload metrics, and ordinary WebUI use. An authorized maintainer
+allocation, workload metrics, and ordinary WebUI use. During soak verification,
+confirm zero unexpected `503 POD_SOURCE_UNAVAILABLE` responses under steady
+operation and verify prompt recovery to HTTP 200 (without serving deleted
+allocations) after a transient Pod informer disruption. An authorized maintainer
 must inspect the running WebUI for this exact bundle and explicitly record
 approval. Automated checks, silence, or approval of another run do not count.
 
 Only after that approval may `STABLE_RELEASES_ENABLED` be changed to `true` and
-the pending protected deployment be approved. Keep the acceptance environment
-available until the published artifacts and released WebUI pass post-release
-verification.
+the pending protected deployment be approved. Keep `main` frozen and the
+acceptance environment available until the published artifacts and released
+WebUI pass post-release verification.
+
+Immediately after publication succeeds:
+
+1. set `STABLE_RELEASES_ENABLED` back to `false` on the `release` environment so
+   the controller returns to fail-closed mode;
+2. optionally edit the published GitHub Release title and body to replace the
+   auto-generated notes with the curated `docs/releases/vX.Y.Z.md` summary
+   (GitHub `immutable-releases` locks the tag and the three sealed assets while
+   still allowing title and body edits; never modify the three release assets).
 
 ## Ordered publication
 

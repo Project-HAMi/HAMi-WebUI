@@ -1,0 +1,1 @@
+Error: failed to perform "FetchReference" on source: GET "https://ghcr.io/v2/project-hami/charts/nonexistent/manifests/0.0.0": GET "https://ghcr.io/token?scope=repository%3Aproject-hami%2Fcharts%2Fnonexistent%3Apull&service=ghcr.io": response status code 403: denied: requested access to the resource is denied

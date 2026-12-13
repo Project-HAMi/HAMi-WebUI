@@ -19,6 +19,7 @@ jobs:
   # change.
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       frontend: ${{ github.event_name != 'pull_request' || steps.filter.outputs.frontend == 'true' }}
     steps:
@@ -57,6 +58,7 @@ jobs:
 
   build-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
     steps:
@@ -110,6 +112,7 @@ jobs:
   lint:
     name: Lint, unit tests, and Vite env
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
     steps:
@@ -134,6 +137,7 @@ jobs:
   # every frontend job passed (or there were no frontend-relevant changes).
   pr-frontend-required:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs:
       - changes
       - build-test

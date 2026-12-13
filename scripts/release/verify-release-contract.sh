@@ -28,6 +28,7 @@ manifest_run_id="$(jq -r '.runId' "${candidate_manifest}")"
 manifest_run_attempt="$(jq -r '.runAttempt' "${candidate_manifest}")"
 candidate_sha="$(jq -r '.sourceSha' "${candidate_manifest}")"
 candidate_tag="$(jq -r '.candidateTag' "${candidate_manifest}")"
+build_version="$(jq -r '.buildVersion // empty' "${candidate_manifest}")"
 
 [[ "${schema_version}" == "2" ]] || release_die "unsupported candidate manifest schema: ${schema_version}"
 [[ "${repository}" == "${GITHUB_REPOSITORY:-Project-HAMi/HAMi-WebUI}" ]] || \
@@ -42,6 +43,8 @@ release_validate_commit "${candidate_sha}"
 expected_candidate_tag="candidate-${candidate_sha:0:12}-${candidate_run_id}-${manifest_run_attempt}"
 [[ "${candidate_tag}" == "${expected_candidate_tag}" ]] || \
   release_die "candidate tag does not bind the source, run, and attempt"
+[[ "${build_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || \
+  release_die "candidate buildVersion must be a stable vX.Y.Z tag: ${build_version}"
 jq -e '
   (.images | keys) == ["webui"] and
   ((.images.webui | keys | sort) == ["dockerhub", "ghcr"])
@@ -103,6 +106,11 @@ expected_image_digest="$(jq -r '.images.webui.dockerhub.digest' "${candidate_man
   release_die "the unified-image release contract requires Chart major version 2 or newer"
 [[ "${app_version}" == "${version}" ]] || \
   release_die "Chart.appVersion must equal Chart.version"
+candidate_app_version="$(git show "${candidate_sha}:charts/hami-webui/Chart.yaml" | yq -r '.appVersion' -)"
+[[ "${build_version}" == "v${candidate_app_version}" ]] || \
+  release_die "candidate buildVersion (${build_version}) does not match candidate Chart.appVersion (${candidate_app_version})"
+[[ "${build_version}" == "v${version}" ]] || \
+  release_die "candidate buildVersion (${build_version}) does not match release Chart.version (v${version})"
 [[ "${image_repository}" == "projecthami/hami-webui" ]] || \
   release_die "unexpected default image repository: ${image_repository}"
 [[ "${image_tag}" == "v${version}" ]] || release_die "image tag must be v${version}"
