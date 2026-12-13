@@ -415,6 +415,7 @@ func (w *continuityWatch) run(ctx context.Context, lifetime time.Duration) {
 			case <-w.done:
 				return
 			case <-timer.C:
+				w.state.ended(w.generation, "watch_deadline_exceeded")
 				return
 			}
 			if !valid {

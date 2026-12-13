@@ -479,7 +479,7 @@ func TestContinuitySourceFailureLatchesExplicitErrorsAndExcludesNormalRelists(t 
 		}
 
 		// Local watch_deadline_exceeded on the active watch generation latches sourceFailed,
-		// whereas normal watch_closed / watch_stopped do not.
+		// both when idle and when the deadline fires while forwarding an event to an unread results channel.
 		s3 := newInformerContinuity("pods")
 		listContinuity(s3, "30", p)
 		w3 := watch.NewRaceFreeFake()
@@ -491,6 +491,35 @@ func TestContinuitySourceFailureLatchesExplicitErrorsAndExcludesNormalRelists(t 
 		wrapped3.Stop()
 		if failed, reason := s3.isSourceFailed(); !failed || reason != "watch_deadline_exceeded" {
 			t.Fatalf("watch_deadline_exceeded: isSourceFailed() = (%t, %q), want (true, \"watch_deadline_exceeded\")", failed, reason)
+		}
+
+		// Deadline expiring while blocked forwarding a DELETE event must still latch watch_deadline_exceeded.
+		s4 := newInformerContinuity("pods")
+		listContinuity(s4, "40", p)
+		s4.mu.Lock()
+		s4.watchGeneration++
+		gen4 := s4.watchGeneration
+		s4.ready = true
+		s4.listReady = false
+		s4.mu.Unlock()
+		upstream4 := watch.NewRaceFreeFake()
+		cw4 := &continuityWatch{
+			upstream:   upstream4,
+			results:    make(chan watch.Event),
+			done:       make(chan struct{}),
+			state:      s4,
+			generation: gen4,
+		}
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			cw4.run(context.Background(), 20*time.Millisecond)
+		}()
+		deletedPod := continuityPod("pod-1", "41")
+		upstream4.Delete(&deletedPod)
+		<-runDone
+		if failed, reason := s4.isSourceFailed(); !failed || reason != "watch_deadline_exceeded" {
+			t.Fatalf("watch_deadline_exceeded while forwarding delete: isSourceFailed() = (%t, %q), want (true, \"watch_deadline_exceeded\")", failed, reason)
 		}
 	})
 
