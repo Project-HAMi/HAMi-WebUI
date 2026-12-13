@@ -162,7 +162,11 @@ The command removes all the Kubernetes components associated with the chart and 
 | resources.requests.cpu | string | `"250m"` | CPU request for the single application container. |
 | resources.requests.memory | string | `"750Mi"` | Memory request for the single application container. |
 | scheduling.resourceNames | list | `[]` | Additional accelerator request keys for pending-workload discovery (additive, up to 64 entries). Default NVIDIA keys and exact keys loaded from `hami.deviceConfig` are always included; custom keys retain raw quantities. **Upgrade note:** a nonempty list no longer replaces the default NVIDIA keys. See the [scheduling diagnostics guide](../../docs/operations/scheduling-diagnostics.md). |
-| securityContext | object | `{}`                                                                               |  |
+| securityContext.allowPrivilegeEscalation | bool | `false` | Disallow privilege escalation in the `hami-webui` application container. |
+| securityContext.capabilities.drop | list | `["ALL"]` | Drop all Linux capabilities from the `hami-webui` application container. |
+| securityContext.readOnlyRootFilesystem | bool | `true` | Mount the `hami-webui` application container root filesystem read-only. |
+| securityContext.runAsNonRoot | bool | `true` | Require the `hami-webui` application container to run as a non-root user (the image runs as `65532:65532` without pinning `runAsUser`). |
+| securityContext.seccompProfile.type | string | `"RuntimeDefault"` | Apply the runtime default seccomp profile to the `hami-webui` application container. |
 | service.port | int | `3000` | Public SPA and browser API Service port. The internal metrics Service keeps port 8000 separate. |
 | service.type | string | `"ClusterIP"`                                                                      |  |
 | serviceAccount.annotations | object | `{}`                                                                               |  |

@@ -37,42 +37,116 @@ for install_doc in "${chart_readme}" "${install_guide}"; do
   fi
 
   awk -v document="${install_doc}" '
+    function strip_shell_comment(raw,    i, ch, in_single, in_double, escaped, out) {
+      in_single = 0
+      in_double = 0
+      escaped = 0
+      out = ""
+      for (i = 1; i <= length(raw); i++) {
+        ch = substr(raw, i, 1)
+        if (escaped) {
+          out = out ch
+          escaped = 0
+          continue
+        }
+        if (ch == "\\" && !in_single) {
+          out = out ch
+          escaped = 1
+          continue
+        }
+        if (ch == "\x27" && !in_double) {
+          in_single = !in_single
+          out = out ch
+          continue
+        }
+        if (ch == "\"" && !in_single) {
+          in_double = !in_double
+          out = out ch
+          continue
+        }
+        if (ch == "#" && !in_single && !in_double && (i == 1 || substr(raw, i - 1, 1) ~ /[[:space:]]/)) {
+          break
+        }
+        out = out ch
+      }
+      return out
+    }
+    function flush_command(    parts, count, i, part, external_mode, managed_mode) {
+      if (current_cmd == "") return
+      count = split(current_cmd, parts, /[[:space:]]*(&&|\|\||[;|])[[:space:]]*/)
+      for (i = 1; i <= count; i++) {
+        part = parts[i]
+        if (index(part, "helm show values hami-webui/hami-webui") > 0) {
+          saw_values = 1
+          if (index(part, "--version \"${CHART_VERSION}\"") == 0) {
+            printf "helm show values must use CHART_VERSION in %s\n", document > "/dev/stderr"
+            failed = 1
+          }
+        }
+        if (index(part, "helm install ") > 0 && index(part, "hami-webui/hami-webui") > 0) {
+          saw_install = 1
+          if (index(part, "--version \"${CHART_VERSION}\"") == 0) {
+            printf "helm install must use CHART_VERSION in %s\n", document > "/dev/stderr"
+            failed = 1
+          }
+          if (!block_has_version_def) {
+            printf "helm install must define or require CHART_VERSION in the same code block: %s\n", document > "/dev/stderr"
+            failed = 1
+          }
+          external_mode = index(part, "--set externalPrometheus.enabled=true") > 0 && \
+            index(part, "--set-string externalPrometheus.address=") > 0
+          managed_mode = index(part, "--set kube-prometheus-stack.enabled=true") > 0
+          if (external_mode == managed_mode) {
+            printf "helm install must select exactly one explicit Prometheus mode in %s\n", document > "/dev/stderr"
+            failed = 1
+          }
+        }
+      }
+      current_cmd = ""
+    }
     /^[[:space:]]*```(bash|console|sh)[[:space:]]*$/ {
       in_block = 1
-      block = ""
+      block_has_version_def = 0
+      current_cmd = ""
+      cmd_count = 0
+      delete block_cmds
       next
     }
     in_block && /^[[:space:]]*```[[:space:]]*$/ {
-      if (index(block, "helm show values hami-webui/hami-webui") > 0) {
-        saw_values = 1
-        if (index(block, "--version \"${CHART_VERSION}\"") == 0) {
-          printf "helm show values must use CHART_VERSION in %s\n", document > "/dev/stderr"
-          failed = 1
-        }
+      if (current_cmd != "") {
+        block_cmds[++cmd_count] = current_cmd
+        current_cmd = ""
       }
-      if (index(block, "helm install ") > 0 && index(block, "hami-webui/hami-webui") > 0) {
-        saw_install = 1
-        if (index(block, "--version \"${CHART_VERSION}\"") == 0) {
-          printf "helm install must use CHART_VERSION in %s\n", document > "/dev/stderr"
-          failed = 1
-        }
-        if (index(block, "CHART_VERSION=") == 0 && index(block, "${CHART_VERSION:?") == 0) {
-          printf "helm install must define or require CHART_VERSION in the same code block: %s\n", document > "/dev/stderr"
-          failed = 1
-        }
-        external_mode = index(block, "--set externalPrometheus.enabled=true") > 0 && \
-          index(block, "--set-string externalPrometheus.address=") > 0
-        managed_mode = index(block, "--set kube-prometheus-stack.enabled=true") > 0
-        if (external_mode == managed_mode) {
-          printf "helm install must select exactly one explicit Prometheus mode in %s\n", document > "/dev/stderr"
-          failed = 1
-        }
+      for (idx = 1; idx <= cmd_count; idx++) {
+        current_cmd = block_cmds[idx]
+        flush_command()
       }
       in_block = 0
       next
     }
     in_block {
-      block = block "\n" $0
+      line = strip_shell_comment($0)
+      if (line ~ /^[[:space:]]*$/) {
+        if (current_cmd != "") {
+          block_cmds[++cmd_count] = current_cmd
+          current_cmd = ""
+        }
+        next
+      }
+      if (index(line, "CHART_VERSION=") > 0 || index(line, "${CHART_VERSION:?") > 0) {
+        block_has_version_def = 1
+      }
+      continued = (line ~ /\\[[:space:]]*$/)
+      sub(/\\[[:space:]]*$/, "", line)
+      if (current_cmd == "") {
+        current_cmd = line
+      } else {
+        current_cmd = current_cmd " " line
+      }
+      if (!continued) {
+        block_cmds[++cmd_count] = current_cmd
+        current_cmd = ""
+      }
     }
     END {
       if (!saw_values) {
