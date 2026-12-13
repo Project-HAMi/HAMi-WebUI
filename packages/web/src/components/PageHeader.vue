@@ -132,11 +132,14 @@ const goBack = () => {
 
 .layout-title {
   margin: 0;
+  min-width: 0;
   font-size: 21px;
+  overflow-wrap: anywhere;
 }
 
 .layout-header-title-run-state {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 4px;
   color: #324558;

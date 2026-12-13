@@ -15,6 +15,7 @@ const taskDetail = readSource('./workloads/Detail.vue');
 const cardList = readSource('./accelerators/index.vue');
 const distribution = readSource('./overview/DeviceUsageDistribution.vue');
 const gauge = readSource('../components/gauge.vue');
+const resourceTrend = readSource('../components/ResourceTrend.vue');
 
 test('long text tooltips wrap at a consistent readable width', () => {
   assert.deepEqual(LONG_TEXT_TOOLTIP_STYLE, {
@@ -28,7 +29,8 @@ test('long text tooltips wrap at a consistent readable width', () => {
     ellipsisText,
     /\.vgpu-long-text-tooltip\s*\{[^}]*max-width:\s*min\(320px, calc\(100vw - 32px\)\);[^}]*overflow-wrap:\s*anywhere;/s,
   );
-  assert.match(gauge, /:overlay-inner-style="LONG_TEXT_TOOLTIP_STYLE"/);
+  assert.match(gauge, /<MetricHelp\b/);
+  assert.match(resourceTrend, /<MetricHelp\b/);
   assert.match(taskDetail, /LONG_TEXT_TOOLTIP_STYLE/);
   assert.match(distribution, /<MetricHelp[\s\S]*?multiline/);
 });
@@ -54,5 +56,16 @@ test('a cut text is focusable only where a caller opts in', () => {
   assert.match(tooltipBranch, /@focus="focusable && \(tooltipVisible = true\)"/);
   assert.match(tooltipBranch, /@keydown\.esc="tooltipVisible = false"/);
   assert.doesNotMatch(plainBranch, /tabindex/);
+  assert.match(ellipsisText, /el\.closest\('a\[href\], button:not\(\[disabled\]\)'\)/);
+  assert.match(ellipsisText, /focusHost\.addEventListener\('focus', handleHostFocus\)/);
   assert.match(readSource('../components/previewBar.vue'), /<EllipsisText :text="name" focusable(?:\s+[^>]*)?\s*\/>/);
+});
+
+test('long node names use end ellipsis with overflow-only tooltips across detail and list views', () => {
+  const deviceFacts = readSource('./accelerators/components/DeviceFacts.vue');
+  const workloadList = readSource('./workloads/index.vue');
+  assert.match(deviceFacts, /<EllipsisText :text="device\.nodeName" mode="end" tooltip="overflow" \/>/);
+  assert.match(taskDetail, /<EllipsisText :text="detail\.nodeName \|\| '--'" mode="end" tooltip="overflow" \/>/);
+  assert.doesNotMatch(taskDetail, /detail\.nodeName.*mode="middle"/);
+  assert.match(workloadList, /<EllipsisText text=\{first\.name\} mode="end" tooltip="overflow" \/>/);
 });

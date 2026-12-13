@@ -35,6 +35,8 @@
         :autoresize="true"
         class="metric-chart__canvas"
         @datazoom="updateZoom"
+        @showtip="onChartShowTip"
+        @hidetip="onChartHideTip"
       />
       <div v-else class="metric-chart__state">
         <span>{{ stateText }}</span>
@@ -60,6 +62,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import VChart from 'vue-echarts';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
 import { layoutTimeSeriesOptions } from '../metrics/time-axis.mjs';
+import { useChartTooltip } from './useCoordinatedTooltip.mjs';
 
 const props = defineProps({
   status: { type: String, default: REQUEST_STATUS.LOADING },
@@ -118,6 +121,17 @@ watch(chartRef, (chart) => {
   if (!chart) zoomRange.value = [0, 100];
 });
 const blocking = computed(() => props.refreshing && !isLoading.value);
+const tooltipEnabled = computed(() => {
+  const tip = displayOption.value?.tooltip;
+  return Boolean(tip) && tip !== false && tip.show !== false;
+});
+const {
+  onShowTip: onChartShowTip,
+  onHideTip: onChartHideTip,
+  dismiss: dismissChartTip,
+} = useChartTooltip(chartRef, {
+  enabled: () => isReady.value && !blocking.value && tooltipEnabled.value,
+});
 const updatingVisible = ref(false);
 let updatingTimer;
 const clearUpdatingTimer = () => {
@@ -128,7 +142,7 @@ watch(blocking, (active) => {
   clearUpdatingTimer();
   updatingVisible.value = false;
   if (!active) return;
-  chartRef.value?.chart?.dispatchAction({ type: 'hideTip' });
+  dismissChartTip();
   updatingTimer = setTimeout(() => {
     updatingVisible.value = true;
   }, UPDATING_DELAY_MS);

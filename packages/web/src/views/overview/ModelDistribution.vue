@@ -16,6 +16,8 @@
           @mousemove="onChartMouseOver"
           @mouseout="onChartMouseOut"
           @globalout="onChartMouseOut"
+          @showtip="onChartShowTip"
+          @hidetip="onChartHideTip"
         />
         <div class="model-dist__center">
           <strong class="model-dist__center-main">{{ totalCardsDisplay }}</strong>
@@ -75,6 +77,7 @@ import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import VChart from 'vue-echarts';
 import { buildDonutDistributionOption, syncDonutHighlight } from '@/components/donut-distribution.mjs';
+import { useChartTooltip } from '@/components/useCoordinatedTooltip.mjs';
 import { donutSliceColors } from '@/metrics/vendor-colors.mjs';
 import ModelName from './ModelName.vue';
 
@@ -86,6 +89,10 @@ const props = defineProps({
 const { locale } = useI18n();
 const router = useRouter();
 const chartRef = ref(null);
+const {
+  onShowTip: onChartShowTip,
+  onHideTip: onChartHideTip,
+} = useChartTooltip(chartRef);
 const rowHoveredKey = ref('');
 const chartHoveredKey = ref('');
 const hoveredKey = computed(() => chartHoveredKey.value || rowHoveredKey.value);

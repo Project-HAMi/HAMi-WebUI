@@ -36,9 +36,7 @@
             class="device-split__item"
             :class="{ 'is-warning': part.warning }"
           >
-            <t-tooltip v-if="part.tooltip" :content="part.tooltip" placement="top" :show-arrow="false">
-              <span class="device-split__tooltip-target" tabindex="0">{{ part.text }}</span>
-            </t-tooltip>
+            <InlineTooltip v-if="part.tooltip" :content="part.tooltip" :show-arrow="false">{{ part.text }}</InlineTooltip>
             <template v-else>{{ part.text }}</template>
           </span>
           <span v-if="hasStranded" class="device-split__item device-split__legend">
@@ -99,7 +97,10 @@
                 :style="{ width: `${part.share * 100}%` }"
               />
             </div>
-            <span class="split-meter__value" :class="{ 'is-warning': row.meter.over }">{{ row.value }}</span>
+            <span class="split-meter__value" :class="{ 'is-warning': row.meter.over }">
+              <InlineTooltip v-if="row.tooltip" :content="row.tooltip" :show-arrow="false">{{ row.value }}</InlineTooltip>
+              <template v-else>{{ row.value }}</template>
+            </span>
           </div>
         </div>
 
@@ -198,6 +199,7 @@ import {
 } from './device-split.mjs';
 import { getSplitIcon, getSplitModeKey, isModelessVendor } from './split-mode.mjs';
 import VendorMark from './VendorMark.vue';
+import InlineTooltip from './InlineTooltip.vue';
 import MetricHelp from './MetricHelp.vue';
 import { cardHealthDisplay } from '@/views/accelerators/card-health.mjs';
 import { getShapeUnknownReasonKey } from '@/views/workloads/allocation-display.mjs';
@@ -413,27 +415,45 @@ const swatchClass = (holder) => ({
 const meters = computed(() => {
   const { memory, compute, unlimited, incomplete } = split.value;
   if (split.value.kind !== 'shared') return [];
-  const prefix = incomplete ? '≥ ' : '';
   const memoryUsed = incomplete ? Math.max(memory.used, positiveNumber(props.device.memoryUsed)) : memory.used;
   const computeUsed = incomplete && props.device.coreUsedKnown !== false
     ? Math.max(compute.used, positiveNumber(props.device.coreUsed))
     : compute.used;
+  const memoryUsedText = incomplete && memoryUsed === 0 ? '--' : memoryText(memoryUsed);
   const memoryValue = memory.total
-    ? `${prefix}${memoryText(memoryUsed)} / ${memoryText(memory.total)}`
-    : joinParts([`${prefix}${memoryText(memoryUsed)}`, t('card.split.memoryUnknown')]);
+    ? `${memoryUsedText} / ${memoryText(memory.total)}`
+    : joinParts([memoryUsedText, t('card.split.memoryUnknown')]);
   const unlimitedOnly = unlimited > 0 && compute.parts.length === 0 && computeUsed === 0;
-  const computeValue = [`${prefix}${trimmed(computeUsed)}% / ${trimmed(compute.total)}%`];
+  const computePartial = incomplete || props.device.coreUsedKnown === false;
+  const computeNothingCounted = !unlimitedOnly && computePartial && computeUsed === 0 && compute.parts.length === 0;
+  const computeValue = [computeNothingCounted ? `-- / ${trimmed(compute.total)}%` : `${trimmed(computeUsed)}% / ${trimmed(compute.total)}%`];
   if (unlimited) {
     computeValue.push(t(isHygonVendor.value ? 'card.split.notExplicitCount' : 'card.split.unlimitedCount', { count: unlimited }));
   }
+  const incompleteTip = t('card.split.incompleteAllocationTooltip');
+  const computeTooltip = (() => {
+    if (unlimitedOnly || !computePartial) return '';
+    if (incomplete) return incompleteTip;
+    if (unlimited > 0) return t('card.split.computeQuotaOnlyTooltip');
+    return t('card.split.computeUnknownShareTooltip');
+  })();
   return [
-    { key: 'memory', name: t('card.split.memory'), meter: memory, value: memoryValue },
     {
-      key: 'compute', name: t('card.split.compute'), meter: compute,
+      key: 'memory',
+      name: t('card.split.memory'),
+      meter: memory,
+      value: memoryValue,
+      tooltip: incomplete ? incompleteTip : '',
+    },
+    {
+      key: 'compute',
+      name: t('card.split.compute'),
+      meter: compute,
       unlimited: unlimitedOnly,
       value: unlimitedOnly
         ? t(isHygonVendor.value ? 'card.split.computeNotExplicit' : 'common.notLimited')
         : joinParts(computeValue),
+      tooltip: computeTooltip,
     },
   ];
 });
@@ -494,13 +514,15 @@ const summary = computed(() => {
     const reportedUsed = value.incomplete
       ? Math.max(value.used, positiveNumber(props.device.memoryUsed))
       : value.used;
-    const memoryPrefix = value.incomplete
-      && (props.device.nodeAllocationComplete === false || value.truncated || reportedUsed === 0)
-      ? '≥ '
-      : '';
-    parts.push({ text: value.total
-      ? t('card.split.memoryUsed', { used: `${memoryPrefix}${memoryText(reportedUsed)}`, total: memoryText(value.total) })
-      : t('card.split.memoryUnknown') });
+    const isMemoryPartial = value.incomplete
+      && (props.device.nodeAllocationComplete === false || value.truncated || reportedUsed === 0);
+    const usedText = isMemoryPartial && reportedUsed === 0 ? '--' : memoryText(reportedUsed);
+    parts.push({
+      text: value.total
+        ? t('card.split.memoryUsed', { used: usedText, total: memoryText(value.total) })
+        : t('card.split.memoryUnknown'),
+      tooltip: isMemoryPartial ? t('card.split.incompleteAllocationTooltip') : '',
+    });
     const over = value.total ? Math.max(reportedUsed - value.total, 0) : 0;
     if (over) parts.push({ text: t('card.split.memoryOver', { size: memoryText(over) }), warning: true });
   }
@@ -686,11 +708,6 @@ const hasSummary = computed(() => props.status === 'ready' && (summary.value.len
     content: '';
     transform: translateY(-50%);
   }
-}
-
-.device-split__tooltip-target {
-  border-bottom: 1px dashed #b9c4cf;
-  cursor: help;
 }
 
 .device-split__legend {

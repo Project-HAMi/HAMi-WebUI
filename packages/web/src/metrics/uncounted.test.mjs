@@ -2,25 +2,30 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  isLowerBound,
+  hasUncounted,
   isNothingCounted,
-  lowerBoundMessage,
+  nothingCountedMessage,
+  partialCountedMessage,
 } from './uncounted.mjs';
 
-test('a bound of zero over unknown allocations is not shown as a number', () => {
+test('zero measured over unknown allocations is withheld instead of shown as 0%', () => {
   assert.equal(isNothingCounted(0, 1), true);
   assert.equal(isNothingCounted('0', 1), true);
-  assert.equal(isNothingCounted(0, null), false);
+  assert.equal(isNothingCounted(0, null), true);
   assert.equal(isNothingCounted(5, 1), false);
+  assert.equal(isNothingCounted(5, null), false);
   assert.equal(isNothingCounted(0, 0), false);
+  assert.equal(isNothingCounted(0, undefined), false);
 });
 
-test('an unread count keeps the rate a lower bound without naming a number', () => {
-  assert.equal(isLowerBound(0), false);
-  assert.equal(isLowerBound(undefined), false);
-  assert.equal(isLowerBound(3), true);
-  assert.equal(isLowerBound(null), true);
+test('partial and nothing-counted messages distinguish known and unread uncounted counts', () => {
+  assert.equal(hasUncounted(0), false);
+  assert.equal(hasUncounted(undefined), false);
+  assert.equal(hasUncounted(3), true);
+  assert.equal(hasUncounted(null), true);
   const t = (key, params) => `${key}${params ? `:${params.count}` : ''}`;
-  assert.equal(lowerBoundMessage(t, 3), 'dashboard.metricLowerBound:3');
-  assert.equal(lowerBoundMessage(t, null), 'dashboard.metricLowerBoundUnknown');
+  assert.equal(partialCountedMessage(t, 3), 'dashboard.metricPartialCounted:3');
+  assert.equal(partialCountedMessage(t, null), 'dashboard.metricPartialUnknown');
+  assert.equal(nothingCountedMessage(t, 3), 'dashboard.metricNothingCounted:3');
+  assert.equal(nothingCountedMessage(t, null), 'dashboard.metricNothingCountedUnknown');
 });

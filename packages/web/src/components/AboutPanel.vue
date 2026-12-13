@@ -1,6 +1,7 @@
 <template>
   <t-dialog
     :visible="visible"
+    attach="body"
     dialog-class-name="about-dialog"
     :footer="false"
     :close-btn="false"
@@ -49,47 +50,55 @@
       </div>
     </template>
     <div v-if="renderContent" ref="content" class="about" :aria-busy="busy">
-      <p v-if="state.refreshError" class="about-note is-warning" role="status">
-        {{ t('common.refreshFailedShowingPreviousResult') }}
-      </p>
-      <p
-        v-if="about && scopeNotice && !reportOpen"
-        class="about-note"
-        :class="scopeNotice.tone === 'warning' ? 'is-warning' : 'is-info'"
-        role="status"
+      <div
+        v-if="state.refreshError || (about && !reportOpen && (scopeNotice || versionNotice))"
+        class="about-alerts"
       >
-        {{ t(scopeNotice.key) }}
-      </p>
-      <details v-if="about && versionNotice && !reportOpen" class="env-alert">
-        <summary>
-          <ErrorCircleIcon aria-hidden="true" /><span>{{ versionNotice }}</span
-          ><span class="env-alert__action">
-            <span class="env-alert__action-closed">{{ t('about.topology.viewReason') }}</span>
-            <span class="env-alert__action-open">{{ t('about.topology.hideReason') }}</span>
-            <ChevronDownIcon class="env-alert__chevron" aria-hidden="true" />
-          </span>
-        </summary>
-        <p v-if="notices.warnings">{{ notices.warnings }}</p>
-        <p v-if="notices.info">{{ notices.info }}</p>
-        <p v-if="unattributedText">{{ unattributedText }}</p>
-        <div
-          v-for="component in hami.components.filter(
-            (entry) => entry.versions.length,
-          )"
-          :key="component.name"
-          class="env-alert__versions"
+        <p v-if="state.refreshError" class="about-note is-warning" role="status">
+          <ErrorCircleIcon aria-hidden="true" />
+          <span>{{ t('common.refreshFailedShowingPreviousResult') }}</span>
+        </p>
+        <p
+          v-if="about && scopeNotice && !reportOpen"
+          class="about-note"
+          :class="scopeNotice.tone === 'warning' ? 'is-warning' : 'is-info'"
+          role="status"
         >
-          <strong>{{
-            t('about.component.' + COMPONENT_KEY[component.name])
-          }}</strong>
-          <span v-for="entry in component.versions" :key="entry.key"
-            >{{ entry.detailLabel }} ({{ countText(entry) }})<template
-              v-if="entry.names.length"
-              >: {{ namesText(entry) }}</template
-            ></span
+          <ErrorCircleIcon v-if="scopeNotice.tone === 'warning'" aria-hidden="true" />
+          <InfoCircleIcon v-else aria-hidden="true" />
+          <span>{{ t(scopeNotice.key) }}</span>
+        </p>
+        <details v-if="about && versionNotice && !reportOpen" class="env-alert">
+          <summary>
+            <ErrorCircleIcon aria-hidden="true" /><span>{{ versionNotice }}</span
+            ><span class="env-alert__action">
+              <span class="env-alert__action-closed">{{ t('about.topology.viewReason') }}</span>
+              <span class="env-alert__action-open">{{ t('about.topology.hideReason') }}</span>
+              <ChevronDownIcon class="env-alert__chevron" aria-hidden="true" />
+            </span>
+          </summary>
+          <p v-if="notices.warnings">{{ notices.warnings }}</p>
+          <p v-if="notices.info">{{ notices.info }}</p>
+          <p v-if="unattributedText">{{ unattributedText }}</p>
+          <div
+            v-for="component in hami.components.filter(
+              (entry) => entry.versions.length,
+            )"
+            :key="component.name"
+            class="env-alert__versions"
           >
-        </div>
-      </details>
+            <strong>{{
+              t('about.component.' + COMPONENT_KEY[component.name])
+            }}</strong>
+            <span v-for="entry in component.versions" :key="entry.key"
+              >{{ entry.detailLabel }} ({{ countText(entry) }})<template
+                v-if="entry.names.length"
+                >: {{ namesText(entry) }}</template
+              ></span
+            >
+          </div>
+        </details>
+      </div>
       <ReportIssueForm
         v-if="reportOpen"
         :environment="issueEnvironment"
@@ -224,6 +233,7 @@ import {
   ChevronDownIcon,
   CloseIcon,
   ErrorCircleIcon,
+  InfoCircleIcon,
   LogoGithubIcon,
   RefreshIcon,
 } from 'tdesign-icons-vue-next';
@@ -450,15 +460,17 @@ const componentLists = computed(() => {
     const known = Array.isArray(inventory?.[key]) && inventory[key + 'Checked'] !== false;
     const rows = known ? inventory[key] : key === 'plugins' ? fallback : [];
     let emptyMessage = known ? 'noMatch' : 'unavailable';
+    let emptyDetail = '';
     if (!known && key === 'exporters' && inventory?.exportersSkippedReason === 'shared_endpoint') {
       emptyMessage = 'skippedShared';
+      emptyDetail = 'skippedSharedHint';
     }
     // For exporter discovery the server withholds exporter keys if any scrape has unknown ownership.
     if (known && key === 'exporters' && !rows.length && Array.isArray(inventory.checkedKeys)) {
       const checked = inventory.checkedKeys.some(id => exporterKeys.has(id));
       if (!checked) emptyMessage = 'unidentifiedTargets';
     }
-    return { key, emptyMessage, rows: makeRows(rows, key) };
+    return { key, emptyMessage, emptyDetail, rows: makeRows(rows, key) };
   });
 });
 const reportOpen = ref(false);
@@ -732,20 +744,36 @@ const versionNotice = computed(() => {
   display: block;
   padding: 40px;
 }
+.about-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 .about-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px 12px;
+  border-radius: 8px;
   color: var(--env-muted);
   font-size: 12px;
   line-height: 20px;
+
+  svg {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    margin-top: 2px;
+  }
 }
 .about-note.is-warning {
-  padding: 8px 12px;
-  border-radius: 6px;
-  background: #fff7eb;
+  border: 1px solid #f1e2c7;
+  background: #fffaf0;
+  color: #8a641f;
 }
 .about-note.is-info {
-  padding: 8px 12px;
-  border-radius: 6px;
-  background: #f0f6ff;
+  border: 1px solid #d5e5fb;
+  background: #f4f8ff;
   color: #3a526c;
 }
 .about-links {

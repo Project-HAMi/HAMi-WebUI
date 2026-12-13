@@ -2,10 +2,12 @@
   <div class="gauge-card" :aria-busy="status === 'loading'">
     <div class="gauge-card__title">
       <span>{{ title }}</span>
-      <t-tooltip
+      <MetricHelp
         v-if="description"
-        :visible="helpVisible"
-        :overlay-inner-style="LONG_TEXT_TOOLTIP_STYLE"
+        :description="description"
+        :accessible-description="accessibleDescription"
+        :help-label="metricHelpLabel || title"
+        button-class="gauge-card__help"
       >
         <template #content>
           <div class="gauge-tooltip">
@@ -18,27 +20,7 @@
             </div>
           </div>
         </template>
-        <button
-          type="button"
-          class="gauge-card__help"
-          :aria-label="metricHelpLabel || title"
-          :aria-describedby="helpDescriptionId"
-          @mouseenter="helpHovered = true"
-          @mouseleave="helpHovered = false"
-          @focus="helpFocused = true"
-          @keydown.esc.stop="helpHovered = helpFocused = false"
-          @blur="helpFocused = false"
-        >
-          <help-circle-icon aria-hidden="true" />
-        </button>
-      </t-tooltip>
-      <span
-        v-if="description"
-        :id="helpDescriptionId"
-        class="gauge-card__sr-only"
-      >
-        {{ accessibleDescription }}
-      </span>
+      </MetricHelp>
     </div>
     <div class="gauge-card__value">
       <t-skeleton
@@ -89,9 +71,8 @@
 </template>
 
 <script setup>
-import { computed, ref, useId } from 'vue';
-import { HelpCircleIcon } from 'tdesign-icons-vue-next';
-import { LONG_TEXT_TOOLTIP_STYLE } from './tooltip-policy.mjs';
+import { computed } from 'vue';
+import MetricHelp from './MetricHelp.vue';
 import { formatAmountPair } from '../metrics/amount-format.mjs';
 
 const props = defineProps({
@@ -111,10 +92,6 @@ const props = defineProps({
   showProgress: { type: Boolean, default: true },
 });
 
-const helpDescriptionId = useId();
-const helpHovered = ref(false);
-const helpFocused = ref(false);
-const helpVisible = computed(() => helpHovered.value || helpFocused.value);
 const accessibleDescription = computed(() => {
   if (!props.metaRows.length) return props.description;
   const metaText = props.metaRows.map((row) => `${row.label}: ${row.value}`).join('; ');
@@ -162,34 +139,6 @@ const progressColor = computed(() => (
     color: #939ea9;
     margin-bottom: 8px;
     line-height: 20px;
-  }
-
-  &__help {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 20px;
-    height: 20px;
-    padding: 0;
-    border: 0;
-    color: #939ea9;
-    background: transparent;
-    cursor: help;
-
-    svg {
-      width: 14px;
-      height: 14px;
-    }
-
-    &:hover {
-      color: var(--td-brand-color);
-    }
-
-    &:focus-visible {
-      border-radius: 4px;
-      outline: 2px solid var(--td-brand-color);
-      outline-offset: 1px;
-    }
   }
 
   &__sr-only {

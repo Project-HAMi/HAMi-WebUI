@@ -4,7 +4,11 @@
     class="gpu-card"
     :class="{ 'is-selected': selected, 'is-dimmed': dimmed }"
     :aria-label="cardAriaLabel"
+    :aria-describedby="isMemoryPartial ? partialNoteId : undefined"
     @click="$emit('select')"
+    @focus="onCardFocus"
+    @blur="onCardBlur"
+    @keydown.esc="dismissPartialTip"
   >
     <div class="gpu-card__head">
       <span class="gpu-card__icon" aria-hidden="true">
@@ -30,15 +34,31 @@
       </div>
     </div>
 
-    <div class="gpu-card__usage" :title="barTitle">
+    <div class="gpu-card__usage" :title="isMemoryPartial ? undefined : barTitle">
       <div class="gpu-card__numbers">
         <span class="gpu-card__own">
-          {{ $t('task.group.thisWorkload') }}<strong>{{ formatMemoryGiB(card.memoryMib) }}</strong>
+          {{ $t('task.group.thisWorkload') }}<strong>{{ ownDisplay }}</strong>
         </span>
-        <span class="gpu-card__whole" :class="{ 'is-warning': isOverAllocated }">
+        <t-tooltip
+          v-if="isMemoryPartial"
+          :content="partialMemoryTooltip"
+          :visible="partialTipVisible"
+          :overlay-inner-style="LONG_TEXT_TOOLTIP_STYLE"
+        >
+          <span
+            class="gpu-card__whole gpu-card__whole--partial"
+            :class="{ 'is-warning': isOverAllocated }"
+            @mouseenter="onWholeEnter"
+            @mouseleave="onWholeLeave"
+          >
+            {{ total > 0 ? wholeText : $t('task.group.capacityUnknownShort') }}
+          </span>
+        </t-tooltip>
+        <span v-else class="gpu-card__whole" :class="{ 'is-warning': isOverAllocated }">
           {{ total > 0 ? wholeText : $t('task.group.capacityUnknownShort') }}
         </span>
       </div>
+      <span v-if="isMemoryPartial" :id="partialNoteId" class="gpu-card__sr-only">{{ partialMemoryTooltip }}</span>
       <div v-if="total > 0" class="gpu-card__bar">
         <span class="gpu-card__bar-own" :style="{ width: `${ownPct}%` }" />
         <span class="gpu-card__bar-other" :style="{ width: `${otherPct}%` }" />
@@ -51,9 +71,11 @@
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import EllipsisText from '@/components/EllipsisText.vue';
+import { LONG_TEXT_TOOLTIP_STYLE } from '@/components/tooltip-policy.mjs';
+import { useSingleTooltip } from '@/components/useCoordinatedTooltip.mjs';
 import VendorMark from '@/components/VendorMark.vue';
 import { formatMemoryGiB } from '../workload-group-display.mjs';
-import { isCardMemoryComplete } from '../workload-topology.mjs';
+import { isCardMemoryComplete, isOwnCardMemoryComplete } from '../workload-topology.mjs';
 
 const props = defineProps({
   card: { type: Object, required: true },
@@ -72,19 +94,39 @@ const scale = computed(() => Math.max(total.value, whole.value));
 const pct = (v) => (scale.value ? Math.min(100, Math.round((v / scale.value) * 1000) / 10) : 0);
 const ownPct = computed(() => pct(own.value));
 const otherPct = computed(() => Math.max(0, pct(whole.value) - ownPct.value));
-const wholePrefix = computed(() => (isCardMemoryComplete(props.card) ? '' : '≥'));
-const wholeDisplay = computed(() => `${wholePrefix.value}${formatMemoryGiB(whole.value)}`);
+const isOwnMemoryComplete = computed(() => isOwnCardMemoryComplete(props.card));
+const isMemoryPartial = computed(() => !isCardMemoryComplete(props.card) || !isOwnMemoryComplete.value);
+const {
+  id: partialNoteId,
+  visible: partialTipVisible,
+  onEnter: onWholeEnter,
+  onLeave: onWholeLeave,
+  onFocus: onCardFocus,
+  onBlur: onCardBlur,
+  dismiss: dismissPartialTip,
+} = useSingleTooltip({ enabled: () => isMemoryPartial.value });
+const ownDisplay = computed(() => (
+  !isOwnMemoryComplete.value && own.value === 0
+    ? '--'
+    : formatMemoryGiB(own.value)
+));
+const wholeDisplay = computed(() => (
+  isMemoryPartial.value && whole.value === 0
+    ? '--'
+    : formatMemoryGiB(whole.value)
+));
 const wholeRatioText = computed(() => `${wholeDisplay.value} / ${formatMemoryGiB(total.value)}`);
 const wholeText = computed(() => (isOverAllocated.value
   ? t('task.group.cardReservedOver', { used: wholeDisplay.value, total: formatMemoryGiB(total.value) })
   : wholeRatioText.value));
 const capacityUnknownText = computed(() => t('task.group.cardCapacityUnknown', {
-  own: formatMemoryGiB(own.value),
+  own: ownDisplay.value,
   whole: wholeDisplay.value,
 }));
 const barTitle = computed(() => (total.value > 0
-  ? [`${t('task.group.thisWorkload')} ${formatMemoryGiB(own.value)}`, `${t('task.group.wholeCard')} ${wholeRatioText.value}`].join(t('task.group.listSeparator'))
+  ? [`${t('task.group.thisWorkload')} ${ownDisplay.value}`, `${t('task.group.wholeCard')} ${wholeRatioText.value}`].join(t('task.group.listSeparator'))
   : capacityUnknownText.value));
+const partialMemoryTooltip = computed(() => [barTitle.value, t('task.group.partialCardMemoryTooltip')].join(t('task.group.listSeparator')));
 const cardAriaLabel = computed(() => [
   props.card.model || props.card.deviceId,
   props.card.deviceId,
@@ -225,10 +267,27 @@ const cardAriaLabel = computed(() => [
     color: #939ea9;
     font-variant-numeric: tabular-nums;
 
+    &--partial {
+      border-bottom: 1px dashed #b9c4cf;
+      cursor: help;
+    }
+
     &.is-warning {
       color: #d54941;
       font-weight: 500;
     }
+  }
+
+  &__sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   &__bar {

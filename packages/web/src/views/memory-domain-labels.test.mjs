@@ -22,7 +22,7 @@ test('memory labels distinguish schedulable allocation from physical usage', () 
   assert.match(enLocale, /memUsageRate: 'Physical Memory Usage'/);
   assert.match(zhLocale, /computeUsageRate: '算力利用率'/);
   assert.match(zhLocale, /memUsageRate: '物理显存占用率'/);
-  assert.match(zhLocale, /computeUsageTrend: 'GPU 算力利用率（%）'/);
+  assert.match(zhLocale, /cardTitle: 'GPU 算力趋势'/);
 
   for (const source of [nodeDetail, cardDetail]) {
     assert.match(source, /dashboard\.memAllocRateDescription/);
@@ -52,12 +52,11 @@ test('detail memory cards use compact labels without weakening metric help', () 
 
 test('metric help is available to pointer, keyboard and assistive technology', () => {
   assert.match(metricHelp, /:visible="visible"/);
-  assert.match(metricHelp, /@mouseenter="hovered = true"/);
-  assert.match(metricHelp, /@focus="focused = true"/);
+  assert.match(metricHelp, /useSingleTooltip/);
+  assert.match(metricHelp, /@mouseenter="onEnter"/);
+  assert.match(metricHelp, /@focus="onFocus"/);
   assert.match(metricHelp, /@keydown\.esc="dismiss"/);
-  assert.match(metricHelp, /hovered\.value = false/);
-  assert.match(metricHelp, /focused\.value = false/);
-  assert.match(metricHelp, /:aria-describedby="descriptionId"/);
+  assert.match(metricHelp, /:aria-describedby="srText \? descriptionId : undefined"/);
   assert.match(metricHelp, /class="metric-help__description"/);
   assert.match(metricHelp, /LONG_TEXT_TOOLTIP_STYLE/);
   assert.equal(LONG_TEXT_TOOLTIP_STYLE.maxWidth, 'min(320px, calc(100vw - 32px))');

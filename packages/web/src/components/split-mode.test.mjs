@@ -10,7 +10,7 @@ const lookup = (messages, key) => key.split('.').reduce((value, part) => value?.
 
 test('registered split modes have copy and unknown ones stay blank', () => {
   assert.equal(getSplitModeKey('mig'), 'card.splitMode.mig');
-  assert.equal(lookup(zh, getSplitModeKey('hami-core')), 'HAMi-core 模式');
+  assert.equal(lookup(zh, getSplitModeKey('hami-core')), 'HAMi-core');
   assert.equal(lookup(zh, getSplitModeKey('template')), '模板切分');
   assert.equal(lookup(zh, getSplitModeKey('sgpu')), 'sGPU');
   assert.equal(lookup(zh, getSplitModeKey('smlu')), 'sMLU');

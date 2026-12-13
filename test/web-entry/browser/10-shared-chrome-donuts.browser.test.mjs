@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createBrowserSuite } from './support/harness.mjs'
-import { makeNode } from './support/fixtures.mjs'
+import { makeNode, makeWorkloadListResponse } from './support/fixtures.mjs'
 import {
   assertNoHorizontalOverflow,
   basePath,
@@ -21,6 +21,8 @@ import {
   waitForChartPaint,
   waitForSidebar,
   waitUntil,
+  workloadGroupFixture,
+  workloadGroupListPattern,
 } from './support/helpers.mjs'
 
 const suite = createBrowserSuite()
@@ -372,7 +374,7 @@ test('list loading tables reuse fixed column geometry at 1440/600 and retain row
         overflowX: getComputedStyle(content).overflowX,
       }
     })
-    const expectedWidths = ['250px', '150px', '170px', '200px', '220px', '180px', '220px', '180px']
+    const expectedWidths = ['240px', '112px', '178px', '178px', '138px', '158px']
     const viewports = [1440, 600]
     try {
       await page.goto(`${target}${basePath}accelerators`, { waitUntil: 'domcontentloaded' })
@@ -574,5 +576,122 @@ test('previewBar unifies Nodes and Accelerators donuts with pixel hover/filter s
     await unknownRow.click()
     await delay(60)
     assert.equal(new URL(page.url()).searchParams.get('type'), 'Ascend910B3')
+  })
+})
+
+test('unified help tooltips dismiss on Escape for hover-only, preserve focus without reviving, cross-dismiss with ECharts, and close before an enclosing drawer', { timeout: 60_000 }, async() => {
+  const target = await suite.getTarget()
+  await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
+    const visibleHelpPopups = () => page.locator('.t-tooltip .t-popup__content:visible').count()
+
+    await page.goto(`${target}${basePath}`, { waitUntil: 'domcontentloaded' })
+    const gaugeHelp = page.locator('.gauge-card__help').first()
+    const plainHelp = page.locator('.metric-help:not(.gauge-card__help):not(.resource-trend__help)').first()
+    const trendHelp = page.locator('.resource-trend__help').first()
+    const trendCanvas = page.locator('.resource-trend .metric-chart__canvas').first()
+    await gaugeHelp.waitFor()
+    await plainHelp.waitFor()
+    await trendHelp.waitFor()
+    await waitForChartPaint(trendCanvas)
+
+    // 1. All three ? triggers dismiss cleanly on Escape when opened via hover only (no keyboard focus).
+    for (const [label, trigger] of [
+      ['gauge-card__help', gaugeHelp],
+      ['metric-help', plainHelp],
+      ['resource-trend__help', trendHelp],
+    ]) {
+      await trigger.hover()
+      await waitUntil(async() => (await visibleHelpPopups()) === 1, `${label} tooltip did not open on hover`)
+      assert.equal(await trigger.evaluate((el) => el === document.activeElement), false, `${label} should remain unfocused on hover`)
+      await page.keyboard.press('Escape')
+      await waitUntil(async() => (await visibleHelpPopups()) === 0, `${label} hover-only tooltip did not close on Escape`, 1_000)
+      await page.mouse.move(4, 4)
+      await delay(50)
+      assert.equal(await visibleHelpPopups(), 0, `${label} tooltip revived after mouse leave`)
+    }
+
+    // 2. Focus + Escape dismisses without forcing blur, and subsequent hover+leave never revives dismissed focus.
+    await gaugeHelp.focus()
+    await waitUntil(async() => (await visibleHelpPopups()) === 1, 'Focused gauge help tooltip did not open')
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await visibleHelpPopups()) === 0, 'Focused gauge help tooltip did not close on Escape', 1_000)
+    assert.equal(await gaugeHelp.evaluate((el) => el === document.activeElement), true, 'Escape must keep focus on the trigger button')
+    await gaugeHelp.hover()
+    await waitUntil(async() => (await visibleHelpPopups()) === 1, 'Re-hovering focused gauge help should reopen tooltip')
+    await page.mouse.move(4, 4)
+    await waitUntil(async() => (await visibleHelpPopups()) === 0, 'Mouse leave must close tooltip without reviving dismissed focus')
+
+    // 3. Showing an ECharts trend tooltip dismisses an open ? tooltip, and Escape closes the ECharts tooltip.
+    await trendHelp.hover()
+    await waitUntil(async() => (await visibleHelpPopups()) === 1, 'Trend help tooltip did not open before chart hover')
+    const canvasBox = await trendCanvas.boundingBox()
+    assert.ok(canvasBox && canvasBox.width > 40 && canvasBox.height > 40)
+    await page.mouse.move(canvasBox.x + canvasBox.width * 0.55, canvasBox.y + canvasBox.height * 0.45, { steps: 3 })
+    await waitUntil(async() => (await visibleHelpPopups()) === 0, 'ECharts showtip did not dismiss open ? tooltip')
+    const hasVisibleChartTip = () => page.locator('.resource-trend .metric-chart__canvas').first().evaluate((host) => {
+      const candidates = host.querySelectorAll('div')
+      return [...candidates].some((el) => {
+        const style = getComputedStyle(el)
+        return style.position === 'absolute'
+          && style.visibility !== 'hidden'
+          && style.display !== 'none'
+          && Number(style.opacity) > 0.5
+          && (el.textContent || '').includes('%')
+      })
+    })
+    await waitUntil(hasVisibleChartTip, 'Trend chart tooltip did not become visible on hover')
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => !(await hasVisibleChartTip()), 'Escape did not dismiss active ECharts trend tooltip')
+    await page.mouse.move(4, 4)
+
+    // 4. Inside SchedulingDrawer, first Escape closes an open MetricHelp tooltip while keeping the drawer open; second Escape closes the drawer.
+    const pendingScheduling = {
+      uid: 'pod-esc-drawer',
+      name: 'esc-test-0',
+      namespace: 'inference',
+      stage: 'unschedulable',
+      schedulerName: 'hami-scheduler',
+      reasonCodes: ['CardInsufficientMemory'],
+      lastFeedbackAt: '2026-12-07T09:10:00Z',
+    }
+    await page.route(workloadGroupListPattern, (route) => route.fulfill({
+      json: {
+        ...makeWorkloadListResponse([
+          {
+            ...workloadGroupFixture({ uid: 'pod-esc-drawer', name: 'esc-test-0', namespace: 'inference', kind: 'Pod', status: 'pending', memoryMib: '0', computeCores: 0 }),
+            pods: 1,
+            readyPods: 0,
+            pendingPods: 1,
+            abnormalPods: 0,
+            allocated: { hasAllocation: false, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+            scheduling: pendingScheduling,
+          },
+        ], { statusCounts: { all: 1, pending: 1, abnormal: 0, waiting: 0, success: 0, closed: 0 } }),
+        pendingMatchingGroups: 1,
+      },
+    }))
+    await page.route('**/api/v1/scheduling/pods/*/*?*', (route) => route.fulfill({
+      json: {
+        pod: pendingScheduling,
+        events: [{ reason: 'FailedScheduling', message: 'Insufficient GPU memory', count: 1, lastTimestamp: '2026-12-07T09:10:00Z' }],
+        eventStatus: 'available',
+        eventsFetchedAt: '2026-12-07T09:11:00Z',
+      },
+    }))
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    await page.locator('[data-testid="workload-group-pending-trigger"]').first().click()
+    const dialog = page.getByRole('dialog')
+    await dialog.waitFor({ state: 'visible' })
+    const recordsDetails = dialog.locator('[data-testid="sd-records"]')
+    await recordsDetails.locator('summary').click()
+    const drawerHelp = dialog.locator('.metric-help').first()
+    await drawerHelp.waitFor({ state: 'visible' })
+    await drawerHelp.hover()
+    await waitUntil(async() => (await visibleHelpPopups()) === 1, 'MetricHelp tooltip inside SchedulingDrawer did not open on hover')
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await visibleHelpPopups()) === 0, 'First Escape did not close MetricHelp tooltip inside SchedulingDrawer', 1_000)
+    assert.equal(await dialog.isVisible(), true, 'First Escape must not close the enclosing SchedulingDrawer while dismissing a tooltip')
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
   })
 })

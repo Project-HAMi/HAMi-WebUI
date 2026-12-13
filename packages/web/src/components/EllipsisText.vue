@@ -38,7 +38,8 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
+import { activateTooltip, deactivateTooltip } from './tooltip-policy.mjs';
 
 const props = defineProps({
   text: {
@@ -82,6 +83,7 @@ const props = defineProps({
 });
 
 const textRef = ref(null);
+const tooltipId = useId();
 const tooltipVisible = ref(false);
 const isOverflow = ref(false);
 
@@ -112,6 +114,11 @@ watch(tooltipEnabled, (enabled) => {
   if (!enabled) tooltipVisible.value = false;
 });
 
+watch(tooltipVisible, (open) => {
+  if (open) activateTooltip(tooltipId, () => { tooltipVisible.value = false; });
+  else deactivateTooltip(tooltipId);
+});
+
 // scrollWidth and clientWidth are whole pixels, so they miss a text the browser cuts by a fraction of one.
 const isCutByFraction = (el) => {
   const range = document.createRange();
@@ -127,22 +134,78 @@ const checkOverflow = () => {
 };
 
 let ro;
+let focusHost = null;
+
+const handleHostFocus = () => {
+  if (!tooltipEnabled.value) return;
+  if (focusHost && typeof focusHost.matches === 'function') {
+    try {
+      if (!focusHost.matches(':focus-visible')) return;
+    } catch {
+      // Fall back to showing the tooltip when :focus-visible is unavailable.
+    }
+  }
+  tooltipVisible.value = true;
+};
+
+const handleHostBlur = () => {
+  tooltipVisible.value = false;
+};
+
+const handleHostKeydown = (event) => {
+  if (event.key === 'Escape') {
+    tooltipVisible.value = false;
+  }
+};
+
+const detachFocusHost = () => {
+  if (!focusHost) return;
+  focusHost.removeEventListener('focus', handleHostFocus);
+  focusHost.removeEventListener('blur', handleHostBlur);
+  focusHost.removeEventListener('keydown', handleHostKeydown);
+  focusHost = null;
+};
+
+// Share focus with an enclosing link or button so keyboard users see truncated
+// text tooltips without introducing duplicate Tab stops.
+const syncFocusHost = () => {
+  detachFocusHost();
+  if (props.focusable) return;
+  const el = textRef.value;
+  if (!el || typeof el.closest !== 'function') return;
+  const host = el.closest('a[href], button:not([disabled])');
+  if (!host || host === el) return;
+  focusHost = host;
+  focusHost.addEventListener('focus', handleHostFocus);
+  focusHost.addEventListener('blur', handleHostBlur);
+  focusHost.addEventListener('keydown', handleHostKeydown);
+};
+
 onMounted(() => {
   checkOverflow();
+  syncFocusHost();
   if (typeof ResizeObserver !== 'undefined') {
     ro = new ResizeObserver(() => checkOverflow());
     if (textRef.value) ro.observe(textRef.value);
   }
 });
 
-// Turning the tooltip on or off swaps the span, so the observer has to follow it.
+// Turning the tooltip on or off swaps the span, so the observer and focus host follow it.
 watch(textRef, (el, previous) => {
-  if (!ro) return;
-  if (previous) ro.unobserve(previous);
-  if (el) ro.observe(el);
+  if (ro) {
+    if (previous) ro.unobserve(previous);
+    if (el) ro.observe(el);
+  }
+  syncFocusHost();
+});
+
+watch(() => props.focusable, () => {
+  syncFocusHost();
 });
 
 onBeforeUnmount(() => {
+  deactivateTooltip(tooltipId);
+  detachFocusHost();
   if (ro && textRef.value) ro.unobserve(textRef.value);
   ro = undefined;
 });

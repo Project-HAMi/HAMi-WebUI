@@ -22,9 +22,10 @@
           <dd>
             <LoadingValue v-if="loading" :height="24" width="100px" />
             <RouterLink v-else-if="nodeLocation && device.nodeName" :to="nodeLocation" class="fact__node-link">
-              <span>{{ device.nodeName }}</span><svg-icon icon="jump" aria-hidden="true" />
+              <EllipsisText :text="device.nodeName" mode="end" tooltip="overflow" /><svg-icon icon="jump" aria-hidden="true" />
             </RouterLink>
-            <template v-else>{{ device.nodeName || '--' }}</template>
+            <EllipsisText v-else-if="device.nodeName" :text="device.nodeName" mode="end" tooltip="overflow" />
+            <template v-else>--</template>
           </dd>
         </dl>
       </div>
@@ -56,6 +57,7 @@ import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import LoadingValue from '@/components/LoadingValue.vue';
+import EllipsisText from '@/components/EllipsisText.vue';
 import VendorMark from '@/components/VendorMark.vue';
 import UnconfiguredTag from './UnconfiguredTag.vue';
 import { deviceWording } from '@/components/device-copy.mjs';
@@ -108,6 +110,10 @@ const modelLabel = computed(() => deviceWording(t('card.model'), props.device.ve
   color: #324558;
   overflow-wrap: anywhere;
 }
+.fact--node dd {
+  flex-wrap: nowrap;
+  overflow-wrap: normal;
+}
 .fact__model, .fact__node-link, .fact__mode {
   display: inline-flex;
   align-items: center;
@@ -121,8 +127,9 @@ const modelLabel = computed(() => deviceWording(t('card.model'), props.device.ve
   color: inherit;
   border-radius: 3px;
   text-decoration: none;
+  :deep(.ellipsis-text) { flex: 1; min-width: 0; }
   &:hover, &:focus-visible { color: var(--td-brand-color); }
-  &:hover span, &:focus-visible span { text-decoration: underline; text-underline-offset: 3px; }
+  &:hover :deep(.ellipsis-text), &:focus-visible :deep(.ellipsis-text) { text-decoration: underline; text-underline-offset: 3px; }
   &:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: 2px; }
 }
 .fact--sensors {

@@ -154,6 +154,18 @@ export const isCardMemoryComplete = (card) => (
     : card?.otherWorkloadCountComplete !== false
 );
 
+// Matches backend whole-card unknown memory rule (e.g. native MetaX whole card with placeholder stripped to 0).
+export const hasUnknownWholeMemoryDevice = (devices = []) => (
+  Array.isArray(devices) && devices.some((d) => d?.allocationShape === 'whole' && Number(d?.allocatedMem || 0) === 0)
+);
+
+export const isOwnCardMemoryComplete = (card) => {
+  if (card?.ownMemoryComplete !== undefined && card?.ownMemoryComplete !== null) {
+    return Boolean(card.ownMemoryComplete);
+  }
+  return !(card?.shapeInfo?.kind === 'whole' && Number(card?.memoryMib || 0) === 0 && !isCardMemoryComplete(card));
+};
+
 // Summarizes a workload's occupied cards for graphical capacity & co-tenancy bars.
 export function summarizeWorkloadCards(cards = []) {
   const list = Array.isArray(cards) ? cards.filter(Boolean) : [];
@@ -166,6 +178,7 @@ export function summarizeWorkloadCards(cards = []) {
   let allCapacityKnown = list.length > 0;
   let allAllocationsComplete = list.length > 0;
   let allMemoryComplete = list.length > 0;
+  let allOwnMemoryComplete = list.length > 0;
   const sole = [];
   const shared = [];
   const verify = [];
@@ -193,6 +206,7 @@ export function summarizeWorkloadCards(cards = []) {
     }
     if (card.otherWorkloadCountComplete !== true) allAllocationsComplete = false;
     if (!isCardMemoryComplete(card)) allMemoryComplete = false;
+    if (!isOwnCardMemoryComplete(card)) allOwnMemoryComplete = false;
 
     const ct = card.coTenancy || classifyCardCoTenancy(card);
     if (ct.state === 'sole') sole.push(card);
@@ -218,6 +232,7 @@ export function summarizeWorkloadCards(cards = []) {
       allCapacityKnown,
       allAllocationsComplete,
       allMemoryComplete,
+      allOwnMemoryComplete,
       overAllocated: allCapacityKnown && cardMiB > totalMiB,
       ownPct,
       otherPct,
@@ -596,10 +611,14 @@ export function collectPods(rawPods = []) {
       requestNonSummable,
     } = aggregatePodContainerRequests(raw.pending ? containers : []);
 
+    let podMemoryUnknown = false;
     for (const container of containers) {
       if (raw.pending || container.allocationState !== 'allocated') continue;
       for (const device of Array.isArray(container.devices) ? container.devices : []) {
         if (!device?.id) continue;
+        if (device.allocationShape === 'whole' && Number(device.allocatedMem || 0) === 0) {
+          podMemoryUnknown = true;
+        }
         const key = cardKeyOf(raw.nodeUid, raw.nodeName, device.id);
         if (!seenCardKeys.has(key)) {
           seenCardKeys.add(key);
@@ -645,6 +664,7 @@ export function collectPods(rawPods = []) {
       restartedContainers,
       hasOomRestart,
       memoryMiB: totalMemMiB,
+      memoryComplete: !podMemoryUnknown,
       cores,
       coresKnown,
       cardCount,
@@ -711,11 +731,13 @@ export function buildTopologyGraph(detail = {}, { expandedGroups = new Set(), li
   const cards = new Map(
     (Array.isArray(detail.cards) ? detail.cards : []).map((card) => {
       const key = cardKeyOf(card.nodeUid, card.nodeName, card.deviceId);
+      const devices = cardDeviceRecords.get(key);
       return [key, {
         ...card,
         key,
         id: `card:${key}`,
-        shapeInfo: deriveCardAllocationShape(cardDeviceRecords.get(key)),
+        shapeInfo: deriveCardAllocationShape(devices),
+        ownMemoryComplete: !hasUnknownWholeMemoryDevice(devices),
         coTenancy: classifyCardCoTenancy(card),
       }];
     }),

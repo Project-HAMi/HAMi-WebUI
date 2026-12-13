@@ -105,7 +105,6 @@ import TextPlus from '@/components/TextPlus.vue';
 import { buildNodeDetailLocation } from '@/views/nodes/detail-location.mjs';
 import { SearchIcon } from 'tdesign-icons-vue-next';
 import { ref, watch, computed, reactive, onMounted, onUnmounted } from 'vue';
-import { roundToDecimal, getResourceColor } from '@/utils';
 import { useI18n } from 'vue-i18n';
 import useTableColumnVisibility from '@/hooks/useTableColumnVisibility';
 import { readQuery, sameQuery, writeQuery } from '@/hooks/route-filters.mjs';
@@ -114,12 +113,14 @@ import useLocalPagination from '@/hooks/useLocalPagination';
 import { physicalCardRankings } from './physical-card-rankings.mjs';
 import {
   computeAllocationPercent,
-  getRemainingTotalText,
+  getAllocatedTotalText,
   memoryAllocationPercent,
 } from './allocation-percent.mjs';
+import AllocationRing from '@/components/AllocationRing.vue';
 import UnconfiguredTag from './components/UnconfiguredTag.vue';
 import DeviceConfigAlert from '@/components/DeviceConfigAlert.vue';
-import { deviceWording } from '@/components/device-copy.mjs';
+import AllocationSortHeader from '@/components/AllocationSortHeader.vue';
+import { nextAllocationSort, sortByAllocationValue } from '@/components/allocation-sort.mjs';
 import { getSplitIcon, getSplitModeKey } from '@/components/split-mode.mjs';
 import useFetchList from '@/hooks/useFetchList';
 import { REQUEST_STATUS } from '@/hooks/request-state.mjs';
@@ -251,11 +252,27 @@ const handleClick = (params) => {
   if (params.data.detailTo) router.push(params.data.detailTo);
 };
 
+const allocationSort = ref({ field: '', direction: '' });
+const toggleAllocationSort = (field) => {
+  allocationSort.value = nextAllocationSort(allocationSort.value, field);
+  resetToFirstPage();
+};
+
+const renderAllocationHeader = (field, title, description) => (
+  <AllocationSortHeader
+    title={title}
+    description={description}
+    helpLabel={t('dashboard.metricHelpLabel', { metric: title })}
+    direction={allocationSort.value.field === field ? allocationSort.value.direction : ''}
+    onToggle={() => toggleAllocationSort(field)}
+  />
+);
+
 const baseColumns = computed(() => [
   {
     title: t('card.uuid'),
     dataIndex: 'uuid',
-    width: 250,
+    width: 240,
     hideTooltip: true,
     render: ({ uuid, type, vendor, detailTo }) => {
       const gpuModel = type || '';
@@ -272,7 +289,11 @@ const baseColumns = computed(() => [
                 tooltipClass="vgpu-long-text-tooltip vgpu-single-line-tooltip"
               />
             </span>
-            {gpuModel && <p class="card-id-cell-model">{deviceWording(t('card.typeLabel'), vendor)}{gpuModel}</p>}
+            {gpuModel && (
+              <p class="card-id-cell-model">
+                <EllipsisText text={gpuModel} mode="end" tooltip="overflow" />
+              </p>
+            )}
           </div>
         </div>
       );
@@ -281,7 +302,7 @@ const baseColumns = computed(() => [
   {
     title: t('task.status'),
     dataIndex: 'health',
-    width: 150,
+    width: 112,
     render: (row) => {
       const { icon, text } = cardHealthDisplay(row, t);
       return (
@@ -296,9 +317,51 @@ const baseColumns = computed(() => [
     },
   },
   {
+    title: t('card.computeAllocTotal'),
+    renderTitle: () => renderAllocationHeader('compute', t('card.computeAllocTotal'), t('dashboard.computeAllocRateDescription')),
+    key: 'card-compute-allocation',
+    dataIndex: 'used',
+    width: 178,
+    // The API still reports a registered size for an unconfigured device, which HAMi does not schedule.
+    render: (card) => {
+      const percent = computeAllocationPercent(card);
+      const migSlicesTotal = Number(card.migComputeSlicesTotal);
+      const migSlicesUsed = Number(card.migComputeSlicesUsed);
+      const migSliceText = percent && card.mode === 'mig'
+        && Number.isFinite(migSlicesTotal) && migSlicesTotal > 0
+        && Number.isFinite(migSlicesUsed) && migSlicesUsed >= 0
+        ? t('card.split.migSliceFraction', { used: migSlicesUsed, total: migSlicesTotal })
+        : '';
+      const stats = percent && !migSliceText && Number(card.coreTotal) !== 100
+        ? getAllocatedTotalText({ total: card.coreTotal, used: card.coreUsed, divisor: 100, digits: 2 })
+        : null;
+      const detail = migSliceText || (stats ? `${stats.used} / ${stats.total}${stats.unitText}` : '');
+      return <AllocationRing percent={percent?.raw} detail={detail} />;
+    },
+  },
+  {
+    title: t('card.memoryAllocTotal'),
+    renderTitle: () => renderAllocationHeader('memory', t('card.memoryAllocTotal'), t('dashboard.memAllocRateDescription')),
+    key: 'card-memory-allocation',
+    dataIndex: 'w',
+    width: 178,
+    render: (card) => {
+      const percent = memoryAllocationPercent(card);
+      const stats = percent
+        ? getAllocatedTotalText({
+          total: Number(card.memoryTotal) / 1024,
+          used: Number(card.memoryUsed) / 1024,
+          unit: 'GiB',
+        })
+        : null;
+      const detail = stats ? `${stats.used} / ${stats.total}${stats.unitText}` : '';
+      return <AllocationRing percent={percent?.raw} detail={detail} />;
+    },
+  },
+  {
     title: t('card.splitMode.label'),
     dataIndex: 'mode',
-    width: 170,
+    width: 138,
     render: ({ mode }) => {
       const key = getSplitModeKey(mode);
       if (!key) return <span>--</span>;
@@ -313,103 +376,12 @@ const baseColumns = computed(() => [
   {
     title: t('card.node'),
     dataIndex: 'nodeName',
-    width: 200,
+    width: 158,
     hideTooltip: true,
     render: ({ nodeName, nodeUid }) => {
       if (!nodeName) return <span>--</span>;
       const to = buildNodeDetailLocation({ uid: nodeUid, nodeName });
       return <TextPlus text={nodeName} to={to} mode="end" tooltip="overflow" />;
-    },
-  },
-  {
-    title: t('card.computeRemainingTotal'),
-    key: 'card-compute-remaining-total',
-    dataIndex: 'used',
-    width: 220,
-    render: ({ mode, coreTotal, coreUsed, coreUsedKnown, isExternal, unconfigured, nodeAllocationComplete }) => {
-      if (mode === 'mig' || isExternal || unconfigured || nodeAllocationComplete === false || coreUsedKnown === false || !coreTotal) return <span>--</span>;
-      const stats = getRemainingTotalText({ total: coreTotal, used: coreUsed, divisor: 100, digits: 2 });
-      if (!stats) return <span>--</span>;
-      return (
-        <div class="card-remaining-statistics">
-          <span class="count">
-            <span class="remaining">{stats.remaining}</span>/{stats.total}
-          </span>
-          <span class="tip">{t('card.allocatableTotal')}</span>
-        </div>
-      );
-    },
-  },
-  {
-    title: t('card.computeAllocTotal'),
-    key: 'card-compute-allocation',
-    dataIndex: 'used',
-    width: 180,
-    // The API still reports a registered size for an unconfigured device, which HAMi does not schedule.
-    render: (card) => {
-      const percent = computeAllocationPercent(card);
-      if (!percent) return <span>--</span>;
-      const color = getResourceColor(percent.progress);
-      return (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-          <t-progress
-            theme="circle"
-            size={24}
-            strokeWidth={3}
-            percentage={roundToDecimal(percent.progress, 2)}
-            color={color}
-            label={false}
-          />
-          <span>{roundToDecimal(percent.raw, 2)}%</span>
-        </span>
-      );
-    },
-  },
-  {
-    title: t('card.memoryRemainingTotal'),
-    key: 'card-memory-remaining-total',
-    dataIndex: 'used',
-    width: 220,
-    render: ({ memoryTotal, memoryUsed, isExternal, unconfigured, nodeAllocationComplete }) => {
-      if (isExternal || unconfigured || nodeAllocationComplete === false || !memoryTotal) return <span>--</span>;
-      const stats = getRemainingTotalText({
-        total: Number(memoryTotal) / 1024,
-        used: Number(memoryUsed) / 1024,
-        unit: 'GiB',
-      });
-      if (!stats) return <span>--</span>;
-      return (
-        <div class="card-remaining-statistics">
-          <span class="count">
-            <span class="remaining">{stats.remaining}</span>/{stats.total}{stats.unitText}
-          </span>
-          <span class="tip">{t('card.allocatableTotal')}</span>
-        </div>
-      );
-    },
-  },
-  {
-    title: t('card.memoryAllocTotal'),
-    key: 'card-memory-allocation',
-    dataIndex: 'w',
-    width: 180,
-    render: (card) => {
-      const percent = memoryAllocationPercent(card);
-      if (!percent) return <span>--</span>;
-      const color = getResourceColor(percent.progress);
-      return (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-          <t-progress
-            theme="circle"
-            size={24}
-            strokeWidth={3}
-            percentage={roundToDecimal(percent.progress, 2)}
-            color={color}
-            label={false}
-          />
-          <span>{roundToDecimal(percent.raw, 2)}%</span>
-        </span>
-      );
     },
   },
 ]);
@@ -485,7 +457,12 @@ const clearFilters = () => {
   filters.type = undefined;
   filters.nodeName = undefined;
 };
-const { pagination, pagedTableData, syncTotalAndClamp, resetToFirstPage } = useLocalPagination(visibleCards);
+const sortedCards = computed(() => sortByAllocationValue(
+  visibleCards.value,
+  allocationSort.value,
+  (card, field) => (field === 'compute' ? computeAllocationPercent(card)?.raw : memoryAllocationPercent(card)?.raw),
+));
+const { pagination, pagedTableData, syncTotalAndClamp, resetToFirstPage } = useLocalPagination(sortedCards);
 // A page restored from the URL waits for the list before it is clamped.
 watch([visibleCards, tableStatus], () => {
   if (tableStatus.value === REQUEST_STATUS.READY) syncTotalAndClamp();
@@ -571,31 +548,6 @@ onMounted(() => {
   :deep(.accelerator-table) {
     margin-top: 8px;
   }
-
-  :deep(.card-remaining-statistics) {
-    display: inline-flex;
-    flex-direction: column;
-    gap: 2px;
-
-    .count {
-      color: #939ea9;
-      font-size: 12px;
-      font-weight: 500;
-      line-height: 18px;
-
-      .remaining {
-        color: #324558;
-        font-size: 14px;
-      }
-    }
-
-    .tip {
-      color: #939ea9;
-      font-size: 12px;
-      font-weight: 400;
-      line-height: 16px;
-    }
-  }
 }
 
 :deep(.card-id-cell-right) {
@@ -640,6 +592,8 @@ onMounted(() => {
 }
 
 :deep(.card-id-cell-model) {
+  display: flex;
+  min-width: 0;
   margin: 0;
   color: #939ea9;
   font-size: 12px;

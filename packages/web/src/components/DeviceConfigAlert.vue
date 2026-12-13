@@ -60,9 +60,10 @@ const message = computed(() => {
   align-items: flex-start;
   gap: 8px;
   padding: 10px 14px;
+  border: 1px solid #f1e2c7;
   border-radius: 8px;
-  background: #fff7eb;
-  color: #7a5a1c;
+  background: #fffaf0;
+  color: #8a641f;
   font-size: 13px;
   line-height: 20px;
 
@@ -70,6 +71,8 @@ const message = computed(() => {
     flex-shrink: 0;
     width: 18px;
     height: 18px;
+    margin-top: 1px;
+    color: #c27803;
   }
 }
 </style>

@@ -867,3 +867,166 @@ test('heterogeneous container detail guards in-flight/404/wrong-node/409 links, 
     }
   })
 })
+
+test('workload detail keeps unknown whole-card memory as -- across placement and members while enforcing single active co-tenancy tooltip', { timeout: 60_000 }, async() => {
+  const target = await suite.getTarget()
+  await suite.withPage({ locale: 'zh-CN', viewport: { width: 1280, height: 900 } }, async(page) => {
+    const unknownWholeDetail = {
+      summary: {
+        owner: { apiVersion: 'apps/v1', kind: 'StatefulSet', name: 'mx-train', uid: 'wl-mx-1' },
+        namespace: 'train',
+        status: 'success',
+        pods: 3,
+        readyPods: 3,
+        allocated: { hasAllocation: true, cardCount: 3, vgpuCount: 3, computeCores: 200, coresKnown: true, memoryMib: '0' },
+        nodes: [
+          { uid: 'node-uid-0', name: 'mx-node-0' },
+          { uid: 'node-uid-1', name: 'mx-node-1' },
+          { uid: 'node-uid-2', name: 'soft-node-2' },
+        ],
+      },
+      pods: [
+        {
+          podUid: 'mx-train-0', name: 'mx-train-0', namespace: 'train', nodeName: 'mx-node-0', nodeUid: 'node-uid-0', ready: true, status: 'success',
+          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 100, coresKnown: true },
+          containers: [{
+            name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true,
+            devices: [{ id: 'mx-node-0-metax-0', type: 'MetaX', allocatedCores: 100, allocatedCoresKnown: true, allocationShape: 'whole' }],
+            allocatedCores: 100, allocatedCoresKnown: true,
+          }],
+        },
+        {
+          podUid: 'mx-train-1', name: 'mx-train-1', namespace: 'train', nodeName: 'mx-node-1', nodeUid: 'node-uid-1', ready: true, status: 'success',
+          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 100, coresKnown: true },
+          containers: [{
+            name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true,
+            devices: [{ id: 'mx-node-1-metax-0', type: 'MetaX', allocatedCores: 100, allocatedCoresKnown: true, allocationShape: 'whole' }],
+            allocatedCores: 100, allocatedCoresKnown: true,
+          }],
+        },
+        {
+          podUid: 'soft-zero-2', name: 'soft-zero-2', namespace: 'train', nodeName: 'soft-node-2', nodeUid: 'node-uid-2', ready: true, status: 'success',
+          allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 0, coresKnown: true, memoryMib: '0' },
+          containers: [{
+            name: 'worker', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true,
+            devices: [{ id: 'soft-node-2-gpu-0', type: 'NVIDIA', allocatedCores: 0, allocatedCoresKnown: true, allocatedMem: 0, allocationShape: 'soft' }],
+            allocatedCores: 0, allocatedCoresKnown: true, allocatedMem: 0,
+          }],
+        },
+      ],
+      cards: [
+        { deviceId: 'mx-node-0-metax-0', nodeUid: 'node-uid-0', nodeName: 'mx-node-0', vendor: 'Metax', model: 'MetaX', podUids: ['mx-train-0'], otherWorkloadCount: 0, otherWorkloadCountComplete: true, cardMemoryComplete: false },
+        { deviceId: 'mx-node-1-metax-0', nodeUid: 'node-uid-1', nodeName: 'mx-node-1', vendor: 'Metax', model: 'MetaX', podUids: ['mx-train-1'], otherWorkloadCount: 0, otherWorkloadCountComplete: true, cardMemoryComplete: false },
+        { deviceId: 'soft-node-2-gpu-0', nodeUid: 'node-uid-2', nodeName: 'soft-node-2', vendor: 'NVIDIA', model: 'NVIDIA-A100', podUids: ['soft-zero-2'], memoryMib: '0', cardMemoryMib: '0', memoryTotalMib: '81920', otherWorkloadCount: 0, otherWorkloadCountComplete: true, cardMemoryComplete: true },
+      ],
+      groups: [{ key: 'all', kind: 'all', podUids: ['mx-train-0', 'mx-train-1', 'soft-zero-2'] }],
+    }
+
+    const sharedCoTenancyDetail = {
+      summary: {
+        owner: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'shared-app', uid: 'wl-shared-1' },
+        namespace: 'train',
+        status: 'success',
+        pods: 1,
+        readyPods: 1,
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+        nodes: [{ uid: 'node-shared-0', name: 'gpu-shared-0' }],
+      },
+      pods: [{
+        podUid: 'shared-app-0', name: 'shared-app-0', namespace: 'train', nodeName: 'gpu-shared-0', nodeUid: 'node-shared-0', ready: true, status: 'success',
+        allocated: { hasAllocation: true, cardCount: 1, vgpuCount: 1, computeCores: 50, coresKnown: true, memoryMib: '16384' },
+        containers: [{
+          name: 'serve', kind: 'regular', status: 'success', allocationState: 'allocated', detailSupported: true,
+          devices: [{ id: 'GPU-shared-0', type: 'NVIDIA', allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 16384, allocationShape: 'soft' }],
+          allocatedCores: 50, allocatedCoresKnown: true, allocatedMem: 16384,
+        }],
+      }],
+      cards: [{
+        deviceId: 'GPU-shared-0', nodeUid: 'node-shared-0', nodeName: 'gpu-shared-0', vendor: 'NVIDIA', model: 'NVIDIA-A100',
+        podUids: ['shared-app-0'], memoryMib: '16384', cardMemoryMib: '32768', memoryTotalMib: '81920',
+        otherWorkloadCount: 1, otherWorkloadCountComplete: false, cardMemoryComplete: false,
+      }],
+      groups: [{ key: 'all', kind: 'all', podUids: ['shared-app-0'] }],
+    }
+
+    await page.route('**/api/v1/workloads/wl-mx-1*', (route) => route.fulfill({ json: unknownWholeDetail }))
+    await page.route('**/api/v1/workloads/wl-shared-1*', (route) => route.fulfill({ json: sharedCoTenancyDetail }))
+    await page.route('**/api/v1/device?*', (route) => route.fulfill({
+      json: {
+        uuid: 'GPU-shared-0', nodeUid: 'node-shared-0', nodeName: 'gpu-shared-0', type: 'NVIDIA-A100', vendor: 'NVIDIA',
+        mode: 'hami-core', health: true, vgpuUsed: 2, vgpuTotal: 10, coreUsed: 50, coreTotal: 100, coreUsedKnown: true, memoryUsed: 32768, memoryTotal: 81920,
+      },
+    }))
+    await page.route('**/api/v1/containers?*', (route) => fulfillWorkloadFixture(route, { items: [], total: 0 }))
+
+    // 1. Multi-node native whole-card unknown memory shows -- in Placement and Members while keeping real soft 0 GiB.
+    await page.goto(`${target}${basePath}workloads/wl-mx-1`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-root').click()
+    const placementRows = page.locator('.inspector-panel--nodes .inspector-node')
+    await placementRows.first().waitFor()
+    const placementMemory = await placementRows.evaluateAll((rows) => rows.map((row) => ({
+      name: row.querySelector('.inspector-node__link, .inspector-node__name')?.textContent?.trim(),
+      memory: row.querySelector('.inspector-node__memory')?.textContent?.trim(),
+    })))
+    assert.deepEqual(placementMemory, [
+      { name: 'mx-node-0', memory: '--' },
+      { name: 'mx-node-1', memory: '--' },
+      { name: 'soft-node-2', memory: '0 GiB' },
+    ])
+
+    await page.getByRole('button', { name: '成员', exact: true }).click()
+    const memberRows = page.locator('.workload-members-table tbody tr')
+    await memberRows.first().waitFor()
+    const memberPills = await memberRows.evaluateAll((rows) => rows.map((row) => ({
+      name: row.querySelector('td')?.textContent?.trim(),
+      segments: Array.from(row.querySelectorAll('.task-gpu-cell-info > span')).map((el) => el.textContent.trim()),
+      title: row.querySelector('.task-gpu-cell')?.getAttribute('title') || '',
+    })))
+    assert.deepEqual(memberPills.map((m) => [m.name, m.segments]), [
+      ['mx-train-0', ['1', '1', '--']],
+      ['mx-train-1', ['1', '1', '--']],
+      ['soft-zero-2', ['1', '0', '0 GiB']],
+    ])
+    assert.doesNotMatch(memberPills[0].title, /0 GiB/)
+    assert.doesNotMatch(memberPills[1].title, /0 GiB/)
+    assert.match(memberPills[2].title, /0 GiB/)
+
+    // 2. Shared co-tenancy bar focus + legend hover (and reverse) keeps one visible tooltip, preserves focus/Enter card select, and closes on Escape.
+    const visiblePopupCount = () => page.locator('.t-popup__content:visible').count()
+    await page.goto(`${target}${basePath}workloads/wl-shared-1`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-root').click()
+    const sharedBar = page.locator('.inspector-bar__seg--shared').first()
+    const sharedLegend = page.locator('.inspector-legend__btn').first()
+    await sharedBar.waitFor()
+    await sharedBar.focus()
+    const coTenancyPopup = page.locator('.t-popup__content:visible', { hasText: /分配明细不完整，可能还有其他共享负载/ }).first()
+    await coTenancyPopup.waitFor()
+    const barTipBox = await coTenancyPopup.boundingBox()
+    assert.equal(await visiblePopupCount(), 1)
+    await sharedLegend.hover()
+    await waitUntil(async() => {
+      const box = await coTenancyPopup.boundingBox()
+      return Boolean(box && barTipBox && box.y > barTipBox.y + 8)
+    }, 'Hovering shared legend did not move the active tooltip away from the bar')
+    assert.equal(await visiblePopupCount(), 1)
+    assert.equal(await sharedBar.evaluate((el) => el === document.activeElement), true)
+    await page.keyboard.press('Escape')
+    await waitUntil(async() => (await visiblePopupCount()) === 0)
+    await page.mouse.move(4, 4)
+
+    // Reverse: focus legend then hover bar -> 1 tooltip -> Enter selects GPU card.
+    await sharedLegend.focus()
+    await coTenancyPopup.waitFor()
+    const legendTipBox = await coTenancyPopup.boundingBox()
+    await sharedBar.hover()
+    await waitUntil(async() => {
+      const box = await coTenancyPopup.boundingBox()
+      return Boolean(box && legendTipBox && box.y < legendTipBox.y - 8) && (await visiblePopupCount()) === 1
+    }, 'Hovering shared bar did not replace the legend tooltip cleanly')
+    assert.equal(await visiblePopupCount(), 1)
+    assert.equal(await sharedLegend.evaluate((el) => el === document.activeElement), true)
+    await page.keyboard.press('Enter')
+    await page.locator('.inspector-head__uuid', { hasText: 'GPU-shared-0' }).waitFor()
+    await waitUntil(async() => (await visiblePopupCount()) === 0)
+  })
+})

@@ -78,7 +78,12 @@
 import apiClient from '@/api/client.mjs';
 import { useRouter, useRoute } from 'vue-router';
 import PreviewBar from '@/components/previewBar.vue';
+import AllocationRing from '@/components/AllocationRing.vue';
+import VendorMark from '@/components/VendorMark.vue';
+import EllipsisText from '@/components/EllipsisText.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
+import AllocationSortHeader from '@/components/AllocationSortHeader.vue';
+import { nextAllocationSort, sortByAllocationValue } from '@/components/allocation-sort.mjs';
 import SegmentedControl from '@/components/SegmentedControl/index.vue';
 import Toolbar from '@/components/TablePlus/Toolbar.vue';
 import FilterPopover from '@/components/TablePlus/FilterPopover.vue';
@@ -87,10 +92,10 @@ import StatefulTable from '@/components/TablePlus/StatefulTable.vue';
 import TablePagination from '@/components/TablePlus/Pagination.vue';
 import TextPlus from '@/components/TextPlus.vue';
 import { buildNodeDetailLocation } from './detail-location.mjs';
-import { roundToDecimal, getResourceColor } from '@/utils';
+import { getAllocatedTotalText } from '@/views/accelerators/allocation-percent.mjs';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { SearchIcon } from 'tdesign-icons-vue-next';
-import { computed, reactive, onMounted, watch } from 'vue';
+import { computed, reactive, ref, onMounted, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import useTableColumnVisibility from '@/hooks/useTableColumnVisibility';
 import useLocalPagination from '@/hooks/useLocalPagination';
@@ -182,21 +187,76 @@ const renderNodeStatus = (row) => {
   );
 };
 
-const renderAllocation = (percent) => {
-  if (!Number.isFinite(percent) || percent < 0) return <span>--</span>;
-  const progress = Math.min(100, percent);
+const allocationSort = ref({ field: '', direction: '' });
+const toggleAllocationSort = (field) => {
+  allocationSort.value = nextAllocationSort(allocationSort.value, field);
+  resetToFirstPage();
+};
+
+const renderAllocationHeader = (field, title, description) => (
+  <AllocationSortHeader
+    title={title}
+    description={description}
+    helpLabel={t('dashboard.metricHelpLabel', { metric: title })}
+    direction={allocationSort.value.field === field ? allocationSort.value.direction : ''}
+    onToggle={() => toggleAllocationSort(field)}
+  />
+);
+
+const GIB = 1024 ** 3;
+const TIB = 1024 ** 4;
+
+const formatNodeMemoryStats = (usedBytes, capacityBytes) => {
+  const used = Number(usedBytes);
+  const total = Number(capacityBytes);
+  if (!Number.isFinite(used) || used < 0 || !Number.isFinite(total) || total <= 0) return null;
+  const useTiB = total >= TIB;
+  return getAllocatedTotalText({
+    used,
+    total,
+    divisor: useTiB ? TIB : GIB,
+    unit: useTiB ? 'TiB' : 'GiB',
+    digits: 1,
+  });
+};
+
+const renderAllocation = (percent, stats = null) => (
+  <AllocationRing
+    percent={percent}
+    detail={stats ? `${stats.used} / ${stats.total}${stats.unitText}` : ''}
+    progressClass="node-admin-circle-progress"
+  />
+);
+
+const renderNodeModel = ({ type, providers }) => {
+  const models = [...new Set(
+    (Array.isArray(type) ? type : [])
+      .map((model) => (typeof model === 'string' ? model.trim() : ''))
+      .filter(Boolean),
+  )];
+  if (!models.length) return <span>--</span>;
+  const vendorList = [...new Set(
+    (Array.isArray(providers) ? providers : [])
+      .map((provider) => (typeof provider === 'string' ? provider.trim() : ''))
+      .filter(Boolean),
+  )];
+  const vendor = vendorList.length === 1 ? vendorList[0] : '';
+  const extraCount = models.length - 1;
   return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-      <t-progress
-        class="node-admin-circle-progress"
-        theme="circle"
-        size={24}
-        strokeWidth={3}
-        percentage={roundToDecimal(progress, 2)}
-        color={getResourceColor(progress)}
-        label={false}
-      />
-      <span>{roundToDecimal(percent, 2)}%</span>
+    <span class="node-model-cell">
+      <span class="node-model-cell__mark" aria-hidden="true">
+        <VendorMark vendor={vendor} size={18}>
+          <svg-icon icon="vgpu-card" style={{ fontSize: '18px' }} />
+        </VendorMark>
+      </span>
+      <span class="node-model-cell__name">
+        <EllipsisText text={models[0]} mode="end" tooltip="overflow" />
+      </span>
+      {extraCount > 0 && (
+        <t-tooltip content={models.join(', ')} placement="top" show-arrow={false}>
+          <span class="node-model-cell__more">+{extraCount}</span>
+        </t-tooltip>
+      )}
     </span>
   );
 };
@@ -204,46 +264,59 @@ const renderAllocation = (percent) => {
 const baseColumns = computed(() => [
   {
     title: t('node.name'),
-    minWidth: 260,
+    minWidth: 200,
     dataIndex: 'name',
-    render: ({ uid, name }) => {
+    render: ({ uid, name, ip }) => {
       const to = buildNodeDetailLocation({ uid, nodeName: name });
       return (
-        <span class="vgpu-table-name-cell">
+        <div class="node-id-cell vgpu-table-name-cell">
           <span class="vgpu-table-name-icon-card node-name-icon-card">
             <svg-icon icon="node-name" style={{ fontSize: '20px' }} />
           </span>
-          <span class="vgpu-table-name-text-wrap">
-            <TextPlus text={name} to={to} mode="end" tooltip="overflow" />
-          </span>
-        </span>
+          <div class="node-id-cell-right">
+            <span class="node-id-cell-name vgpu-table-name-text-wrap">
+              <TextPlus text={name} to={to} mode="end" tooltip="overflow" />
+            </span>
+            {ip && <p class="node-id-cell-ip">{ip}</p>}
+          </div>
+        </div>
       );
     },
   },
   {
     title: t('node.status'),
-    minWidth: 230,
+    minWidth: 150,
     dataIndex: 'schedulingEligibility',
     render: (row) => renderNodeStatus(row),
   },
   {
-    title: t('node.ip'),
-    minWidth: 120,
-    dataIndex: 'ip',
-  },
-  {
     title: t('node.computeAllocTotal'),
+    renderTitle: () => renderAllocationHeader('compute', t('node.computeAllocTotal'), t('dashboard.computeAllocRateDescription')),
     key: 'node-compute-allocation',
-    minWidth: 160,
+    minWidth: 165,
     dataIndex: 'used',
-    render: ({ coreAllocationPercent }) => renderAllocation(coreAllocationPercent),
+    render: ({ coreAllocationPercent, coreAllocatedShare, coreCapacityShare }) => renderAllocation(
+      coreAllocationPercent,
+      getAllocatedTotalText({ used: coreAllocatedShare, total: coreCapacityShare, digits: 2 }),
+    ),
   },
   {
     title: t('node.memoryAllocTotal'),
+    renderTitle: () => renderAllocationHeader('memory', t('node.memoryAllocTotal'), t('dashboard.memAllocRateDescription')),
     key: 'node-memory-allocation',
-    minWidth: 160,
+    minWidth: 165,
     dataIndex: 'used',
-    render: ({ memoryAllocationPercent }) => renderAllocation(memoryAllocationPercent),
+    render: ({ memoryAllocationPercent, memoryAllocatedBytes, memoryCapacityBytes }) => renderAllocation(
+      memoryAllocationPercent,
+      formatNodeMemoryStats(memoryAllocatedBytes, memoryCapacityBytes),
+    ),
+  },
+  {
+    title: t('card.model'),
+    key: 'node-gpu-model',
+    minWidth: 185,
+    dataIndex: 'type',
+    render: (row) => renderNodeModel(row),
   },
 ]);
 const { eyeColumnKeys, columnOptions, visibleColumns } = useTableColumnVisibility(baseColumns);
@@ -255,8 +328,13 @@ const keywordNodes = computed(() => tableData.value.filter((node) =>
 const hasType = (node, type) => !type || (node.type ?? []).includes(type);
 const visibleNodes = computed(() => keywordNodes.value.filter((node) =>
   matchesNodeSchedulingEligibility(node, filters.schedulingEligibility) && hasType(node, filters.type)));
+const sortedNodes = computed(() => sortByAllocationValue(
+  visibleNodes.value,
+  allocationSort.value,
+  (node, field) => (field === 'compute' ? node.coreAllocationPercent : node.memoryAllocationPercent),
+));
 const DEFAULT_PAGE_SIZE = 10;
-const { pagination, pagedTableData: pagedNodes, syncTotalAndClamp, resetToFirstPage } = useLocalPagination(visibleNodes, {
+const { pagination, pagedTableData: pagedNodes, syncTotalAndClamp, resetToFirstPage } = useLocalPagination(sortedNodes, {
   pageSize: DEFAULT_PAGE_SIZE,
   pageSizeOptions: [10, 20, 50, 100],
 });
@@ -351,6 +429,75 @@ onMounted(refreshTable);
 
 :deep(.vgpu-table-name-text-wrap .text-plus) {
   align-items: center;
+}
+
+:deep(.node-id-cell) {
+  max-width: clamp(212px, calc(100vw - 1064px), 300px);
+}
+
+:deep(.node-id-cell-right) {
+  min-width: 0;
+  max-width: clamp(160px, calc(100vw - 1116px), 248px);
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+:deep(.node-id-cell-name) {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 20px;
+}
+
+:deep(.node-id-cell-ip) {
+  margin: 0;
+  color: #939ea9;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+:deep(.node-model-cell) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: clamp(160px, calc(100vw - 1100px), 240px);
+}
+
+:deep(.node-model-cell__mark) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+:deep(.node-model-cell__name) {
+  display: flex;
+  min-width: 0;
+  color: #324558;
+}
+
+:deep(.node-model-cell__more) {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: #eef2f6;
+  color: #697886;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 :deep(.vgpu-table-name-text-wrap) {

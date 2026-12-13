@@ -24,7 +24,7 @@ export const componentCatalog = [
     { ...entry('legacy-dcu', 'DCU vGPU Device Plugin', 'Project-HAMi', { repository: gh('Project-HAMi/dcu-vgpu-device-plugin'), docs: guide('hygon-device/enable-hygon-hcu-sharing') }), archived: true },
   ], exporters: [
     entry('hcu-exporter', 'hcu-exporter', 'HYGON-AI', { repository: gh('HYGON-AI/hcu-exporter'), docs: 'https://github.com/HYGON-AI/hcu-exporter/blob/master/README.md#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B' }),
-    { ...entry('dcu-exporter', 'dcu-exporter', 'Project-HAMi · DCU', { repository: gh('Project-HAMi/dcu-exporter'), docs: 'https://github.com/Project-HAMi/dcu-exporter/blob/master/README.md#%E5%BF%AB%E9%80%9F%E5%90%AF%E5%8A%A8' }), archived: true },
+    { ...entry('dcu-exporter', 'dcu-exporter', 'Project-HAMi / DCU', { repository: gh('Project-HAMi/dcu-exporter'), docs: 'https://github.com/Project-HAMi/dcu-exporter/blob/master/README.md#%E5%BF%AB%E9%80%9F%E5%90%AF%E5%8A%A8' }), archived: true },
   ] },
   { vendor: 'MLU', plugins: [
     entry('mlu-plugin', 'Cambricon Device Plugin', 'Cambricon', { repository: gh('Cambricon/cambricon-k8s-device-plugin'), docs: guide('cambricon-device/enable-cambricon-mlu-sharing') }),

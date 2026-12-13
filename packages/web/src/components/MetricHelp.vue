@@ -1,53 +1,65 @@
 <template>
   <t-tooltip
-    :content="description"
+    :content="$slots.content ? undefined : description"
     :visible="visible"
+    :placement="placement"
     :overlay-inner-style="tooltipStyle"
   >
+    <template v-if="$slots.content" #content>
+      <slot name="content" />
+    </template>
     <button
       type="button"
       class="metric-help"
+      :class="buttonClass"
       :aria-label="helpLabel"
-      :aria-describedby="descriptionId"
-      @mouseenter="hovered = true"
-      @mouseleave="hovered = false"
-      @focus="focused = true"
-      @blur="focused = false"
+      :aria-describedby="srText ? descriptionId : undefined"
+      @mouseenter="onEnter"
+      @mouseleave="onLeave"
+      @focus="onFocus"
+      @blur="onBlur"
       @keydown.esc="dismiss"
     >
       <help-circle-icon aria-hidden="true" />
     </button>
   </t-tooltip>
-  <span :id="descriptionId" class="metric-help__description">
-    {{ description }}
-  </span>
+  <Teleport to="body">
+    <span v-if="srText" :id="descriptionId" class="metric-help__description">
+      {{ srText }}
+    </span>
+  </Teleport>
 </template>
 
 <script setup>
-import { computed, ref, useId } from 'vue';
+import { computed, useSlots } from 'vue';
 import { HelpCircleIcon } from 'tdesign-icons-vue-next';
 import { LONG_TEXT_TOOLTIP_STYLE } from './tooltip-policy.mjs';
+import { useSingleTooltip } from './useCoordinatedTooltip.mjs';
 
 const props = defineProps({
-  description: { type: String, required: true },
+  description: { type: String, default: '' },
+  accessibleDescription: { type: String, default: '' },
   helpLabel: { type: String, required: true },
   multiline: { type: Boolean, default: false },
+  placement: { type: String, default: 'top' },
+  buttonClass: { type: [String, Array, Object], default: '' },
 });
 
-const tooltipStyle = computed(() => props.multiline
+const slots = useSlots();
+const hasContent = computed(() => Boolean(slots.content || props.description));
+const srText = computed(() => props.accessibleDescription || props.description);
+const tooltipStyle = computed(() => (props.multiline || props.description.includes('\n'))
   ? { ...LONG_TEXT_TOOLTIP_STYLE, whiteSpace: 'pre-line' }
   : LONG_TEXT_TOOLTIP_STYLE);
-const descriptionId = useId();
-const hovered = ref(false);
-const focused = ref(false);
-const visible = computed(() => hovered.value || focused.value);
-
-// Keep Esc from also closing an enclosing drawer.
-const dismiss = (event) => {
-  if (visible.value) event?.stopPropagation();
-  hovered.value = false;
-  focused.value = false;
-};
+const {
+  id: descriptionId,
+  visible,
+  onEnter,
+  onLeave,
+  onFocus,
+  onBlur,
+  dismiss,
+} = useSingleTooltip({ enabled: () => hasContent.value });
 </script>
 
 <style lang="scss" scoped>

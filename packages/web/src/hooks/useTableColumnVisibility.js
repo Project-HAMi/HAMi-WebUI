@@ -23,7 +23,7 @@ export default function useTableColumnVisibility(baseColumns) {
       .map((col, index) => ({ col, index }))
       .filter(({ col, index }) => eyeColumnKeys.value.includes(getColKey(col, index)))
       .map(({ col, index }) => ({
-        title: col.title,
+        title: col.renderTitle || col.title,
         colKey: getColKey(col, index),
         minWidth: col.minWidth,
         width: col.width,

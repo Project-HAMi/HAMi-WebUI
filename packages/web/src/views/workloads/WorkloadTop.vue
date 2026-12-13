@@ -39,10 +39,24 @@
                 @mousemove="onChartMouseOver"
                 @mouseout="onChartMouseOut"
                 @globalout="onChartMouseOut"
+                @showtip="onChartShowTip"
+                @hidetip="onChartHideTip"
               />
               <div class="ns-dist__center">
-                <strong class="ns-dist__center-main" :class="{ 'is-over': isOvercommitted }" :title="summaryHeadline">{{ centerPrimary }}</strong>
-                <span class="ns-dist__center-sub" :title="summaryHeadline">{{ centerSecondary }}</span>
+                <div v-if="hasPartial" class="ns-dist__center-trigger">
+                  <InlineTooltip
+                    :content="centerTooltip"
+                    :underline="false"
+                    block
+                  >
+                    <strong class="ns-dist__center-main is-partial" :class="{ 'is-over': isOvercommitted }">{{ centerPrimary }}</strong>
+                    <span class="ns-dist__center-sub">{{ centerSecondary }}</span>
+                  </InlineTooltip>
+                </div>
+                <template v-else>
+                  <strong class="ns-dist__center-main" :class="{ 'is-over': isOvercommitted }" :title="summaryHeadline">{{ centerPrimary }}</strong>
+                  <span class="ns-dist__center-sub" :title="summaryHeadline">{{ centerSecondary }}</span>
+                </template>
               </div>
             </div>
 
@@ -63,8 +77,12 @@
                       'is-dimmed': highlightedNs && highlightedNs !== row.namespace,
                     }"
                     :aria-pressed="selectedNamespace === row.namespace"
+                    :aria-describedby="row.partial ? rowPartialTipId : undefined"
                     @mouseenter="onRowEnter(row)"
                     @mouseleave="onRowLeave(row)"
+                    @focus="onRowFocus(row)"
+                    @blur="onRowBlur(row)"
+                    @keydown.esc="dismissRowTip"
                     @click="toggleNamespace(row.namespace)"
                   >
                     <span class="ns-dist__swatch" :style="{ backgroundColor: row.color }" aria-hidden="true" />
@@ -72,14 +90,24 @@
                       <span class="ns-dist__ns" :title="row.namespace">{{ row.namespace }}</span>
                       <span class="ns-dist__count">{{ $t('task.workloadCount', { count: row.workloads }, row.workloads) }}</span>
                     </span>
-                    <t-tooltip v-if="row.partial" :content="partialNote">
-                      <span class="ns-dist__value">{{ row.valueDisplay }}</span>
+                    <t-tooltip
+                      v-if="row.partial"
+                      :content="partialNote"
+                      :visible="isRowTipVisible(row.namespace)"
+                      :overlay-inner-style="LONG_TEXT_TOOLTIP_STYLE"
+                    >
+                      <span
+                        class="ns-dist__value ns-dist__value--partial"
+                        @mouseenter="onRowValueEnter(row.namespace)"
+                        @mouseleave="onRowValueLeave(row.namespace)"
+                      >{{ row.valueDisplay }}</span>
                     </t-tooltip>
                     <span v-else class="ns-dist__value">{{ row.valueDisplay }}</span>
                     <span class="ns-dist__share">{{ row.shareDisplay }}</span>
                   </button>
                 </div>
               </div>
+              <span v-if="hasPartial" :id="rowPartialTipId" class="ns-dist__sr-only">{{ partialNote }}</span>
 
               <div v-if="footerState" class="ns-dist__foot">
                 <div
@@ -97,19 +125,26 @@
                 <div
                   v-else-if="footerState.kind === 'unknown'"
                   class="ns-dist__foot-row ns-dist__unknown"
-                  :class="{ 'is-hovered': hoveredSlice === '__unknown__' }"
-                  :title="partialNote"
-                  @mouseenter="onSpecialEnter('__unknown__')"
+                  :class="{ 'is-hovered': unknownRemainderValue > 0.01 && hoveredSlice === '__unknown__' }"
+                  @mouseenter="unknownRemainderValue > 0.01 && onSpecialEnter('__unknown__')"
                   @mouseleave="onSpecialLeave('__unknown__')"
                 >
-                  <span class="ns-dist__swatch ns-dist__swatch--unknown" aria-hidden="true" />
-                  <span class="ns-dist__foot-label">{{ partialNote }}</span>
+                  <span v-if="hasClusterCapacity && unknownRemainderValue > 0.01" class="ns-dist__swatch ns-dist__swatch--unknown" aria-hidden="true" />
+                  <span class="ns-dist__foot-label">
+                    <InlineTooltip :content="unknownFooterTooltip">{{ unknownFooterText }}</InlineTooltip>
+                  </span>
                 </div>
                 <div v-else-if="footerState.kind === 'over'" class="ns-dist__foot-row is-over">
-                  <span class="ns-dist__foot-label">{{ overcommittedText }}</span>
+                  <span class="ns-dist__foot-label">
+                    <InlineTooltip v-if="hasPartial" :content="overcommitPartialTooltip" tone="danger">{{ overcommittedText }}</InlineTooltip>
+                    <template v-else>{{ overcommittedText }}</template>
+                  </span>
                 </div>
                 <div v-else-if="footerState.kind === 'fallback'" class="ns-dist__foot-row">
-                  <span class="ns-dist__foot-label">{{ $t('task.group.capacityFallbackNote') }}</span>
+                  <span class="ns-dist__foot-label">
+                    <InlineTooltip v-if="hasPartial" :content="fallbackPartialTooltip">{{ $t('task.group.capacityFallbackPartialNote') }}</InlineTooltip>
+                    <template v-else>{{ $t('task.group.capacityFallbackNote') }}</template>
+                  </span>
                 </div>
               </div>
             </div>
@@ -155,7 +190,10 @@ import { useI18n } from 'vue-i18n';
 import VChart from 'vue-echarts';
 import apiClient from '@/api/client.mjs';
 import BlockBox from '@/components/BlockBox.vue';
+import InlineTooltip from '@/components/InlineTooltip.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
+import { LONG_TEXT_TOOLTIP_STYLE } from '@/components/tooltip-policy.mjs';
+import { useChartTooltip, useKeyedTooltip } from '@/components/useCoordinatedTooltip.mjs';
 import SegmentedControl from '@/components/SegmentedControl/index.vue';
 import TabTop from '@/components/TabTop.vue';
 import { buildDonutDistributionOption, syncDonutHighlight } from '@/components/donut-distribution.mjs';
@@ -190,6 +228,19 @@ const rowHoveredNs = ref('');
 const chartHoveredNs = ref('');
 const rowHoveredSlice = ref('');
 const chartHoveredSlice = ref('');
+const {
+  id: rowPartialTipId,
+  activeKey: activePartialRow,
+  isVisible: isRowTipVisible,
+  open: openRowTip,
+  close: closeRowTip,
+  dismiss: dismissRowTip,
+} = useKeyedTooltip();
+const {
+  onShowTip: onChartShowTip,
+  onHideTip: onChartHideTip,
+  dismiss: dismissChartTip,
+} = useChartTooltip(chartRef);
 const hoveredNs = computed(() => chartHoveredNs.value || rowHoveredNs.value);
 const hoveredSlice = computed(() => chartHoveredSlice.value || rowHoveredSlice.value);
 let memoryController = null;
@@ -324,6 +375,42 @@ const overcommittedText = computed(() => (
     ? t('task.group.overcommittedCapacity', { value: allocationProjection.value.overcommitAmountDisplay })
     : ''
 ));
+const overcommitPartialTooltip = computed(() => (
+  allocationProjection.value.overcommitAmountDisplay
+    ? t('task.group.namespaceOvercommitPartialTooltip', { value: allocationProjection.value.overcommitAmountDisplay })
+    : ''
+));
+const fallbackPartialTooltip = computed(() => t('task.group.capacityFallbackPartialTooltip'));
+const unknownFooterText = computed(() => {
+  if (hasClusterCapacity.value && unknownRemainderValue.value > 0.01) {
+    return t('task.group.namespaceUnknownRemainderShort');
+  }
+  if (hasClusterCapacity.value) {
+    return t('task.group.namespacePartialShort');
+  }
+  return t('task.group.namespaceAllUncountedNote');
+});
+const unknownFooterTooltip = computed(() => {
+  if (hasClusterCapacity.value && unknownRemainderValue.value > 0.01) {
+    return t('task.group.namespaceUnknownRemainderTooltip', {
+      value: formatRankingValue(unknownRemainderValue.value, activeUnit.value),
+    });
+  }
+  return partialNote.value;
+});
+const centerTooltip = computed(() => {
+  if (!hasPartial.value) return '';
+  let reason = partialNote.value;
+  if (!hasClusterCapacity.value && allocatedSum.value > 0) reason = fallbackPartialTooltip.value;
+  else if (isOvercommitted.value) reason = overcommitPartialTooltip.value;
+  return summaryHeadline.value ? `${summaryHeadline.value}\n${reason}` : reason;
+});
+const onRowValueEnter = (ns) => {
+  openRowTip(ns, 'hover');
+};
+const onRowValueLeave = (ns) => {
+  closeRowTip(ns, 'hover');
+};
 
 const summaryHeadline = computed(() => {
   const unit = activeUnit.value;
@@ -368,29 +455,44 @@ const remainderSlice = (name, value, tooltipTitle, tooltipDetail, color, hoverCo
 const donutData = computed(() => {
   const items = nsRows.value
     .filter((row) => row.value > 0)
-    .map((row) => ({
-      name: row.namespace,
-      value: row.value,
-      namespace: row.namespace,
-      tooltipTitle: row.namespace,
-      tooltipDetail: [
-        `${row.valueDisplay} (${row.shareDisplay})`,
-        t('task.workloadCount', { count: row.workloads }, row.workloads),
-      ].join(t('task.group.listSeparator')),
-      itemStyle: {
-        color: row.color,
-        opacity: highlightedNs.value && highlightedNs.value !== row.namespace ? 0.35 : 1,
-      },
-    }));
+    .map((row) => {
+      const valueSummary = row.shareDisplay !== '--'
+        ? `${row.valueDisplay} (${row.shareDisplay})`
+        : row.valueDisplay;
+      return {
+        name: row.namespace,
+        value: row.value,
+        namespace: row.namespace,
+        tooltipTitle: row.namespace,
+        tooltipDetail: [
+          valueSummary,
+          t('task.workloadCount', { count: row.workloads }, row.workloads),
+        ].join(t('task.group.listSeparator')),
+        tooltipNote: row.partial ? partialNote.value : '',
+        itemStyle: {
+          color: row.color,
+          opacity: highlightedNs.value && highlightedNs.value !== row.namespace ? 0.35 : 1,
+        },
+      };
+    });
   if (unallocatedValue.value > 0.01) {
     items.push(remainderSlice('__unallocated__', unallocatedValue.value, unallocatedText.value, unallocatedShareDisplay.value, '#e5ebf2', '#cfd9e5'));
   } else if (unknownRemainderValue.value > 0.01) {
-    items.push(remainderSlice('__unknown__', unknownRemainderValue.value, partialNote.value, '', '#dbe4ee', '#c3d0e0'));
+    items.push(remainderSlice(
+      '__unknown__',
+      unknownRemainderValue.value,
+      t('task.group.namespaceUnknownRemainderShort'),
+      t('task.group.namespaceUnknownRemainderTooltip', { value: formatRankingValue(unknownRemainderValue.value, activeUnit.value) }),
+      '#dbe4ee',
+      '#c3d0e0',
+    ));
   }
   return items;
 });
 
-const donutOption = computed(() => buildDonutDistributionOption(donutData.value));
+const donutOption = computed(() => buildDonutDistributionOption(donutData.value, {
+  getContainer: () => chartRef.value?.$el || null,
+}));
 
 const toggleNamespace = (ns) => {
   if (!ns) return;
@@ -418,6 +520,13 @@ const onRowEnter = (row) => {
 const onRowLeave = (row) => {
   if (rowHoveredNs.value === row.namespace) rowHoveredNs.value = '';
   if (rowHoveredSlice.value === row.namespace) rowHoveredSlice.value = '';
+  closeRowTip(row.namespace, 'hover');
+};
+const onRowFocus = (row) => {
+  if (row.partial) openRowTip(row.namespace, 'focus');
+};
+const onRowBlur = (row) => {
+  closeRowTip(row.namespace, 'focus');
 };
 const onSpecialEnter = (name) => {
   rowHoveredSlice.value = name;
@@ -443,6 +552,13 @@ watch(nsRows, (next) => {
   if (chartHoveredNs.value && !next.some((row) => row.namespace === chartHoveredNs.value)) {
     chartHoveredNs.value = '';
   }
+  if (activePartialRow.value && !next.some((row) => row.namespace === activePartialRow.value && row.partial)) {
+    dismissRowTip();
+  }
+});
+watch(nsMetric, () => {
+  dismissRowTip();
+  dismissChartTip();
 });
 watch(donutData, (next) => {
   if (rowHoveredSlice.value && !next.some((item) => item.name === rowHoveredSlice.value)) {
@@ -586,6 +702,11 @@ const skeletonRows = [
     pointer-events: none;
   }
 
+  &__center-trigger {
+    max-width: 100%;
+    pointer-events: auto;
+  }
+
   &__center-main {
     max-width: 100%;
     overflow: hidden;
@@ -598,8 +719,16 @@ const skeletonRows = [
     text-overflow: ellipsis;
     white-space: nowrap;
 
+    &.is-partial {
+      border-bottom: 1px dashed #b9c4cf;
+    }
+
     &.is-over {
       color: #d54941;
+
+      &.is-partial {
+        border-bottom-color: #f0a8a3;
+      }
     }
   }
 
@@ -723,6 +852,23 @@ const skeletonRows = [
     text-align: right;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
+
+    &--partial {
+      border-bottom: 1px dashed #b9c4cf;
+      cursor: help;
+    }
+  }
+
+  &__sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   &__share {
