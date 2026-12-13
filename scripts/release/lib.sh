@@ -42,6 +42,28 @@ release_manifest_digest() {
   rm -f "${raw_file}"
 }
 
-release_is_not_found_error() {
-  grep -Eqi 'manifest unknown|name unknown|not found|does not exist|404' "$1"
+release_has_transient_or_auth_error() {
+  grep -Eqi \
+    '(http|status( code)?|error:?)[[:space:]]*(401|403|429|500|502|503|504)([^[:alnum:]_]|$)|unauthorized|authentication required|access to the resource is denied|denied:|forbidden|credential|executable file not found|command not found|no such host|connection refused|timeout|timed out|unexpected eof' \
+    "$1"
+}
+
+release_is_gh_not_found_error() {
+  local error_file="$1"
+  ! release_has_transient_or_auth_error "${error_file}" &&
+    grep -Eq '^gh: Not Found \(HTTP 404\)$|^HTTP 404: Not Found$' "${error_file}"
+}
+
+release_is_image_not_found_error() {
+  local error_file="$1"
+  ! release_has_transient_or_auth_error "${error_file}" &&
+    grep -Eqi 'manifest unknown|name unknown|not found: not found$|^error:[[:space:]].*:[[:space:]]*not found$' "${error_file}"
+}
+
+release_is_helm_oci_not_found_error() {
+  local error_file="$1"
+  local expected_ref="${2:-}"
+  [[ -n "${expected_ref}" ]] || release_die "expected OCI chart reference is required"
+  ! release_has_transient_or_auth_error "${error_file}" &&
+    grep -Fxq "Error: failed to perform \"FetchReference\" on source: ${expected_ref}: not found" "${error_file}"
 }

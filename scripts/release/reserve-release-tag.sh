@@ -40,7 +40,7 @@ if tag_record="$(gh api "repos/${repository}/git/ref/tags/${tag}" 2>"${tag_error
     release_die "Git tag ${tag} already points to ${observed_sha}"
   echo "Git tag ${tag} already reserves ${target_sha}."
   exit 0
-elif ! release_is_not_found_error "${tag_error}"; then
+elif ! release_is_gh_not_found_error "${tag_error}"; then
   cat "${tag_error}" >&2
   release_die "cannot determine whether Git tag ${tag} exists"
 fi

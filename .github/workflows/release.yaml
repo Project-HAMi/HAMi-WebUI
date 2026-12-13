@@ -15,6 +15,10 @@ on:
         description: Full current main SHA (candidate phase only)
         required: false
         type: string
+      release_version:
+        description: Target stable release version X.Y.Z, major >= 2 (candidate phase only)
+        required: false
+        type: string
       candidate_run_id:
         description: Successful candidate phase run ID (publish phase only)
         required: false
@@ -175,11 +179,14 @@ jobs:
         id: source
         env:
           SOURCE_SHA_INPUT: ${{ inputs.source_sha }}
+          RELEASE_VERSION_INPUT: ${{ inputs.release_version }}
         run: |
           set -euo pipefail
           [[ "${GITHUB_REPOSITORY}" == "Project-HAMi/HAMi-WebUI" ]]
           [[ "${GITHUB_REF}" == "refs/heads/main" ]]
           [[ "${SOURCE_SHA_INPUT}" =~ ^[a-f0-9]{40}$ ]]
+          [[ "${RELEASE_VERSION_INPUT}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "${RELEASE_VERSION_INPUT%%.*}" -ge 2 ]]
           git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
           source_sha="$(git rev-parse "${SOURCE_SHA_INPUT}^{commit}")"
           main_sha="$(git rev-parse refs/remotes/origin/main)"
@@ -189,7 +196,7 @@ jobs:
           {
             echo "source_sha=${source_sha}"
             echo "candidate_tag=${candidate_tag}"
-            echo "build_version=git-${source_sha:0:12}"
+            echo "build_version=v${RELEASE_VERSION_INPUT}"
           } >>"${GITHUB_OUTPUT}"
 
       - name: Require public unified image repositories
@@ -307,6 +314,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ needs.candidate-preflight.outputs.source_sha }}
           CANDIDATE_TAG: ${{ needs.candidate-preflight.outputs.candidate_tag }}
+          BUILD_VERSION: ${{ needs.candidate-preflight.outputs.build_version }}
         run: |
           bash scripts/release/seal-candidate-manifest.sh \
             candidate-parts \
@@ -315,7 +323,8 @@ jobs:
             "${SOURCE_SHA}" \
             "${CANDIDATE_TAG}" \
             "${GITHUB_RUN_ID}" \
-            "${GITHUB_RUN_ATTEMPT}"
+            "${GITHUB_RUN_ATTEMPT}" \
+            "${BUILD_VERSION}"
 
       - name: Upload sealed candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -332,6 +341,7 @@ jobs:
             echo
             echo "Candidate run ID: \`${GITHUB_RUN_ID}\`"
             echo "Source: \`${{ needs.candidate-preflight.outputs.source_sha }}\`"
+            echo "Build version: \`${{ needs.candidate-preflight.outputs.build_version }}\`"
             echo "Use this run ID only after a release-metadata PR locks the two recorded registry digests."
           } >>"${GITHUB_STEP_SUMMARY}"
 

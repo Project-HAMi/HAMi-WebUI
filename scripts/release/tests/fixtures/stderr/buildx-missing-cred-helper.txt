@@ -1,0 +1,1 @@
+ERROR: error getting credentials - err: exec: "docker-credential-desktop": executable file not found in $PATH

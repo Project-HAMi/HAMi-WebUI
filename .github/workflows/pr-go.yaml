@@ -31,6 +31,7 @@ jobs:
   changes:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       go: ${{ github.event_name != 'pull_request' || steps.filter.outputs.go == 'true' }}
       protoc_arm64: ${{ github.event_name != 'pull_request' || steps.filter.outputs.protoc_arm64 == 'true' }}
@@ -55,6 +56,7 @@ jobs:
     name: Warm main Go caches
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: server
@@ -98,6 +100,7 @@ jobs:
   # *_gen.go).
   build-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.go == 'true'
     defaults:
@@ -153,6 +156,7 @@ jobs:
   protoc-arm64:
     name: Verify arm64 protoc installer
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.protoc_arm64 == 'true'
     steps:
@@ -171,6 +175,7 @@ jobs:
   # were no Go-relevant changes).
   pr-go-required:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs:
       - changes
       - build-test

@@ -1,0 +1,1 @@
+Error: failed to perform "FetchReference" on source: GET "https://ghcr.io/v2/project-hami/charts/hami-webui/manifests/0.0.0-nonexistent": exec: "docker-credential-osxkeychain": executable file not found in $PATH

@@ -75,7 +75,7 @@ inspect_optional_image() {
     observed_digest="sha256:$(release_sha256_file "${raw_file}")"
     [[ "${observed_digest}" == "${expected_digest}" ]] || \
       release_die "${reference} exists with ${observed_digest}, expected ${expected_digest}"
-  elif ! release_is_not_found_error "${error_file}"; then
+  elif ! release_is_image_not_found_error "${error_file}"; then
     cat "${error_file}" >&2
     release_die "cannot determine whether image ${reference} exists"
   fi
@@ -101,7 +101,7 @@ if helm pull oci://ghcr.io/project-hami/charts/hami-webui \
     --version "${version}" --destination "${oci_pull_dir}" 2>"${oci_error}"; then
   [[ "$(release_sha256_file "${oci_pull_dir}/${chart_file}")" == "${chart_sha}" ]] || \
     release_die "OCI chart ${version} exists with different bytes"
-elif ! release_is_not_found_error "${oci_error}"; then
+elif ! release_is_helm_oci_not_found_error "${oci_error}" "ghcr.io/project-hami/charts/hami-webui:${version}"; then
   cat "${oci_error}" >&2
   release_die "cannot determine whether OCI chart ${version} exists"
 fi
@@ -140,7 +140,7 @@ if tag_record="$(gh api "repos/${repository}/git/ref/tags/${tag}" 2>"${tag_error
     tag_sha="$(gh api "repos/${repository}/git/tags/${tag_sha}" --jq '.object.sha')"
   fi
   [[ "${tag_sha}" == "${release_sha}" ]] || release_die "Git tag ${tag} points to ${tag_sha}"
-elif ! release_is_not_found_error "${tag_error}"; then
+elif ! release_is_gh_not_found_error "${tag_error}"; then
   cat "${tag_error}" >&2
   release_die "cannot determine whether Git tag ${tag} exists"
 fi
