@@ -343,12 +343,22 @@ func TestContinuitySourceFailureLatchesExplicitErrorsAndExcludesNormalRelists(t 
 		if failed, reason := s.isSourceFailed(); failed {
 			t.Fatalf("wrapWatch 410 Gone latched sourceFailed=%t (%q)", failed, reason)
 		}
-		// Paginated LIST 410 Expired does not latch sourceFailed.
-		paginatedOpts := metav1.ListOptions{Continue: "token-1"}
-		s.beginList(paginatedOpts)
-		s.listResult(paginatedOpts, nil, apierrors.NewResourceExpired("continue expired"), true)
-		if failed, reason := s.isSourceFailed(); failed {
-			t.Fatalf("paginated LIST 410 Expired latched sourceFailed=%t (%q)", failed, reason)
+		// Paginated LIST 410 Expired and head-page historical-RV LIST 410 (Expired, Gone, bare 410)
+		// do not latch sourceFailed; client-go clears RV and retries immediately.
+		for _, tc := range []struct {
+			opts metav1.ListOptions
+			err  error
+		}{
+			{opts: metav1.ListOptions{Continue: "token-1"}, err: apierrors.NewResourceExpired("continue expired")},
+			{opts: metav1.ListOptions{ResourceVersion: "10", Limit: 500}, err: apierrors.NewResourceExpired("rv expired")},
+			{opts: metav1.ListOptions{ResourceVersion: "10", Limit: 500}, err: apierrors.NewGone("rv gone")},
+			{opts: metav1.ListOptions{ResourceVersion: "10", Limit: 500}, err: &apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Code: http.StatusGone, Message: "too old resource version"}}},
+		} {
+			s.beginList(tc.opts)
+			s.listResult(tc.opts, nil, tc.err, true)
+			if failed, reason := s.isSourceFailed(); failed {
+				t.Fatalf("normal relist 410 (%+v, %v) latched sourceFailed=%t (%q)", tc.opts, tc.err, failed, reason)
+			}
 		}
 
 		// watch.Error with 410 Expired, 410 Gone, or bare Code 410 does not latch sourceFailed.
@@ -456,6 +466,108 @@ func TestContinuitySourceFailureLatchesExplicitErrorsAndExcludesNormalRelists(t 
 		awaitContinuity(t, func() bool { return !s.snapshot().ready })
 		if failed, reason := s.isSourceFailed(); !failed || reason != "watch_failed" {
 			t.Fatalf("watch.Error 500: isSourceFailed() = (%t, %q), want (true, \"watch_failed\")", failed, reason)
+		}
+
+		// A fresh unversioned/RV=0 LIST returning 410 is not a normal historical-RV relist and must latch.
+		for _, rv := range []string{"", "0"} {
+			s2 := newInformerContinuity("pods")
+			s2.beginList(metav1.ListOptions{ResourceVersion: rv})
+			s2.listResult(metav1.ListOptions{ResourceVersion: rv}, nil, apierrors.NewResourceExpired("unexpected 410"), true)
+			if failed, reason := s2.isSourceFailed(); !failed || reason != "list_expired" {
+				t.Fatalf("unversioned LIST (rv=%q) 410: isSourceFailed() = (%t, %q), want (true, \"list_expired\")", rv, failed, reason)
+			}
+		}
+
+		// Local watch_deadline_exceeded on the active watch generation latches sourceFailed,
+		// whereas normal watch_closed / watch_stopped do not.
+		s3 := newInformerContinuity("pods")
+		listContinuity(s3, "30", p)
+		w3 := watch.NewRaceFreeFake()
+		wrapped3, err := s3.wrapWatch(context.Background(), metav1.ListOptions{ResourceVersion: "30"}, w3, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s3.ended(s3.snapshot().watchGeneration, "watch_deadline_exceeded")
+		wrapped3.Stop()
+		if failed, reason := s3.isSourceFailed(); !failed || reason != "watch_deadline_exceeded" {
+			t.Fatalf("watch_deadline_exceeded: isSourceFailed() = (%t, %q), want (true, \"watch_deadline_exceeded\")", failed, reason)
+		}
+	})
+
+	t.Run("recovery_fence_rejects_stale_indexer_snapshots_even_after_concurrent_reader_catches_up", func(t *testing.T) {
+		s := newInformerContinuity("pods")
+		oldPod := continuityPod("pod-1", "10")
+		listContinuity(s, "10", oldPod)
+		w1, err := s.wrapWatch(context.Background(), metav1.ListOptions{ResourceVersion: "10"}, watch.NewRaceFreeFake(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w1.Stop()
+
+		// Steady-state normal read succeeds without requiring full object matching.
+		steadyEpoch, err := s.beginPodRead()
+		if err != nil {
+			t.Fatalf("steady beginPodRead: %v", err)
+		}
+		if err := s.confirmPodRead(steadyEpoch, []*corev1.Pod{&oldPod}); err != nil {
+			t.Fatalf("steady confirmPodRead: %v", err)
+		}
+
+		// Trigger outage, then relist with updated pod set and reopen watch (simulating DeltaFIFO backlog).
+		s.beginList(metav1.ListOptions{})
+		s.listResult(metav1.ListOptions{}, nil, apierrors.NewInternalError(errors.New("apiserver 500")), true)
+		if _, err := s.beginPodRead(); kratoserrors.FromError(err).GetCode() != http.StatusServiceUnavailable {
+			t.Fatalf("during outage beginPodRead err = %v, want 503", err)
+		}
+
+		recreatedPod := continuityPod("pod-1", "20")
+		recreatedPod.UID = "uid-pod-1-new"
+		listContinuity(s, "20", recreatedPod)
+		w2, err := s.wrapWatch(context.Background(), metav1.ListOptions{ResourceVersion: "20"}, watch.NewRaceFreeFake(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w2.Stop()
+
+		// Slow reader starts before Indexer catches up, reading pre-outage snapshot.
+		slowEpoch, err := s.beginPodRead()
+		if err != nil {
+			t.Fatalf("slow reader beginPodRead after watch reopen: %v", err)
+		}
+		// Stale deleted/old-UID/old-RV snapshots must fail closed with 503 consumer_pending.
+		staleSameUIDOldRV := continuityPod("pod-1", "10")
+		staleSameUIDOldRV.UID = recreatedPod.UID
+		for _, stale := range [][]*corev1.Pod{
+			{&oldPod},
+			{&staleSameUIDOldRV},
+			{},
+		} {
+			if err := s.confirmPodRead(slowEpoch, stale); kratoserrors.FromError(err).GetCode() != http.StatusServiceUnavailable {
+				t.Fatalf("stale snapshot %+v confirmPodRead err = %v, want 503", stale, err)
+			}
+		}
+
+		// A fast concurrent reader catches up and confirms recovery for the new epoch.
+		fastEpoch, err := s.beginPodRead()
+		if err != nil {
+			t.Fatalf("fast reader beginPodRead: %v", err)
+		}
+		if err := s.confirmPodRead(fastEpoch, []*corev1.Pod{&recreatedPod}); err != nil {
+			t.Fatalf("fast reader caught-up confirmPodRead: %v", err)
+		}
+
+		// The earlier slow reader must STILL reject its stale snapshot rather than borrowing fastEpoch's confirmation.
+		if err := s.confirmPodRead(slowEpoch, []*corev1.Pod{&oldPod}); kratoserrors.FromError(err).GetCode() != http.StatusServiceUnavailable {
+			t.Fatalf("slow reader after concurrent catch-up err = %v, want 503", err)
+		}
+
+		// Subsequent readers enter at the confirmed epoch and fast-path cleanly.
+		nextEpoch, err := s.beginPodRead()
+		if err != nil {
+			t.Fatalf("post-recovery beginPodRead: %v", err)
+		}
+		if err := s.confirmPodRead(nextEpoch, []*corev1.Pod{&recreatedPod}); err != nil {
+			t.Fatalf("post-recovery confirmPodRead: %v", err)
 		}
 	})
 }
@@ -606,15 +718,21 @@ func TestWorkloadGroupsFailClosedOnPodInformerOutageAndStay200OnNormalRelist(t *
 	}
 	close(listResume)
 
-	// Once full LIST+WATCH recovers, list returns empty 200 and deleted detail returns 404.
+	// Once full LIST+WATCH recovers and Indexer catches up, list returns empty 200 and deleted detail returns 404.
+	// While DeltaFIFO drains into Indexer, any intermediate call must return 503 rather than stale 200 data.
 	awaitContinuity(t, func() bool {
-		failed, _ := repo.data.continuity.pods.isSourceFailed()
-		return !failed && repo.data.continuity.pods.snapshot().ready
+		reply, err := workloads.ListWorkloadGroups(ctx, &pb.ListWorkloadGroupsRequest{})
+		if err != nil {
+			if ke := kratoserrors.FromError(err); ke == nil || ke.Code != http.StatusServiceUnavailable {
+				t.Fatalf("unexpected recovery ListWorkloadGroups err = %v, want 503 or nil", err)
+			}
+			return false
+		}
+		if len(reply.Items) != 0 {
+			t.Fatalf("recovered ListWorkloadGroups returned stale items = %+v, want 0", reply.Items)
+		}
+		return true
 	})
-	recoveredList, err := workloads.ListWorkloadGroups(ctx, &pb.ListWorkloadGroupsRequest{})
-	if err != nil || len(recoveredList.Items) != 0 {
-		t.Fatalf("recovered ListWorkloadGroups = (%+v, %v), want 0 items and nil err", recoveredList, err)
-	}
 	_, goneErr := workloads.GetWorkloadGroup(ctx, &pb.GetWorkloadGroupRequest{Uid: string(pod.UID)})
 	if ke := kratoserrors.FromError(goneErr); ke == nil || ke.Code != http.StatusNotFound {
 		t.Fatalf("recovered GetWorkloadGroup for deleted pod err = %v, want 404", goneErr)

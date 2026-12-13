@@ -36,16 +36,17 @@ type continuitySnapshot struct {
 	listedAt, watchAt         time.Time
 }
 type informerContinuity struct {
-	resource                  string
-	mu                        sync.Mutex
-	sequence, watchGeneration uint64
-	objects, listing          map[string]objectVersion
-	listRV, nextPage, rv      string
-	ready, listReady          bool
-	sourceFailed              bool
-	sourceFailureReason       string
-	reason                    string
-	listedAt, watchAt         time.Time
+	resource                        string
+	mu                              sync.Mutex
+	sequence, watchGeneration       uint64
+	objects, listing                map[string]objectVersion
+	listRV, nextPage, rv            string
+	ready, listReady                bool
+	sourceFailed                    bool
+	failureEpoch, confirmedPodEpoch uint64
+	sourceFailureReason             string
+	reason                          string
+	listedAt, watchAt               time.Time
 }
 type sharedContinuity struct{ pods, nodes *informerContinuity }
 
@@ -82,6 +83,7 @@ func isNormalRelistError(err error) bool {
 
 func (s *informerContinuity) markSourceFailedLocked(reason string) {
 	s.sourceFailed = true
+	s.failureEpoch++
 	s.sourceFailureReason = reason
 }
 
@@ -112,7 +114,7 @@ func (s *informerContinuity) listResult(options metav1.ListOptions, result runti
 	defer s.mu.Unlock()
 	if err != nil {
 		reason := continuityFailure("list", err)
-		if options.Continue == "" || !isNormalRelistError(err) {
+		if !isNormalRelistError(err) || (options.Continue == "" && (options.ResourceVersion == "" || options.ResourceVersion == "0")) {
 			s.markSourceFailedLocked(reason)
 		}
 		s.invalidateLocked(reason)
@@ -288,6 +290,9 @@ func (s *informerContinuity) ended(generation uint64, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if generation == s.watchGeneration && s.ready {
+		if reason == "watch_deadline_exceeded" {
+			s.markSourceFailedLocked(reason)
+		}
 		s.invalidateLocked(reason)
 	}
 }
