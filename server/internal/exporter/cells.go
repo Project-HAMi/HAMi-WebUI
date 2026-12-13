@@ -75,11 +75,11 @@ func (s *MetricsGenerator) commitCycle() {
 		s.fatalErr = nil
 		return
 	}
+	deleted := 0
+	s.publishMu.Lock()
 	for _, c := range s.current {
 		c.gauge.WithLabelValues(c.labels...).Set(c.value)
 	}
-
-	deleted := 0
 	for k, c := range s.prev {
 		if _, ok := s.current[k]; ok {
 			continue
@@ -88,7 +88,8 @@ func (s *MetricsGenerator) commitCycle() {
 			deleted++
 		}
 	}
-	if deleted > 0 {
+	s.publishMu.Unlock()
+	if deleted > 0 && s.log != nil {
 		s.log.Debugw("msg", "pruned stale metric cells", "count", deleted)
 	}
 	s.prev = s.current
@@ -132,8 +133,12 @@ func (s *MetricsGenerator) clearCommittedCells() {
 }
 
 func (s *MetricsGenerator) clearCommittedCellsLocked() {
-	for _, c := range s.prev {
-		c.gauge.DeleteLabelValues(c.labels...)
+	if len(s.prev) > 0 {
+		s.publishMu.Lock()
+		for _, c := range s.prev {
+			c.gauge.DeleteLabelValues(c.labels...)
+		}
+		s.publishMu.Unlock()
 	}
 	s.prev = nil
 	s.lastCommitAt = time.Time{}
