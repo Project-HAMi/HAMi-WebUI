@@ -8,8 +8,10 @@ import (
 
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
 	"github.com/go-kratos/kratos/v2/log"
+	obsv1 "vgpu/api/observability/v1"
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
+	"vgpu/internal/resourceview"
 )
 
 func TestAllocationCapacityUsesDeviceDevcoreDenominator(t *testing.T) {
@@ -267,5 +269,120 @@ func TestCardListIncludesInitContainerReservationsLikeCardDetail(t *testing.T) {
 	if item.VgpuUsed != detail.VgpuUsed || item.CoreUsed != detail.CoreUsed || item.MemoryUsed != detail.MemoryUsed ||
 		item.CoreTotal != detail.CoreTotal || item.GetHasInitReservation() != detail.GetHasInitReservation() || !item.GetHasInitReservation() {
 		t.Fatalf("card list (%+v) diverged from card detail (%+v)", item, detail)
+	}
+}
+
+func TestSoftSliceUnavailableCoreCapacityNeverBackfillsTo100(t *testing.T) {
+	// Direct unit check on EffectiveCoreTotal: flagged unavailable devices stay 0,
+	// while legacy unflagged records retain the baseline fallback and oversell values.
+	for _, tc := range []struct {
+		name string
+		dev  *biz.DeviceInfo
+		want int32
+	}{
+		{name: "flagged zero", dev: &biz.DeviceInfo{Devcore: 0, CoreCapacityUnavailable: true}, want: 0},
+		{name: "flagged negative", dev: &biz.DeviceInfo{Devcore: -5, CoreCapacityUnavailable: true}, want: 0},
+		{name: "legacy unflagged zero", dev: &biz.DeviceInfo{Devcore: 0}, want: biz.PhysicalCoreBaselinePerDevice},
+		{name: "oversell positive", dev: &biz.DeviceInfo{Devcore: 150}, want: 150},
+	} {
+		if got := tc.dev.EffectiveCoreTotal(); got != tc.want {
+			t.Fatalf("%s: EffectiveCoreTotal() = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	for _, mode := range []string{"enpu", ""} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			dev := &biz.DeviceInfo{
+				Id:                      "B3-0",
+				AliasId:                 "B3-0",
+				Count:                   8,
+				Devmem:                  65536,
+				Devcore:                 0,
+				CoreCapacityUnavailable: true,
+				Mode:                    mode,
+				NodeName:                "npu-node",
+				NodeUid:                 "uid-npu",
+				Provider:                biz.AscendGPUDevice,
+			}
+			nodeRepo := &capacityTestNodeRepo{
+				nodes:   []*biz.Node{{Name: "npu-node", Uid: "uid-npu", Devices: []*biz.DeviceInfo{dev}}},
+				devices: []*biz.DeviceInfo{dev},
+			}
+			podRepo := &initReservationPodRepo{
+				holders: biz.NodeHolders{
+					Reservations: map[string]biz.DeviceReservation{
+						"B3-0": {Slots: 1, Cores: 40, MemoryMiB: 16384},
+					},
+				},
+			}
+			nodeUC := biz.NewNodeUsecase(nodeRepo, log.DefaultLogger)
+			podUC := biz.NewPodUseCase(podRepo, log.DefaultLogger)
+			cardSvc := NewCardService(nodeUC, podUC, nil)
+			legacyNodeSvc := NewNodeService(nodeUC, podUC, nil)
+
+			cards, err := cardSvc.GetAllGPUs(context.Background(), &pb.GetAllGpusReq{})
+			if err != nil || len(cards.List) != 1 {
+				t.Fatalf("GetAllGPUs() = (%+v, %v), want 1 card", cards, err)
+			}
+			if cards.List[0].CoreTotal != 0 || cards.List[0].CoreUsed != 40 {
+				t.Fatalf("card list = (total=%d used=%d), want total=0 used=40", cards.List[0].CoreTotal, cards.List[0].CoreUsed)
+			}
+			cardDetail, err := cardSvc.GetGPU(context.Background(), &pb.GetGpuReq{Uid: "B3-0"})
+			if err != nil {
+				t.Fatalf("GetGPU() error = %v", err)
+			}
+			if cardDetail.CoreTotal != 0 || cardDetail.CoreUsed != 40 {
+				t.Fatalf("card detail = (total=%d used=%d), want total=0 used=40", cardDetail.CoreTotal, cardDetail.CoreUsed)
+			}
+
+			legacyNodes, err := legacyNodeSvc.GetAllNodes(context.Background(), &pb.GetAllNodesReq{})
+			if err != nil || len(legacyNodes.List) != 1 {
+				t.Fatalf("legacy GetAllNodes() = (%+v, %v), want 1 node", legacyNodes, err)
+			}
+			if legacyNodes.List[0].GetCoreTotal() != 0 || legacyNodes.List[0].GetCoreUsed() != 0 {
+				t.Fatalf("legacy node list = (total=%d used=%d), want 0/0", legacyNodes.List[0].GetCoreTotal(), legacyNodes.List[0].GetCoreUsed())
+			}
+			legacyDetail, err := legacyNodeSvc.GetNode(context.Background(), &pb.GetNodeReq{Uid: "uid-npu"})
+			if err != nil {
+				t.Fatalf("legacy GetNode() error = %v", err)
+			}
+			if legacyDetail.GetCoreTotal() != 0 || legacyDetail.GetCoreUsed() != 0 {
+				t.Fatalf("legacy node detail = (total=%d used=%d), want 0/0", legacyDetail.GetCoreTotal(), legacyDetail.GetCoreUsed())
+			}
+
+			configured := true
+			invNode := resourceview.Node{UID: "uid-npu", Name: "npu-node"}
+			invCard := testCard(invNode, biz.AscendGPUDevice, "B3-0", "B3-0", "Ascend910B3")
+			invCard.Mode = mode
+			invCard.Configured = &configured
+			invCard.ComputeCapacityShare = resourceview.Quantity{State: &obsv1.FieldState{State: resourceview.Unknown}}
+			invCard.MemoryCapacityBytes = testMetric("64Gi", "bytes")
+			invCard.Coverage = &obsv1.Coverage{Complete: true}
+			invCard.EffectiveOccupancies = []resourceview.EffectiveOccupancy{{
+				Resource:              "huawei.com/Ascend910B3",
+				ComputeAllocatedShare: testMetric("400m", "share"),
+				Complete:              true,
+			}}
+			invSnap := resourceview.Snapshot{
+				NodeCoverage: &obsv1.Coverage{Entity: "node", Complete: true},
+				Nodes:        []resourceview.Node{invNode},
+				Devices:      []resourceview.Device{invCard},
+			}
+			invNodeSvc := NewNodeService(nodeUC, podUC, resourceview.WithObservations(aboutTestSnapshotSource{snapshot: invSnap}, nil))
+			invNodes, err := invNodeSvc.GetAllNodes(context.Background(), &pb.GetAllNodesReq{UseResourceInventory: true})
+			if err != nil || len(invNodes.List) != 1 {
+				t.Fatalf("inventory GetAllNodes() = (%+v, %v), want 1 node", invNodes, err)
+			}
+			if invNodes.List[0].CoreTotal != nil || invNodes.List[0].CoreAllocationPercent != nil {
+				t.Fatalf("inventory node list fabricated compute capacity/percent: total=%v pct=%v", invNodes.List[0].CoreTotal, invNodes.List[0].CoreAllocationPercent)
+			}
+			invDetail, err := invNodeSvc.GetNode(context.Background(), &pb.GetNodeReq{Uid: "uid-npu", UseResourceInventory: true})
+			if err != nil {
+				t.Fatalf("inventory GetNode() error = %v", err)
+			}
+			if invDetail.CoreTotal != nil || invDetail.CoreAllocationPercent != nil {
+				t.Fatalf("inventory node detail fabricated compute capacity/percent: total=%v pct=%v", invDetail.CoreTotal, invDetail.CoreAllocationPercent)
+			}
+		})
 	}
 }

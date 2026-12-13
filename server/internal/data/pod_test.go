@@ -550,7 +550,8 @@ func TestReadsCopyOnlyContainersWithAscendDevices(t *testing.T) {
 }
 func TestSplitModeIsReportedForBothVendors(t *testing.T) {
 	// The allocation vocabulary is shared, so the API never mixes two spellings.
-	if ascend.ShapeSoft != biz.SplitShapeSoft || ascend.ShapeTemplate != biz.SplitShapeTemplate ||
+	if ascend.ShapeSoft != biz.SplitShapeSoft || ascend.ShapeENPU != biz.SplitShapeENPU ||
+		ascend.ShapeTemplate != biz.SplitShapeTemplate ||
 		ascend.ShapeWhole != biz.SplitShapeWhole || ascend.ShapeUnknown != biz.SplitShapeUnknown {
 		t.Fatal("the Ascend provider and the API disagree on shape names")
 	}

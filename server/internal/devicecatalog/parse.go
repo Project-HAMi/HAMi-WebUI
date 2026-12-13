@@ -32,11 +32,12 @@ type rawVNPUConfig struct {
 }
 
 type rawVNPUs struct {
+	HamiVnpuMode string
 	HamiVnpuCore bool
 	Configs      []rawVNPUConfig
 }
 
-// HAMi v2.9 moved vnpus from a list to {hamiVnpuCore, configs}.
+// HAMi v2.9 moved vnpus from a list to {hamiVnpuCore, configs}; v2.11 added hamiVnpuMode.
 func (v *rawVNPUs) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	var list []rawVNPUConfig
 	if err := unmarshal(&list); err == nil {
@@ -44,25 +45,43 @@ func (v *rawVNPUs) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		return nil
 	}
 	var current struct {
+		HamiVnpuMode string          `yaml:"hamiVnpuMode"`
 		HamiVnpuCore bool            `yaml:"hamiVnpuCore"`
 		Configs      []rawVNPUConfig `yaml:"configs"`
 	}
 	if err := unmarshal(&current); err != nil {
 		return err
 	}
-	v.HamiVnpuCore, v.Configs = current.HamiVnpuCore, current.Configs
+	v.HamiVnpuMode, v.HamiVnpuCore, v.Configs = current.HamiVnpuMode, current.HamiVnpuCore, current.Configs
 	return nil
 }
 
+func resolveHamiVnpuMode(rawMode string, legacyCore bool) (string, error) {
+	switch mode := strings.ToLower(strings.TrimSpace(rawMode)); mode {
+	case "":
+		if legacyCore {
+			return "hami-core", nil
+		}
+		return "template", nil
+	case "hamicore", "hami-core":
+		return "hami-core", nil
+	case "template", "enpu":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("vnpus.hamiVnpuMode must be template, hami-core (or hamiCore), or enpu, got %q", rawMode)
+	}
+}
+
 type Parsed struct {
-	ResourceNames   map[string]DeviceResourceNames
-	ResourceMeta    map[string]ResourceMeta
-	ResourceVendors map[string]string
-	HamiVnpuCore    bool
-	HygonPrefix     string
-	Cambricon       *CambriconConfig
-	Ascend          map[string]AscendModel
-	Issues          []string
+	ResourceNames       map[string]DeviceResourceNames
+	ResourceMeta        map[string]ResourceMeta
+	ResourceVendors     map[string]string
+	HamiVnpuMode        string
+	HamiVnpuModeInvalid bool
+	HygonPrefix         string
+	Cambricon           *CambriconConfig
+	Ascend              map[string]AscendModel
+	Issues              []string
 
 	NodeResourceNames map[string]bool
 }
@@ -98,13 +117,18 @@ func Parse(data []byte) (Parsed, error) {
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return Parsed{}, fmt.Errorf("parse device-config.yaml: %w", err)
 	}
+	vnpuMode, vnpuModeErr := resolveHamiVnpuMode(document.VNPUs.HamiVnpuMode, document.VNPUs.HamiVnpuCore)
 	parsed := Parsed{
-		ResourceNames:   map[string]DeviceResourceNames{},
-		Cambricon:       document.Cambricon,
-		HamiVnpuCore:    document.VNPUs.HamiVnpuCore,
-		Ascend:          map[string]AscendModel{},
-		ResourceMeta:    map[string]ResourceMeta{},
-		ResourceVendors: map[string]string{},
+		ResourceNames:       map[string]DeviceResourceNames{},
+		Cambricon:           document.Cambricon,
+		HamiVnpuMode:        vnpuMode,
+		HamiVnpuModeInvalid: vnpuModeErr != nil,
+		Ascend:              map[string]AscendModel{},
+		ResourceMeta:        map[string]ResourceMeta{},
+		ResourceVendors:     map[string]string{},
+	}
+	if vnpuModeErr != nil {
+		parsed.Issues = append(parsed.Issues, vnpuModeErr.Error())
 	}
 	seenMeta := map[string]ResourceMeta{}
 	conflicted := map[string]bool{}

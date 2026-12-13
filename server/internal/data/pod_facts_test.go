@@ -277,7 +277,10 @@ func TestFactAdapterAscendModesAndExactShares(t *testing.T) {
 		total, cores                 int32
 		wantMode, wantCompute        string
 	}{
-		{"ENPU stays unknown", "ENPU", "", "8", 3, 1, "", ""},
+		{"ENPU mode", "ENPU", "", "8", 3, 1, "enpu", "10"},
+		{"ENPU alias ubs-virt", "ubs-virt", "", "8", 3, 1, "enpu", "10"},
+		{"ENPU alias vcann-rt", "vcann-rt", "", "8", 3, 1, "enpu", "10"},
+		{"unknown mode stays unknown", "future-mode", "", "8", 3, 1, "", ""},
 		{"blank recorded is not whole", "template", "", "8", 3, 1, "", ""},
 		{"named exact fraction", "template", "vir", "8", 32, 1, "template", "3.125"},
 		{"named repeating fraction", "template", "vir", "8", 3, 1, "template", "100/3"},

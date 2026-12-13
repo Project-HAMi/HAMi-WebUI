@@ -704,6 +704,7 @@ export default {
     splitMode: {
       label: '切分方式',
       'hami-core': 'HAMi-core',
+      enpu: 'ENPU',
       mig: 'MIG',
       template: '模板切分',
       sgpu: 'sGPU',
@@ -877,6 +878,7 @@ export default {
         mig: 'MIG',
         migNamed: 'MIG {template}',
         soft: 'HAMi-core',
+        enpu: 'ENPU',
         unknown: '无法确定',
       },
       reason: {
@@ -954,6 +956,7 @@ export default {
       cardShape: {
         whole: '整卡',
         softHamiCore: 'HAMi-core',
+        enpu: 'ENPU',
         soft: '软切分',
         migNamed: 'MIG {profile}',
         migMultiple: '多种 MIG',

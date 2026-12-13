@@ -22,7 +22,12 @@ func loadedCatalog(t *testing.T, fixture string) *devicecatalog.Snapshot {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &devicecatalog.Snapshot{State: devicecatalog.StateLoaded, Ascend: parsed.Ascend, HamiVnpuCore: parsed.HamiVnpuCore}
+	return &devicecatalog.Snapshot{
+		State:               devicecatalog.StateLoaded,
+		Ascend:              parsed.Ascend,
+		HamiVnpuMode:        parsed.HamiVnpuMode,
+		HamiVnpuModeInvalid: parsed.HamiVnpuModeInvalid,
+	}
 }
 
 func TestResolveModeFollowsTheDevicePlugin(t *testing.T) {
@@ -211,5 +216,132 @@ func TestDecodeFindsModelsByConfigurationAndRecordsFacts(t *testing.T) {
 	}
 	if len(got["Custom910"]) != 1 || len(got["AscendFuture"]) != 1 {
 		t.Fatalf("decoded models = %v", got)
+	}
+}
+
+func TestENPUModeAliasesAndNodeResolution(t *testing.T) {
+	catalog := loadedCatalog(t, "hami-v2.10.0.yaml")
+	for _, alias := range []string{"enpu", "ENPU", " ubs-virt ", "vcann-rt", "vCANN-RT"} {
+		if !IsENPUMode(alias) {
+			t.Fatalf("IsENPUMode(%q) = false, want true", alias)
+		}
+		pod := ascendPod(map[string]string{
+			VNPUModeAnnotation:                      alias,
+			"hami.io/Ascend910B3-devices-allocated": "B3-0,Ascend910B3,16384,40:",
+			"huawei.com/Ascend910B3":                `[{"UUID":"B3-0","memory":16384,"core":40}]`,
+		}, 0, 1)
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			NodeENPUAnnotation:                  "true",
+			"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+		}}}
+		got, err := (Decoder{Catalog: devicecatalog.Static{Current: catalog}}).Decode(pod, node)
+		if err != nil {
+			t.Fatalf("alias %q decode failed: %v", alias, err)
+		}
+		facts := got["Ascend910B3"][0][0].Facts
+		if facts.Mode != ModeENPU || facts.ModeReason != "" {
+			t.Fatalf("alias %q facts mode = (%q, %q), want (%q, \"\")", alias, facts.Mode, facts.ModeReason, ModeENPU)
+		}
+		res := Interpret(catalog, facts, PolicyUnknown)
+		if res.Shape != ShapeENPU || res.Cores != 40 || !res.Known || res.Template != "" || res.CoresRat.Cmp(big.NewRat(40, 1)) != 0 {
+			t.Fatalf("alias %q interpret = %+v", alias, res)
+		}
+	}
+
+	// Annotationless pod on pure ENPU node stays unknown without misleading hami-vnpu-core reason.
+	annotationlessPod := ascendPod(map[string]string{
+		"hami.io/Ascend910B3-devices-allocated": "B3-0,Ascend910B3,16384,40:",
+	}, 0, 1)
+	enpuNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		NodeENPUAnnotation:                  "true",
+		"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+	}}}
+	got, err := (Decoder{Catalog: devicecatalog.Static{Current: catalog}, Policy: PolicyNode}).Decode(annotationlessPod, enpuNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := Interpret(catalog, got["Ascend910B3"][0][0].Facts, PolicyNode)
+	if res.Shape != ShapeUnknown || res.Reason != "" || res.Known {
+		t.Fatalf("annotationless pod on pure ENPU node = %+v, want unknown with empty reason", res)
+	}
+
+	// Default hamiVnpuMode: enpu on an unannotated node also keeps annotationless pods unknown without hami-core reason.
+	enpuCatalog := &devicecatalog.Snapshot{State: devicecatalog.StateLoaded, HamiVnpuMode: VNPUModeENPU, Ascend: catalog.Ascend}
+	bareNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+	}}}
+	gotBare, err := (Decoder{Catalog: devicecatalog.Static{Current: enpuCatalog}}).Decode(annotationlessPod, bareNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resBare := Interpret(enpuCatalog, gotBare["Ascend910B3"][0][0].Facts, PolicyNode)
+	if resBare.Shape != ShapeUnknown || resBare.Reason != "" || resBare.Known {
+		t.Fatalf("annotationless pod on default-enpu bare node = %+v, want unknown with empty reason", resBare)
+	}
+
+	// Explicit hami.io/enpu: false overrides global hamiVnpuMode: enpu, allowing template allocation.
+	templatePod := ascendPod(map[string]string{
+		"hami.io/Ascend910B3-devices-allocated": "B3-0,Ascend910B3,16384,0:",
+		"huawei.com/Ascend910B3":                `[{"UUID":"B3-0","temp":"vir05_1c_16g","memory":16384}]`,
+	}, 0, 1)
+	enpuDisabledNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		NodeENPUAnnotation:                  "false",
+		"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+	}}}
+	gotDisabled, err := (Decoder{Catalog: devicecatalog.Static{Current: enpuCatalog}}).Decode(templatePod, enpuDisabledNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDisabled := Interpret(enpuCatalog, gotDisabled["Ascend910B3"][0][0].Facts, PolicyUnknown)
+	if resDisabled.Shape != ShapeTemplate || resDisabled.Template != "vir05_1c_16g" || resDisabled.Cores != 25 || !resDisabled.Known {
+		t.Fatalf("enpu=false override under global enpu = %+v, want template vir05_1c_16g 25%%", resDisabled)
+	}
+
+	// Global hami-core + node hami.io/enpu: true is a dual-capable node: annotationless pod follows hami-core policy.
+	hamiCoreCatalog := &devicecatalog.Snapshot{State: devicecatalog.StateLoaded, HamiVnpuMode: VNPUModeHamiCore, Ascend: catalog.Ascend}
+	memOnlyPod := ascendPod(map[string]string{
+		"hami.io/Ascend910B3-devices-allocated": "B3-0,Ascend910B3,16384,0:",
+	}, 0, 1)
+	gotDual, err := (Decoder{Catalog: devicecatalog.Static{Current: hamiCoreCatalog}, Policy: PolicyNode}).Decode(memOnlyPod, enpuNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDual := Interpret(hamiCoreCatalog, gotDual["Ascend910B3"][0][0].Facts, PolicyNode)
+	if resDual.Shape != ShapeSoft || resDual.Cores != 0 || !resDual.Known {
+		t.Fatalf("annotationless pod on global-hami-core + node-enpu dual node = %+v, want soft 0%% known", resDual)
+	}
+
+	// Contradictory ENPU + template annotation stays unknown with empty reason (never hami-vnpu-core ambiguity).
+	contradictoryPod := ascendPod(map[string]string{
+		VNPUModeAnnotation:                      "enpu",
+		"hami.io/Ascend910B3-devices-allocated": "B3-0,Ascend910B3,8192,0:",
+		"huawei.com/Ascend910B3":                `[{"UUID":"B3-0","temp":"vir05_1c_16g","memory":8192}]`,
+	}, 0, 1)
+	gotContra, err := (Decoder{Catalog: devicecatalog.Static{Current: catalog}}).Decode(contradictoryPod, enpuNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resContra := Interpret(catalog, gotContra["Ascend910B3"][0][0].Facts, PolicyNode)
+	if resContra.Shape != ShapeUnknown || resContra.Reason != "" || resContra.Known {
+		t.Fatalf("contradictory ENPU+template = %+v, want unknown with empty reason", resContra)
+	}
+
+	// Unannotated node cached under an earlier catalog default re-evaluates against the live catalog at read time.
+	gotOrder, err := (Decoder{Catalog: devicecatalog.Static{Current: hamiCoreCatalog}, Policy: PolicyNode}).Decode(templatePod, bareNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedFacts := gotOrder["Ascend910B3"][0][0].Facts
+	if cachedFacts.Mode != ModeSoft {
+		t.Fatalf("cached mode under initial hami-core catalog = %q, want %q", cachedFacts.Mode, ModeSoft)
+	}
+	if resTemplate := Interpret(catalog, cachedFacts, PolicyNode); resTemplate.Shape != ShapeTemplate || resTemplate.Template != "vir05_1c_16g" || resTemplate.Cores != 25 || !resTemplate.Known {
+		t.Fatalf("re-interpreted under template catalog = %+v, want template vir05_1c_16g 25%% known", resTemplate)
+	}
+	if resENPU := Interpret(enpuCatalog, cachedFacts, PolicyNode); resENPU.Shape != ShapeUnknown || resENPU.Reason != "" || resENPU.Known {
+		t.Fatalf("re-interpreted under enpu catalog = %+v, want unknown with empty reason", resENPU)
+	}
+	if resUnloaded := Interpret(nil, cachedFacts, PolicyNode); resUnloaded.Shape != ShapeUnknown || resUnloaded.Reason != ReasonNodeModeUnknown || resUnloaded.Known {
+		t.Fatalf("re-interpreted under unloaded catalog = %+v, want unknown/%s", resUnloaded, ReasonNodeModeUnknown)
 	}
 }

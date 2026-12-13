@@ -422,14 +422,18 @@ func ascendPodSingleDevice(slots [][]ascend.Device, rawMode string) biz.PodSingl
 				Usedmem: int32(facts.Memory),
 				Vendor:  biz.AscendGPUDevice,
 				Ascend: &biz.AscendFacts{
-					AnnotatedCore: facts.AnnotatedCore,
-					Template:      facts.Template,
-					Recorded:      facts.Recorded,
-					CardMemory:    facts.CardMemory,
-					NodeRead:      facts.NodeRead,
-					Mode:          facts.Mode,
-					ModeReason:    facts.ModeReason,
-					RawMode:       rawMode,
+					AnnotatedCore:   facts.AnnotatedCore,
+					Template:        facts.Template,
+					Recorded:        facts.Recorded,
+					CardMemory:      facts.CardMemory,
+					NodeRead:        facts.NodeRead,
+					NodeHamiCore:    facts.NodeHamiCore,
+					NodeHamiCoreSet: facts.NodeHamiCoreSet,
+					NodeENPU:        facts.NodeENPU,
+					NodeENPUSet:     facts.NodeENPUSet,
+					Mode:            facts.Mode,
+					ModeReason:      facts.ModeReason,
+					RawMode:         rawMode,
 				},
 			})
 		}
@@ -456,26 +460,25 @@ func (r *podRepo) interpretContainer(snapshot *devicecatalog.Snapshot, container
 	interpreted.ContainerDevices = make(biz.ContainerDevices, len(container.ContainerDevices))
 	for i, device := range container.ContainerDevices {
 		if device.Ascend != nil {
-			if raw := device.Ascend.RawMode; raw != "" && raw != ascend.VNPUModeHamiCore && raw != ascend.ModeTemplate {
-				device.Usedcores, device.UsedCoresRat = 0, nil
-				device.Shape, device.Template = ascend.ShapeUnknown, ""
-				device.CoreAllocationUnknown, device.CoreReason = true, ascend.ReasonModeAmbiguous
-			} else {
-				result := ascend.Interpret(snapshot, ascend.Facts{
-					CommonWord:    device.Type,
-					Memory:        int64(device.Usedmem),
-					AnnotatedCore: device.Ascend.AnnotatedCore,
-					Template:      device.Ascend.Template,
-					Recorded:      device.Ascend.Recorded,
-					CardMemory:    device.Ascend.CardMemory,
-					NodeRead:      device.Ascend.NodeRead,
-					Mode:          device.Ascend.Mode,
-					ModeReason:    device.Ascend.ModeReason,
-				}, r.ascend.Policy)
-				device.Usedcores, device.Shape, device.Template = result.Cores, result.Shape, result.Template
-				device.UsedCoresRat = result.CoresRat
-				device.CoreAllocationUnknown, device.CoreReason = !result.Known, result.Reason
-			}
+			result := ascend.Interpret(snapshot, ascend.Facts{
+				CommonWord:      device.Type,
+				Memory:          int64(device.Usedmem),
+				AnnotatedCore:   device.Ascend.AnnotatedCore,
+				Template:        device.Ascend.Template,
+				Recorded:        device.Ascend.Recorded,
+				CardMemory:      device.Ascend.CardMemory,
+				NodeRead:        device.Ascend.NodeRead,
+				NodeHamiCore:    device.Ascend.NodeHamiCore,
+				NodeHamiCoreSet: device.Ascend.NodeHamiCoreSet,
+				NodeENPU:        device.Ascend.NodeENPU,
+				NodeENPUSet:     device.Ascend.NodeENPUSet,
+				PodMode:         device.Ascend.RawMode,
+				Mode:            device.Ascend.Mode,
+				ModeReason:      device.Ascend.ModeReason,
+			}, r.ascend.Policy)
+			device.Usedcores, device.Shape, device.Template = result.Cores, result.Shape, result.Template
+			device.UsedCoresRat = result.CoresRat
+			device.CoreAllocationUnknown, device.CoreReason = !result.Known, result.Reason
 		}
 		interpreted.ContainerDevices[i] = device
 	}

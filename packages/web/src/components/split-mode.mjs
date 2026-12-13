@@ -1,5 +1,5 @@
 // How HAMi divides a device, as its device plugins register it.
-export const SPLIT_MODES = ['hami-core', 'mig', 'template', 'sgpu', 'smlu', 'native-sharing', 'whole'];
+export const SPLIT_MODES = ['hami-core', 'enpu', 'mig', 'template', 'sgpu', 'smlu', 'native-sharing', 'whole'];
 
 const VENDOR_SHARING_MODES = new Set(['sgpu', 'smlu', 'native-sharing']);
 
@@ -11,6 +11,7 @@ const ICONS = Object.freeze({
   mig: 'split-partition',
   template: 'split-partition',
   'hami-core': 'split-hami-core',
+  enpu: 'split-hami-core',
   sgpu: 'split-hami-core',
   smlu: 'split-hami-core',
   'native-sharing': 'split-hami-core',

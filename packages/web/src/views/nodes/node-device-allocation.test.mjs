@@ -48,6 +48,14 @@ test('node inventory is stably ordered and excludes other node lifecycles', () =
   assert.equal(entries[0].allocationStatus, 'complete');
   assert.equal(entries[0].containerCount, 1);
   assert.equal(entries[1].containerCount, 0);
+
+  const [enpuEntry] = build(
+    [device({ uuid: 'npu-0', mode: 'enpu', memoryTotal: 65536, coreTotal: 100, memoryUsed: 16384, coreUsed: 40, vgpuUsed: 1 })],
+    [container({ devices: [allocation({ id: 'npu-0', allocationShape: 'enpu', allocatedMem: 16384, allocatedCores: 40 })] })],
+  );
+  assert.equal(enpuEntry.allocationStatus, 'complete');
+  assert.equal(enpuEntry.split.kind, 'shared');
+  assert.equal(enpuEntry.split.compute.used, 40);
 });
 
 test('more than 100 holders are counted and segmented without paging truncation', () => {

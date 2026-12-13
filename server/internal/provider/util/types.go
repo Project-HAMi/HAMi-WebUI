@@ -93,18 +93,19 @@ type DeviceUsage struct {
 }
 
 type DeviceInfo struct {
-	ID             string
-	AliasId        string
-	RegistrationID string
-	Index          uint
-	Count          int32
-	Devmem         int32
-	Devcore        int32
-	Type           string
-	Numa           int
-	Mode           string
-	Health         bool
-	Driver         string
+	ID                      string
+	AliasId                 string
+	RegistrationID          string
+	Index                   uint
+	Count                   int32
+	Devmem                  int32
+	Devcore                 int32
+	CoreCapacityUnavailable bool
+	Type                    string
+	Numa                    int
+	Mode                    string
+	Health                  bool
+	Driver                  string
 	// MIG profiles the device plugin registered, with the placements NVML allows.
 	MigProfiles []MigProfile
 	// Registered by a device plugin but absent from HAMi's device configuration.

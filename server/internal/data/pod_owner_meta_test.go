@@ -969,6 +969,71 @@ func TestAscendEnpuModeWithNativeSidecarKeepsMemoryAndMarksCoresUnknown(t *testi
 	}
 }
 
+func TestAscendValidEnpuModeReportsExactQuotaAcrossServices(t *testing.T) {
+	ctx := context.Background()
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "npu-enpu-valid", UID: "npu-enpu-valid-uid", ResourceVersion: "12",
+			Annotations: map[string]string{
+				"hami.io/node-register-Ascend910B2": `[{"id":"NPU-0","type":"Ascend910B2","count":8,"devmem":65536,"devcore":24,"health":true}]`,
+				ascend.NodeENPUAnnotation:           "true",
+			},
+		},
+		Status: corev1.NodeStatus{Capacity: corev1.ResourceList{"huawei.com/Ascend910B2": resource.MustParse("8")}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ascend", Name: "enpu-worker", UID: "pod-enpu-valid", ResourceVersion: "13",
+			Annotations: map[string]string{
+				"hami.io/vgpu-node":                     "npu-enpu-valid",
+				ascend.VNPUModeAnnotation:               "ubs-virt",
+				"hami.io/Ascend910B2-devices-allocated": "NPU-0,Ascend910B2,16384,40:;",
+				"huawei.com/Ascend910B2":                `[{"UUID":"NPU-0","memory":16384,"core":40}]`,
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "npu-enpu-valid",
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{"huawei.com/Ascend910B2": resource.MustParse("1")},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "app", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+		},
+	}
+
+	bizDevs := []*biz.DeviceInfo{{
+		Id: "NPU-0", AliasId: "NPU-0", NodeName: node.Name, NodeUid: string(node.UID),
+		Provider: biz.AscendGPUDevice, Type: "Ascend910B2", Count: 8, Devmem: 65536, Devcore: 100, Health: true, Mode: ascend.VNPUModeENPU,
+	}}
+	repo, nodeSvc, cardSvc, wlSvc := startAscendContractStack(t, node, bizDevs, pod)
+
+	listed, err := repo.ListAll(ctx)
+	if err != nil || len(listed) != 1 || len(listed[0].ContainerDevices) != 1 {
+		t.Fatalf("ListAll = (%+v, %v)", listed, err)
+	}
+	if dev := listed[0].ContainerDevices[0]; dev.Shape != biz.SplitShapeENPU || dev.Usedmem != 16384 || dev.Usedcores != 40 || dev.CoreAllocationUnknown {
+		t.Fatalf("valid enpu container device = %+v, want shape=enpu mem=16384 cores=40 known", dev)
+	}
+	scopedDevs, err := cardSvc.GetAllGPUs(ctx, &pb.GetAllGpusReq{Filters: &pb.GetAllGpusReq_Filters{NodeName: node.Name, NodeUid: string(node.UID)}})
+	if err != nil || len(scopedDevs.List) != 1 || scopedDevs.List[0].Mode != ascend.VNPUModeENPU || scopedDevs.List[0].CoreUsed != 40 || !scopedDevs.List[0].GetCoreUsedKnown() {
+		t.Fatalf("CardService.GetAllGPUs(enpu) = %+v, err=%v", scopedDevs, err)
+	}
+	nodeReply, err := nodeSvc.GetNode(ctx, &pb.GetNodeReq{Uid: string(node.UID)})
+	if err != nil || nodeReply.GetCoreUsed() != 40 || !nodeReply.GetCoreUsedKnown() {
+		t.Fatalf("NodeService.GetNode(enpu) = %+v, err=%v", nodeReply, err)
+	}
+	det, err := wlSvc.GetWorkloadGroup(ctx, &pb.GetWorkloadGroupRequest{Uid: string(pod.UID)})
+	if err != nil || !det.Summary.Allocated.CoresKnown || det.Summary.Allocated.MemoryMib != 16384 || det.Summary.Allocated.GetComputeCores() != 40 {
+		t.Fatalf("GetWorkloadGroup(enpu) = %+v, err=%v", det, err)
+	}
+}
+
 func TestSameUIDAnnotationWithdrawalRemovesStaleWorkloadGroup(t *testing.T) {
 	ctx := context.Background()
 	n, p := coldAllocationObjects("NVIDIA")

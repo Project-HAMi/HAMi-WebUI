@@ -121,9 +121,16 @@ func TestAscendPhysicalIdentityAndAIcoreUnitsAreIndependent(t *testing.T) {
 				t.Fatal("proven physical card denominator lost")
 			}
 			delete(n.Annotations, "hami-vnpu-core")
-			d = vendorBuild(n, c, podfacts.Inventory{}, "Ascend").Devices[0]
+			// Without a loaded device-config, an unannotated node never invents mode or capacity units.
+			unloaded := &devicecatalog.Snapshot{State: devicecatalog.StateMissing}
+			d = vendorBuild(n, unloaded, podfacts.Inventory{}, "Ascend").Devices[0]
 			if d.ComputeCapacityShare.Value != nil || d.Mode != "" {
-				t.Fatal("configuration default invented registration units/mode")
+				t.Fatal("unloaded configuration invented registration units/mode")
+			}
+			// With a loaded device-config, an unannotated node inherits its configured vnpu mode default.
+			d = vendorBuild(n, c, podfacts.Inventory{}, "Ascend").Devices[0]
+			if d.ComputeCapacityShare.Value == nil || d.ComputeCapacityShare.Value.Cmp(resource.MustParse("1")) != 0 || d.Mode != ascend.ModeTemplate {
+				t.Fatalf("loaded configuration default not applied consistently: mode=%q share=%+v", d.Mode, d.ComputeCapacityShare)
 			}
 			n.Annotations["hami-vnpu-core"] = "false"
 			c.Ascend[word] = devicecatalog.AscendModel{CommonWord: word, AICore: 3}

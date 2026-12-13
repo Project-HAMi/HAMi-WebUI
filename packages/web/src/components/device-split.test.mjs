@@ -211,6 +211,11 @@ test('template splits are parts of the device memory with the unallocated rest',
 test('an idle device keeps its mode and a workload without identity is never current', () => {
   assert.equal(buildDeviceSplit({ device: a100 }).kind, 'mig');
   assert.equal(buildDeviceSplit({ device: { uuid: 'G', mode: 'hami-core' } }).kind, 'shared');
+  assert.equal(buildDeviceSplit({ device: { uuid: 'E', mode: 'enpu' } }).kind, 'shared');
+  assert.equal(buildDeviceSplit({
+    device: { uuid: 'E', mode: 'enpu', memoryTotal: 65536, coreTotal: 100, vgpuTotal: 8 },
+    containers: [container('p1', 'a', [{ id: 'E', allocationShape: 'enpu', allocatedMem: 16384, allocatedCores: 40 }])],
+  }).kind, 'shared');
   assert.equal(buildDeviceSplit({ device: { uuid: 'B', mode: 'template' } }).kind, 'memory');
   const [holder] = collectHolders({ uuid: 'G' }, [{ devices: [{ id: 'G' }] }], {});
   assert.equal(holder.current, false);

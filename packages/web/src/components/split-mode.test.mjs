@@ -10,7 +10,9 @@ const lookup = (messages, key) => key.split('.').reduce((value, part) => value?.
 
 test('registered split modes have copy and unknown ones stay blank', () => {
   assert.equal(getSplitModeKey('mig'), 'card.splitMode.mig');
+  assert.equal(getSplitModeKey('enpu'), 'card.splitMode.enpu');
   assert.equal(lookup(zh, getSplitModeKey('hami-core')), 'HAMi-core');
+  assert.equal(lookup(zh, getSplitModeKey('enpu')), 'ENPU');
   assert.equal(lookup(zh, getSplitModeKey('template')), '模板切分');
   assert.equal(lookup(zh, getSplitModeKey('sgpu')), 'sGPU');
   assert.equal(lookup(zh, getSplitModeKey('smlu')), 'sMLU');
@@ -33,11 +35,12 @@ test('partitioned splits share one icon and HAMi-core another', () => {
   const icons = readdirSync(new URL('../icons/svg', import.meta.url)).map((file) => file.replace(/\.svg$/, ''));
   assert.equal(getSplitIcon('mig'), getSplitIcon('template'));
   assert.equal(getSplitIcon('hami-core'), getSplitIcon('soft'));
+  assert.equal(getSplitIcon('enpu'), getSplitIcon('hami-core'));
   assert.equal(getSplitIcon('sgpu'), getSplitIcon('hami-core'));
   assert.equal(getSplitIcon('smlu'), getSplitIcon('hami-core'));
   assert.equal(getSplitIcon('native-sharing'), getSplitIcon('hami-core'));
   assert.notEqual(getSplitIcon('mig'), getSplitIcon('hami-core'));
-  for (const key of ['mig', 'template', 'hami-core', 'sgpu', 'smlu', 'native-sharing', 'soft', 'whole']) {
+  for (const key of ['mig', 'template', 'hami-core', 'enpu', 'sgpu', 'smlu', 'native-sharing', 'soft', 'whole']) {
     assert.ok(icons.includes(getSplitIcon(key)), `${key} -> ${getSplitIcon(key)}`);
   }
   assert.equal(getSplitIcon('unknown'), '');

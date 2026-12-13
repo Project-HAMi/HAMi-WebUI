@@ -295,8 +295,8 @@ export const splitKind = (device, holders) => {
     return 'memory';
   }
   if (device.mode === 'whole') return 'memory';
-  const shared = holders.every((holder) => holder.shape === 'soft');
-  if (shared && (holders.length > 0 || device.mode === 'hami-core')) return 'shared';
+  const shared = holders.every((holder) => holder.shape === 'soft' || holder.shape === 'enpu');
+  if (shared && (holders.length > 0 || device.mode === 'hami-core' || device.mode === 'enpu')) return 'shared';
   const vendorShared = isVendorSharingMode(device.mode)
     && holders.every((holder) => holder.shape === 'soft' || holder.shape === '')
     && positive(device.coreTotal) > 0;

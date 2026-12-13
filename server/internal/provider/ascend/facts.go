@@ -34,7 +34,7 @@ func RegistrationFacts(node *corev1.Node, catalog *devicecatalog.Snapshot) ([]ut
 	result := []util.RegistrationDevice{}
 	var errs []error
 	counts := map[string]int{}
-	mode := NodeSplitMode(node)
+	mode := ResolveNodeCapabilities(node, catalog).SplitMode()
 	for _, key := range ordered {
 		word := strings.TrimPrefix(key, registerAnnotationPrefix)
 		facts, err := util.DecodeRegistrationFacts(node.Annotations[key])

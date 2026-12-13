@@ -1,4 +1,4 @@
-export const ALLOCATION_SHAPES = ['whole', 'template', 'soft', 'mig', 'unknown'];
+export const ALLOCATION_SHAPES = ['whole', 'template', 'soft', 'enpu', 'mig', 'unknown'];
 export const CORES_UNKNOWN_REASONS = [
   'catalog_unavailable',
   'model_not_configured',

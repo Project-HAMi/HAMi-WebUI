@@ -8,7 +8,7 @@ const readSlotCount = (value) => {
 const hasVerifiedSlotQuota = (device) => {
   if (!device) return false;
   if (['NVIDIA', 'Ascend'].includes(device.vendor)) {
-    return device.mode === 'hami-core';
+    return device.mode === 'hami-core' || (device.vendor === 'Ascend' && device.mode === 'enpu');
   }
   if (['HCU', 'DCU', 'Hygon'].includes(device.vendor)) {
     return device.mode === 'native-sharing' || !device.mode;

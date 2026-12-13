@@ -40,20 +40,21 @@ type MigProfile struct {
 }
 
 type DeviceInfo struct {
-	Index          int
-	Id             string
-	AliasId        string
-	RegistrationID string
-	Count          int32
-	Devmem         int32
-	Devcore        int32
-	Type           string
-	Numa           int
-	Mode           string
-	Health         bool
-	NodeName       string
-	NodeUid        string
-	Provider       string
+	Index                   int
+	Id                      string
+	AliasId                 string
+	RegistrationID          string
+	Count                   int32
+	Devmem                  int32
+	Devcore                 int32
+	CoreCapacityUnavailable bool
+	Type                    string
+	Numa                    int
+	Mode                    string
+	Health                  bool
+	NodeName                string
+	NodeUid                 string
+	Provider                string
 	// MIG profiles the device supports, as its plugin registered them.
 	MigProfiles []MigProfile
 	Driver      string
@@ -62,10 +63,17 @@ type DeviceInfo struct {
 }
 
 // EffectiveCoreTotal returns the device's registered schedulable compute
-// denominator (devcore, which scales with HAMi's deviceCoreScaling), falling
-// back to PhysicalCoreBaselinePerDevice only when devcore is not positive.
+// denominator (devcore, which scales with HAMi's deviceCoreScaling), returning
+// 0 when soft-slice capacity was explicitly marked unavailable and falling back
+// to PhysicalCoreBaselinePerDevice only for unflagged legacy records.
 func (d *DeviceInfo) EffectiveCoreTotal() int32 {
-	if d != nil && d.Devcore > 0 {
+	if d == nil {
+		return PhysicalCoreBaselinePerDevice
+	}
+	if d.CoreCapacityUnavailable {
+		return 0
+	}
+	if d.Devcore > 0 {
 		return d.Devcore
 	}
 	return PhysicalCoreBaselinePerDevice

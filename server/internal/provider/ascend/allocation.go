@@ -18,7 +18,11 @@ import (
 const (
 	VNPUModeAnnotation     = "huawei.com/vnpu-mode"
 	VNPUModeHamiCore       = "hami-core"
+	VNPUModeENPU           = "enpu"
 	NodeHamiCoreAnnotation = "hami-vnpu-core"
+	NodeENPUAnnotation     = "hami.io/enpu"
+
+	hamiCorePercentBase = 100
 
 	registerAnnotationPrefix  = "hami.io/node-register-"
 	handshakeAnnotationPrefix = "hami.io/node-handshake-"
@@ -32,6 +36,7 @@ const (
 // Allocation modes, as the device plugin applies them.
 const (
 	ModeSoft     = "soft"
+	ModeENPU     = "enpu"
 	ModeTemplate = "template"
 	ModeUnknown  = "unknown"
 )
@@ -48,6 +53,7 @@ const (
 	ShapeWhole    = "whole"
 	ShapeTemplate = "template"
 	ShapeSoft     = "soft"
+	ShapeENPU     = "enpu"
 	ShapeUnknown  = "unknown"
 
 	ReasonCatalogUnavailable    = "catalog_unavailable"
@@ -58,35 +64,125 @@ const (
 	ReasonNodeModeUnknown       = "node_mode_unknown"
 )
 
-// NodeSplitMode reports how the device plugin divides the node's NPUs, from the
-// annotation it writes on every registration, in the vocabulary NVIDIA
-// registrations already use. It is empty when the node has no annotation.
-func NodeSplitMode(node *corev1.Node) string {
-	switch node.Annotations[NodeHamiCoreAnnotation] {
-	case "true":
+// IsENPUMode reports whether mode selects Ascend ENPU soft slicing (including
+// HAMi v2.11 aliases ubs-virt and vcann-rt).
+func IsENPUMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case VNPUModeENPU, "ubs-virt", "vcann-rt":
+		return true
+	default:
+		return false
+	}
+}
+
+// hamiCorePercentBudget mirrors HAMi's soft-slice percentage budget normalization:
+// advertised physical AI Core counts (<= 100) normalize to 100%, while higher
+// advertised values preserve explicit oversell budgets.
+func hamiCorePercentBudget(advertised int64) int64 {
+	if advertised > hamiCorePercentBase {
+		return advertised
+	}
+	return hamiCorePercentBase
+}
+
+// NodeCapabilities captures effective Ascend node slicing capabilities,
+// matching HAMi v2.11's nodeSupportsHamiCore / nodeSupportsENPU rules:
+// explicit node capability annotations override the loaded device-config default.
+type NodeCapabilities struct {
+	HamiCore      bool
+	HamiCoreKnown bool
+	ENPU          bool
+}
+
+// SoftSlice reports whether the node enables at least one soft-slice backend
+// (hami-core or ENPU), where HAMi normalizes Devcore via hamiCorePercentBudget.
+func (c NodeCapabilities) SoftSlice() bool {
+	return c.HamiCore || c.ENPU
+}
+
+// SplitMode returns the single deterministic node split mode, or "" when the
+// mode is unknown or both hami-core and ENPU are simultaneously enabled.
+func (c NodeCapabilities) SplitMode() string {
+	switch {
+	case c.HamiCore && c.ENPU:
+		return ""
+	case c.ENPU:
+		return VNPUModeENPU
+	case c.HamiCore:
 		return VNPUModeHamiCore
-	case "false":
+	case c.HamiCoreKnown:
 		return ModeTemplate
 	default:
 		return ""
 	}
 }
 
+// ResolveNodeCapabilities evaluates node capability annotations with fallback
+// to the loaded device-config default mode.
+func ResolveNodeCapabilities(node *corev1.Node, snapshot *devicecatalog.Snapshot) NodeCapabilities {
+	var rawCore, rawENPU string
+	var hasCore, hasENPU bool
+	if node != nil && node.Annotations != nil {
+		rawCore, hasCore = node.Annotations[NodeHamiCoreAnnotation]
+		rawENPU, hasENPU = node.Annotations[NodeENPUAnnotation]
+	}
+	return resolveCapabilities(rawCore, hasCore, rawENPU, hasENPU, snapshot)
+}
+
+func resolveCapabilities(rawCore string, hasCore bool, rawENPU string, hasENPU bool, snapshot *devicecatalog.Snapshot) NodeCapabilities {
+	defaultMode := snapshot.DefaultAscendVNPUMode()
+	var caps NodeCapabilities
+	if hasCore {
+		caps.HamiCore = rawCore == "true"
+		caps.HamiCoreKnown = rawCore == "true" || rawCore == "false"
+	} else if defaultMode != "" {
+		caps.HamiCore = defaultMode == VNPUModeHamiCore
+		caps.HamiCoreKnown = true
+	}
+	if hasENPU {
+		caps.ENPU = rawENPU == "true"
+	} else if defaultMode != "" {
+		caps.ENPU = defaultMode == VNPUModeENPU
+	}
+	return caps
+}
+
 // ResolveMode follows the device plugin; the ambiguous case is Project-HAMi/ascend-device-plugin#134.
 func ResolveMode(podMode, nodeHamiCore, policy string) (mode, reason string) {
+	return resolvePodMode(podMode, nodeHamiCore, nodeHamiCore != "", "", false, nil, policy)
+}
+
+func resolvePodMode(podMode, nodeHamiCore string, hasCore bool, nodeENPU string, hasENPU bool, snapshot *devicecatalog.Snapshot, policy string) (mode, reason string) {
 	switch {
+	case IsENPUMode(podMode):
+		return ModeENPU, ""
 	case podMode == VNPUModeHamiCore:
 		return ModeSoft, ""
-	case podMode != "", nodeHamiCore == "false":
+	case podMode == ModeTemplate:
 		return ModeTemplate, ""
-	case nodeHamiCore == "true" && policy == PolicyNode:
-		return ModeSoft, ""
-	case nodeHamiCore == "true" && policy == PolicyTemplate:
-		return ModeTemplate, ""
-	case nodeHamiCore == "true":
+	case podMode != "":
+		return ModeUnknown, ""
+	}
+	caps := resolveCapabilities(nodeHamiCore, hasCore, nodeENPU, hasENPU, snapshot)
+	switch {
+	case caps.HamiCore:
+		if policy == PolicyNode {
+			return ModeSoft, ""
+		}
+		if policy == PolicyTemplate {
+			return ModeTemplate, ""
+		}
 		return ModeUnknown, ReasonModeAmbiguous
-	default:
+	case !caps.HamiCoreKnown:
+		if caps.ENPU {
+			return ModeUnknown, ""
+		}
 		return ModeUnknown, ReasonNodeModeUnknown
+	case caps.ENPU:
+		// Upstream HAMi rejects annotation-less Pods on pure ENPU nodes with ModeNotFit.
+		return ModeUnknown, ""
+	default:
+		return ModeTemplate, ""
 	}
 }
 
@@ -96,11 +192,16 @@ type Facts struct {
 	AnnotatedCore int32
 	Template      string
 	// HAMi listed the device in huawei.com/<commonWord>, where it names a template only for template allocations.
-	Recorded   bool
-	CardMemory int64
-	NodeRead   bool
-	Mode       string
-	ModeReason string
+	Recorded        bool
+	CardMemory      int64
+	NodeRead        bool
+	NodeHamiCore    string
+	NodeHamiCoreSet bool
+	NodeENPU        string
+	NodeENPUSet     bool
+	PodMode         string
+	Mode            string
+	ModeReason      string
 }
 
 type Result struct {
@@ -115,13 +216,20 @@ type Result struct {
 // Interpret never guesses: without the configuration, template shares stay unknown.
 func Interpret(snapshot *devicecatalog.Snapshot, facts Facts, policy string) Result {
 	mode, reason := facts.Mode, facts.ModeReason
-	// As in HAMi's scheduler, a node without the annotation follows the configured default.
-	if mode == ModeUnknown && reason == ReasonNodeModeUnknown && facts.NodeRead && snapshot.Loaded() {
-		mode, reason = ResolveMode("", strconv.FormatBool(snapshot.HamiVnpuCore), policy)
+	if facts.PodMode != "" || facts.NodeRead {
+		mode, reason = resolvePodMode(facts.PodMode, facts.NodeHamiCore, facts.NodeHamiCoreSet, facts.NodeENPU, facts.NodeENPUSet, snapshot, policy)
 	}
 	switch mode {
 	case ModeSoft:
+		if facts.Template != "" {
+			return Result{Shape: ShapeUnknown, Template: facts.Template}
+		}
 		return Result{Shape: ShapeSoft, Cores: facts.AnnotatedCore, CoresRat: big.NewRat(int64(facts.AnnotatedCore), 1), Known: true}
+	case ModeENPU:
+		if facts.Template != "" {
+			return Result{Shape: ShapeUnknown, Template: facts.Template}
+		}
+		return Result{Shape: ShapeENPU, Cores: facts.AnnotatedCore, CoresRat: big.NewRat(int64(facts.AnnotatedCore), 1), Known: true}
 	case ModeTemplate:
 	default:
 		return Result{Shape: ShapeUnknown, Template: facts.Template, Reason: reason}
@@ -211,11 +319,18 @@ func (d Decoder) Decode(pod *corev1.Pod, node *corev1.Node) (map[string][][]Devi
 	if len(words) == 0 {
 		return nil, nil
 	}
-	nodeHamiCore := ""
-	if node != nil {
-		nodeHamiCore = node.Annotations[NodeHamiCoreAnnotation]
+	podMode := pod.Annotations[VNPUModeAnnotation]
+	var nodeHamiCore, nodeENPU string
+	var hasCore, hasENPU bool
+	if node != nil && node.Annotations != nil {
+		nodeHamiCore, hasCore = node.Annotations[NodeHamiCoreAnnotation]
+		nodeENPU, hasENPU = node.Annotations[NodeENPUAnnotation]
 	}
-	mode, modeReason := ResolveMode(pod.Annotations[VNPUModeAnnotation], nodeHamiCore, d.Policy)
+	var snap *devicecatalog.Snapshot
+	if node != nil {
+		snap = d.Snapshot()
+	}
+	mode, modeReason := resolvePodMode(podMode, nodeHamiCore, hasCore, nodeENPU, hasENPU, snap, d.Policy)
 	slotCount := len(pod.Spec.InitContainers) + len(pod.Spec.Containers)
 	result := make(map[string][][]Device, len(words))
 	var errs []error
@@ -233,6 +348,9 @@ func (d Decoder) Decode(pod *corev1.Pod, node *corev1.Node) (map[string][][]Devi
 				facts.CardMemory = cardMemory[devices[j].UUID]
 				facts.Template, facts.Recorded = templates.lookup(devices[j].UUID, facts.Memory)
 				facts.NodeRead = node != nil
+				facts.NodeHamiCore, facts.NodeHamiCoreSet = nodeHamiCore, hasCore
+				facts.NodeENPU, facts.NodeENPUSet = nodeENPU, hasENPU
+				facts.PodMode = podMode
 				facts.Mode, facts.ModeReason = mode, modeReason
 			}
 		}

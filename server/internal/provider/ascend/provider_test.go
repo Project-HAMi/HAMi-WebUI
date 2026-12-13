@@ -3,6 +3,7 @@ package ascend
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -173,8 +174,8 @@ func TestDecodeRegisteredDevicesFollowsTheDeviceConfiguration(t *testing.T) {
 
 func TestRegisteredDevicesReportTheNodeSplitMode(t *testing.T) {
 	registration := `[{"id":"B3-0","index":0,"count":1,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`
-	loaded := func(hamiVnpuCore bool) *devicecatalog.Snapshot {
-		return &devicecatalog.Snapshot{State: devicecatalog.StateLoaded, HamiVnpuCore: hamiVnpuCore}
+	loaded := func(mode string) *devicecatalog.Snapshot {
+		return &devicecatalog.Snapshot{State: devicecatalog.StateLoaded, HamiVnpuMode: mode}
 	}
 	for _, tt := range []struct {
 		name       string
@@ -182,10 +183,10 @@ func TestRegisteredDevicesReportTheNodeSplitMode(t *testing.T) {
 		snapshot   *devicecatalog.Snapshot
 		want       string
 	}{
-		{"node in HAMi-core mode", "true", loaded(false), VNPUModeHamiCore},
-		{"node in template mode", "false", loaded(true), ModeTemplate},
-		{"node without the annotation follows the configuration", "", loaded(true), VNPUModeHamiCore},
-		{"and its default", "", loaded(false), ModeTemplate},
+		{"node in HAMi-core mode", "true", loaded(ModeTemplate), VNPUModeHamiCore},
+		{"node in template mode", "false", loaded(VNPUModeHamiCore), ModeTemplate},
+		{"node without the annotation follows the configuration", "", loaded(VNPUModeHamiCore), VNPUModeHamiCore},
+		{"and its default", "", loaded(ModeTemplate), ModeTemplate},
 		{"nothing states it", "", nil, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -197,6 +198,153 @@ func TestRegisteredDevicesReportTheNodeSplitMode(t *testing.T) {
 			devices, err := decodeRegisteredDevices(node, tt.snapshot)
 			if err != nil || len(devices) != 1 || devices[0].Mode != tt.want {
 				t.Fatalf("devices = %+v, err = %v, want mode %q", devices, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestENPUNodeSplitModeAndSoftSliceDevcoreBudget(t *testing.T) {
+	enpuCatalog := &devicecatalog.Snapshot{
+		State:        devicecatalog.StateLoaded,
+		HamiVnpuMode: VNPUModeENPU,
+		Ascend:       map[string]devicecatalog.AscendModel{"Ascend910B3": {CommonWord: "Ascend910B3", AICore: 20}},
+	}
+	templateCatalog := &devicecatalog.Snapshot{
+		State:        devicecatalog.StateLoaded,
+		HamiVnpuMode: ModeTemplate,
+		Ascend:       map[string]devicecatalog.AscendModel{"Ascend910B3": {CommonWord: "Ascend910B3", AICore: 20}},
+	}
+
+	for _, tt := range []struct {
+		name            string
+		annotations     map[string]string
+		snapshot        *devicecatalog.Snapshot
+		wantMode        string
+		wantDevcore     int32
+		wantUnavailable bool
+		wantShare       string
+	}{
+		{
+			name: "pure ENPU node normalizes physical AICore 20 to 1.0 share",
+			annotations: map[string]string{
+				NodeENPUAnnotation:                  "true",
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:    templateCatalog,
+			wantMode:    VNPUModeENPU,
+			wantDevcore: 100,
+			wantShare:   "1",
+		},
+		{
+			name: "ENPU node preserves oversell devcore 200 as 2.0 share",
+			annotations: map[string]string{
+				NodeENPUAnnotation:                  "true",
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":200,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:    templateCatalog,
+			wantMode:    VNPUModeENPU,
+			wantDevcore: 200,
+			wantShare:   "2",
+		},
+		{
+			name: "dual hami-core and ENPU node leaves mode unset while keeping soft-slice share",
+			annotations: map[string]string{
+				NodeHamiCoreAnnotation:              "true",
+				NodeENPUAnnotation:                  "true",
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:    templateCatalog,
+			wantMode:    "",
+			wantDevcore: 100,
+			wantShare:   "1",
+		},
+		{
+			name: "bare node inherits hamiVnpuMode enpu across both decoder and inventory dialect",
+			annotations: map[string]string{
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:    enpuCatalog,
+			wantMode:    VNPUModeENPU,
+			wantDevcore: 100,
+			wantShare:   "1",
+		},
+		{
+			name: "hami-vnpu-core false with global enpu default still resolves ENPU 2.0 share, not 200/20",
+			annotations: map[string]string{
+				NodeHamiCoreAnnotation:              "false",
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":200,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:    enpuCatalog,
+			wantMode:    VNPUModeENPU,
+			wantDevcore: 200,
+			wantShare:   "2",
+		},
+		{
+			name: "explicit hami.io/enpu false overrides global hamiVnpuMode enpu",
+			annotations: map[string]string{
+				NodeENPUAnnotation:                  "false",
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:    enpuCatalog,
+			wantMode:    ModeTemplate,
+			wantDevcore: 100,
+			wantShare:   "1",
+		},
+		{
+			name: "zero devcore on ENPU node stays unavailable in both decoder and inventory dialect",
+			annotations: map[string]string{
+				NodeENPUAnnotation:                  "true",
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":0,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:        templateCatalog,
+			wantMode:        VNPUModeENPU,
+			wantDevcore:     0,
+			wantUnavailable: true,
+			wantShare:       "",
+		},
+		{
+			name: "negative devcore on ENPU node stays unavailable in both decoder and inventory dialect",
+			annotations: map[string]string{
+				NodeENPUAnnotation:                  "true",
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":-5,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:        templateCatalog,
+			wantMode:        VNPUModeENPU,
+			wantDevcore:     0,
+			wantUnavailable: true,
+			wantShare:       "",
+		},
+		{
+			name: "zero devcore on dual-capability node stays unavailable even with empty mode",
+			annotations: map[string]string{
+				NodeHamiCoreAnnotation:              "true",
+				NodeENPUAnnotation:                  "true",
+				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":0,"type":"Ascend910B3","health":true}]`,
+			},
+			snapshot:        templateCatalog,
+			wantMode:        "",
+			wantDevcore:     0,
+			wantUnavailable: true,
+			wantShare:       "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "enpu-node", UID: "uid-enpu", Annotations: tt.annotations}}
+			devices, err := decodeRegisteredDevices(node, tt.snapshot)
+			if err != nil || len(devices) != 1 || devices[0].Mode != tt.wantMode || devices[0].Devcore != tt.wantDevcore || devices[0].CoreCapacityUnavailable != tt.wantUnavailable {
+				t.Fatalf("decodeRegisteredDevices = %+v, err = %v, want mode=%q devcore=%d unavailable=%v", devices, err, tt.wantMode, tt.wantDevcore, tt.wantUnavailable)
+			}
+			inv := NewDialect().ExtractNode(node, tt.snapshot, true, nil, time.Now())
+			if len(inv.Devices) != 1 || inv.Devices[0].Mode != tt.wantMode {
+				t.Fatalf("ExtractNode = %+v, want 1 device with mode %q", inv.Devices, tt.wantMode)
+			}
+			gotShare := inv.Devices[0].ComputeCapacityShare
+			if tt.wantShare == "" {
+				if gotShare.Value != nil {
+					t.Fatalf("ComputeCapacityShare = %+v, want unknown", gotShare)
+				}
+			} else if gotShare.Value == nil || gotShare.Value.String() != tt.wantShare {
+				t.Fatalf("ComputeCapacityShare = %+v, want %s", gotShare, tt.wantShare)
 			}
 		})
 	}
