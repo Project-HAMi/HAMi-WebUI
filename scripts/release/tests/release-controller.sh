@@ -246,8 +246,28 @@ write_chart_readme_fixture 2.0.1 \
 git -C "${work_dir}/bumped-version-after-candidate" add charts
 git -C "${work_dir}/bumped-version-after-candidate" commit -qm 'bump version after candidate'
 bumped_version_sha="$(git -C "${work_dir}/bumped-version-after-candidate" rev-parse HEAD)"
-require_failure "Chart version bumped after candidate build" \
+require_failure "Chart version bumped after v2.0.0 candidate build" \
   verify_contract_in_repo "${work_dir}/bumped-version-after-candidate" "${bumped_version_sha}"
+
+# Cross-patch release (2.0.0 -> 2.0.1): candidate commit keeps Chart.yaml at
+# 2.0.0 while candidate.json seals buildVersion=v2.0.1, then the release
+# metadata PR atomically updates Chart.yaml, values.yaml, and README to 2.0.1.
+jq '.buildVersion = "v2.0.1"' "${work_dir}/bumped-version-after-candidate/candidate.json" \
+  >"${work_dir}/bumped-version-after-candidate/candidate-v201.json"
+mv "${work_dir}/bumped-version-after-candidate/candidate-v201.json" \
+  "${work_dir}/bumped-version-after-candidate/candidate.json"
+verify_contract_in_repo "${work_dir}/bumped-version-after-candidate" "${bumped_version_sha}"
+
+# Conversely, a v2.0.1 candidate paired with unbumped 2.0.0 release metadata
+# must fail closed.
+jq '.buildVersion = "v2.0.1"' "${contract_repo}/candidate.json" \
+  >"${contract_repo}/mismatched-v201-candidate.json"
+(
+  cd "${contract_repo}"
+  require_failure "v2.0.1 candidate paired with 2.0.0 release metadata" \
+    env GITHUB_REPOSITORY=Project-HAMi/HAMi-WebUI \
+    bash "${release_dir}/verify-release-contract.sh" mismatched-v201-candidate.json 42 "${release_sha}"
+)
 
 # The single-image manifest is a new contract. A legacy schema must fail closed
 # instead of being interpreted with missing or ambiguous image identities.
@@ -353,8 +373,8 @@ cp -R "${contract_repo}" "${work_dir}/bad-install-pipe"
 cat >"${work_dir}/bad-install-pipe/charts/hami-webui/README.md" <<'EOF'
 # HAMi-WebUI release fixture
 
-![Version: 2.0.1](https://img.shields.io/badge/Version-2.0.1-informational?style=flat-square)
-![AppVersion: 2.0.1](https://img.shields.io/badge/AppVersion-2.0.1-informational?style=flat-square)
+![Version: 2.0.0](https://img.shields.io/badge/Version-2.0.0-informational?style=flat-square)
+![AppVersion: 2.0.0](https://img.shields.io/badge/AppVersion-2.0.0-informational?style=flat-square)
 
 ```console
 CHART_VERSION="X.Y.Z"
@@ -370,8 +390,8 @@ cp -R "${contract_repo}" "${work_dir}/bad-install-comment"
 cat >"${work_dir}/bad-install-comment/charts/hami-webui/README.md" <<'EOF'
 # HAMi-WebUI release fixture
 
-![Version: 2.0.1](https://img.shields.io/badge/Version-2.0.1-informational?style=flat-square)
-![AppVersion: 2.0.1](https://img.shields.io/badge/AppVersion-2.0.1-informational?style=flat-square)
+![Version: 2.0.0](https://img.shields.io/badge/Version-2.0.0-informational?style=flat-square)
+![AppVersion: 2.0.0](https://img.shields.io/badge/AppVersion-2.0.0-informational?style=flat-square)
 
 ```console
 CHART_VERSION="X.Y.Z"
@@ -495,6 +515,10 @@ if [[ "${MOCK_OCI_CONFLICT:-false}" == "true" ]]; then
   [[ -n "${destination}" ]]
   printf 'conflicting OCI chart fixture' >"${destination}/hami-webui-9.9.9.tgz"
   exit 0
+fi
+if [[ -n "${MOCK_OCI_STDERR_FILE:-}" ]]; then
+  cat "${MOCK_OCI_STDERR_FILE}" >&2
+  exit 1
 fi
 echo 'Error: failed to perform "FetchReference" on source: ghcr.io/project-hami/charts/hami-webui:9.9.9: not found' >&2
 exit 1
@@ -645,6 +669,15 @@ require_failure "private OCI parent package" \
   bash "${release_dir}/preflight-publication.sh" \
     "${preflight_bundle}" Project-HAMi/HAMi-WebUI "${pages}" \
     https://project-hami.github.io/HAMi-WebUI
+
+for oci_blob_err in helm-oci-config-404.txt helm-oci-layer-404.txt; do
+  require_failure "preflight fails closed on existing OCI tag with ${oci_blob_err}" \
+    env PATH="${mock_bin}:${PATH}" MOCK_LOG="${mock_log}" \
+    MOCK_OCI_STDERR_FILE="${release_dir}/tests/fixtures/stderr/${oci_blob_err}" \
+    bash "${release_dir}/preflight-publication.sh" \
+      "${preflight_bundle}" Project-HAMi/HAMi-WebUI "${pages}" \
+      https://project-hami.github.io/HAMi-WebUI
+done
 
 require_failure "OCI parent package linked to another repository" \
   env PATH="${mock_bin}:${PATH}" MOCK_LOG="${mock_log}" MOCK_OCI_PACKAGE_UNLINKED=true \
@@ -970,11 +1003,23 @@ require_failure "buildx missing credential helper" \
 require_failure "buildx 401 unauthorized" \
   release_is_image_not_found_error "${stderr_dir}/buildx-401-unauthorized.txt"
 
-release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-not-found.txt"
+release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-not-found.txt" \
+  "ghcr.io/project-hami/charts/hami-webui:0.0.0-nonexistent"
+require_failure "helm missing tag with mismatched expected reference" \
+  release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-not-found.txt" \
+    "ghcr.io/project-hami/charts/hami-webui:9.9.9"
+require_failure "helm config blob 404 on existing OCI tag" \
+  release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-config-404.txt" \
+    "ghcr.io/project-hami/charts/hami-webui:0.0.0-nonexistent"
+require_failure "helm chart layer blob 404 on existing OCI tag" \
+  release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-layer-404.txt" \
+    "ghcr.io/project-hami/charts/hami-webui:0.0.0-nonexistent"
 require_failure "helm missing credential helper" \
-  release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-missing-cred-helper.txt"
+  release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-missing-cred-helper.txt" \
+    "ghcr.io/project-hami/charts/hami-webui:0.0.0-nonexistent"
 require_failure "helm 403 denied" \
-  release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-403-denied.txt"
+  release_is_helm_oci_not_found_error "${stderr_dir}/helm-oci-403-denied.txt" \
+    "ghcr.io/project-hami/charts/hami-webui:0.0.0-nonexistent"
 
 # Verify promote-image.sh stops on ambiguous/transient inspect errors (no write),
 # accepts identical existing target, and rejects conflicting target.
@@ -1086,7 +1131,7 @@ if [[ "$1" == "pull" ]]; then
     exit 1
   fi
   if [[ ! -f "${OCI_PUSHED_FLAG}" ]]; then
-    cat "${OCI_NOT_FOUND_FILE}" >&2
+    sed 's/:0[.]0[.]0-nonexistent:/:9.9.9:/' "${OCI_NOT_FOUND_FILE}" >&2
     exit 1
   fi
   destination=""
@@ -1104,7 +1149,7 @@ exit 1
 MOCK_OCI_HELM
 chmod +x "${oci_bin}/helm"
 
-for err_fixture in helm-oci-missing-cred-helper.txt helm-oci-403-denied.txt; do
+for err_fixture in helm-oci-missing-cred-helper.txt helm-oci-403-denied.txt helm-oci-config-404.txt helm-oci-layer-404.txt; do
   rm -f "${work_dir}/oci-pushed"
   : >"${oci_log}"
   : >"${oci_env_log}"

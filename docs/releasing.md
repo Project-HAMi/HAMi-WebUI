@@ -66,17 +66,18 @@ equal.
 
 ## Phase 1: candidate image
 
-Before starting `phase=candidate`, ensure `charts/hami-webui/Chart.yaml` on
-`main` already carries the target stable `version` and matching `appVersion`
-(`X.Y.Z`, major `>= 2`). Candidate preflight reads `appVersion` from that exact
-commit, builds the unified binary with `VERSION=vX.Y.Z` (while keeping
-`COMMIT=<source_sha>`), and records `buildVersion: "vX.Y.Z"` in
-`candidate.json`.
+Leave `charts/hami-webui/Chart.yaml` and `values.yaml` on the prior released
+version until the candidate image digests exist (so `main` never points a
+bumped Chart version at an older image digest). Candidate preflight validates
+the target `release_version` (`X.Y.Z`, major `>= 2`), builds the unified binary
+with `VERSION=vX.Y.Z` (while keeping `COMMIT=<source_sha>`), and seals
+`buildVersion: "vX.Y.Z"` into `candidate.json`.
 
 Run **Verified Stable Release** with:
 
 - `phase`: `candidate`
 - `source_sha`: the full, current `main` commit SHA
+- `release_version`: target stable version `X.Y.Z` (for example `2.0.0` or `2.0.1`)
 
 Freeze `main` (including Dependabot and unrelated PRs) as soon as the candidate
 is cut until publication completes.
@@ -97,10 +98,11 @@ BuildKit cache entry (for example a hanging `buildkit-blob-*` download in the
 `stable-webui` cache scope), delete the stalled cache entry via
 `gh cache delete <id>` before dispatching a fresh `phase=candidate` run.
 
-Create a small release-metadata PR that pins `image.tag` (`vX.Y.Z`) and the
-Docker Hub `image.digest` from the candidate in `charts/hami-webui/values.yaml`,
-updates `charts/hami-webui/README.md` if needed, and adds curated release notes
-under `docs/releases/vX.Y.Z.md` (plus `CHANGELOG.md` if applicable). After the
+Create a small release-metadata PR that atomically sets `Chart.yaml` `version`
+and `appVersion` (`X.Y.Z`), updates `charts/hami-webui/README.md` badges, pins
+`image.tag` (`vX.Y.Z`) and the Docker Hub `image.digest` from the candidate in
+`charts/hami-webui/values.yaml`, and adds curated release notes under
+`docs/releases/vX.Y.Z.md` (plus `CHANGELOG.md` if applicable). After the
 candidate source, only these paths may change:
 
 - `charts/hami-webui/Chart.yaml`
@@ -111,11 +113,11 @@ candidate source, only these paths may change:
 
 Any application, build, dependency, workflow, or template change invalidates
 the candidate; build a new one instead. `verify-release-contract.sh` enforces
-that `candidate.json.buildVersion` matches both the candidate `Chart.appVersion`
-and the release `Chart.version`, so bumping the version after building a
-candidate is rejected. Within `values.yaml`, only `image.tag` and
-`image.digest` may differ; the controller compares the remaining YAML structure
-to the candidate commit.
+that `candidate.json.buildVersion` matches the release `Chart.version`,
+`Chart.appVersion`, and `values.yaml` `image.tag`, so pairing a candidate built
+for one version with release metadata for another version is rejected. Within
+`values.yaml`, only `image.tag` and `image.digest` may differ; the controller
+compares the remaining YAML structure to the candidate commit.
 
 ## Phase 2: canonical chart and protected publication
 

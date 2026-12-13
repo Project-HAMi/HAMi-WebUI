@@ -62,6 +62,8 @@ release_is_image_not_found_error() {
 
 release_is_helm_oci_not_found_error() {
   local error_file="$1"
+  local expected_ref="${2:-}"
+  [[ -n "${expected_ref}" ]] || release_die "expected OCI chart reference is required"
   ! release_has_transient_or_auth_error "${error_file}" &&
-    grep -Eqi 'manifest unknown|name unknown|failed to perform "FetchReference" on source: .*: not found$|^error: .*: not found$' "${error_file}"
+    grep -Fxq "Error: failed to perform \"FetchReference\" on source: ${expected_ref}: not found" "${error_file}"
 }

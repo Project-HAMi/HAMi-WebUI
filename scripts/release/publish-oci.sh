@@ -26,7 +26,7 @@ if pull_chart "${pull_dir}" 2>"${error_file}"; then
     release_die "OCI ${chart_name}:${version} exists with different bytes"
   echo "OCI chart already contains the canonical package."
 else
-  release_is_helm_oci_not_found_error "${error_file}" || {
+  release_is_helm_oci_not_found_error "${error_file}" "${oci_parent#oci://}/${chart_name}:${version}" || {
     cat "${error_file}" >&2
     release_die "cannot determine whether OCI chart ${version} exists"
   }

@@ -106,9 +106,6 @@ expected_image_digest="$(jq -r '.images.webui.dockerhub.digest' "${candidate_man
   release_die "the unified-image release contract requires Chart major version 2 or newer"
 [[ "${app_version}" == "${version}" ]] || \
   release_die "Chart.appVersion must equal Chart.version"
-candidate_app_version="$(git show "${candidate_sha}:charts/hami-webui/Chart.yaml" | yq -r '.appVersion' -)"
-[[ "${build_version}" == "v${candidate_app_version}" ]] || \
-  release_die "candidate buildVersion (${build_version}) does not match candidate Chart.appVersion (${candidate_app_version})"
 [[ "${build_version}" == "v${version}" ]] || \
   release_die "candidate buildVersion (${build_version}) does not match release Chart.version (v${version})"
 [[ "${image_repository}" == "projecthami/hami-webui" ]] || \

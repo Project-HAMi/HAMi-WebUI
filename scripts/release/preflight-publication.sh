@@ -101,7 +101,7 @@ if helm pull oci://ghcr.io/project-hami/charts/hami-webui \
     --version "${version}" --destination "${oci_pull_dir}" 2>"${oci_error}"; then
   [[ "$(release_sha256_file "${oci_pull_dir}/${chart_file}")" == "${chart_sha}" ]] || \
     release_die "OCI chart ${version} exists with different bytes"
-elif ! release_is_helm_oci_not_found_error "${oci_error}"; then
+elif ! release_is_helm_oci_not_found_error "${oci_error}" "ghcr.io/project-hami/charts/hami-webui:${version}"; then
   cat "${oci_error}" >&2
   release_die "cannot determine whether OCI chart ${version} exists"
 fi
