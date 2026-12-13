@@ -110,8 +110,10 @@ type MetricsGenerator struct {
 	// Diff-based cell tracking. See cells.go for the full rationale.
 	// current holds tuples written during the in-progress cycle; prev holds the
 	// last committed cycle so we know which tuples to delete when a device or
-	// container disappears.
+	// container disappears. publishMu serializes committed GaugeVec mutations
+	// against /metrics gathers without stalling in-flight staging writes.
 	cellMu       sync.Mutex
+	publishMu    sync.RWMutex
 	current      map[cellKey]cell
 	prev         map[cellKey]cell
 	lastCommitAt time.Time

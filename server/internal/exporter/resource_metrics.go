@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"vgpu/internal/provider"
 	"vgpu/internal/resourceview"
@@ -23,7 +24,15 @@ func NewMetricsGatherer(generator *MetricsGenerator) prometheus.Gatherer {
 		newResourceMetricCollector(generator),
 		newSelfObservabilityCollector(generator),
 	)
-	return prometheus.Gatherers{prometheus.DefaultGatherer, registry}
+	primary := prometheus.DefaultGatherer
+	consistent := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+		if generator != nil {
+			generator.publishMu.RLock()
+			defer generator.publishMu.RUnlock()
+		}
+		return primary.Gather()
+	})
+	return prometheus.Gatherers{consistent, registry}
 }
 
 var resourceDeviceLabels = []string{"node", "node_uid", "provider", "vendor", "model", "device_id", "device_kind", "parent_device_id", "device_uuid"}
