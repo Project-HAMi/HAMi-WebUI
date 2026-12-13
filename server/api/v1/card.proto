@@ -66,6 +66,10 @@ message GPUReply {
   // Verified MIG compute slice allocation numerator (n) and denominator (D).
   optional int32 mig_compute_slices_used = 30;
   optional int32 mig_compute_slices_total = 31;
+  // Diagnostic reason when utilization_ratio is unavailable (e.g. target_down, sample_expired, ambiguous_source_or_identity).
+  optional string utilization_reason = 32;
+  // Diagnostic reason when physical memory usage telemetry is unavailable.
+  optional string memory_usage_reason = 33;
 }
 
 message MigInstanceMemory {

@@ -880,3 +880,258 @@ func TestQueryFamiliesRejectsIncompleteResponsesAndRecoversCleanly(t *testing.T)
 		})
 	}
 }
+
+func TestRefreshResourceSnapshotPreservesTargetDownAfterStaleTransition(t *testing.T) {
+	now := time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
+	sampleAt := now.Add(-15 * time.Second)
+	gpu := resourceview.DeviceIdentity{
+		Provider: biz.NvidiaGPUDevice,
+		Node:     "gpu-node-1",
+		NodeUID:  "node-uid-1",
+		DeviceID: "GPU-down-1",
+	}
+	snapshot := resourceview.Snapshot{
+		At:           now,
+		NodeCoverage: completeCoverage("node", "shared_node_informer", 1),
+		Nodes:        []resourceview.Node{{Name: gpu.Node, UID: gpu.NodeUID}},
+		Devices: []resourceview.Device{{
+			Identity: gpu,
+			Kind:     "physical",
+			Model:    "H100",
+			States:   map[string]*viewv1.FieldState{"kind": {State: resourceview.Known}},
+		}},
+	}
+	g := &MetricsGenerator{
+		resourceSource: &sequenceFacts{available: []resourceview.Snapshot{snapshot, snapshot, snapshot, snapshot, snapshot}},
+		now:            func() time.Time { return now },
+	}
+
+	dcgmDown := false
+	targetUp := 1.0
+	emitSamples := true
+	query := func(_ context.Context, q string, _ time.Time) (model.Value, error) {
+		var rows model.Vector
+		add := func(name string, labels model.Metric, v float64, ts time.Time) {
+			if !strings.Contains(q, sampleValuePrefix+name) {
+				return
+			}
+			valMetric := labels.Clone()
+			valMetric["__name__"] = model.LabelValue(name)
+			valMetric[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
+			rows = append(rows, &model.Sample{Metric: valMetric, Value: model.SampleValue(v)})
+			tsMetric := labels.Clone()
+			tsMetric[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
+			rows = append(rows, &model.Sample{Metric: tsMetric, Value: model.SampleValue(float64(ts.UnixMilli()) / 1000)})
+		}
+		if strings.Contains(q, "timestamp(up") {
+			if strings.Contains(q, "gpu-node-1:9400") {
+				add("up", model.Metric{"job": "dcgm", "instance": "gpu-node-1:9400", "node": model.LabelValue(gpu.Node)}, targetUp, now)
+			}
+			return rows, nil
+		}
+		if dcgmDown || !emitSamples {
+			// Real Prometheus marks DCGM metrics stale when scrape fails, returning 0 rows.
+			return rows, nil
+		}
+		base := model.Metric{
+			"job": "dcgm", "instance": "gpu-node-1:9400", "node": model.LabelValue(gpu.Node),
+			"UUID": model.LabelValue(gpu.DeviceID),
+		}
+		if strings.Contains(q, "DCGM_FI_DEV_GPU_UTIL_RATIO") {
+			add("DCGM_FI_DEV_GPU_UTIL_RATIO", base, 0.42, sampleAt)
+		}
+		if strings.Contains(q, "DCGM_FI_DEV_FB_USED_BYTES") {
+			add("DCGM_FI_DEV_FB_USED_BYTES", base, 256*bytesPerMiB, sampleAt)
+		}
+		if strings.Contains(q, "DCGM_FI_DEV_FB_FREE_BYTES") {
+			add("DCGM_FI_DEV_FB_FREE_BYTES", base, 768*bytesPerMiB, sampleAt)
+		}
+		return rows, nil
+	}
+
+	// Initial refresh: DCGM is UP and verified.
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
+		t.Fatalf("initial refresh error = %v", err)
+	}
+	obs := g.DeviceObservations()[gpu]
+	if v, ok := obs.UtilizationRatio.KnownValue(); !ok || v != 0.42 {
+		t.Fatalf("initial util = (%v, %t), want (0.42, true)", v, ok)
+	}
+
+	// First failed scrape while residual DCGM rows are still visible before staleness:
+	// must report target_down AND retain the verified target for subsequent zero-row cycles.
+	targetUp = 0
+	now = now.Add(30 * time.Second)
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
+		t.Fatalf("residual-row down cycle error = %v", err)
+	}
+	obs = g.DeviceObservations()[gpu]
+	if obs.UtilizationRatio.Value != nil || obs.UtilizationRatio.State == nil || obs.UtilizationRatio.State.Reason != "target_down" {
+		t.Fatalf("residual-row down util = %+v, want Unknown/target_down", obs.UtilizationRatio)
+	}
+
+	// Subsequent failed scrapes: Prometheus marks DCGM metrics stale (0 raw rows).
+	dcgmDown = true
+	for cycle := 3; cycle <= 4; cycle++ {
+		now = now.Add(30 * time.Second)
+		if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
+			t.Fatalf("down cycle %d error = %v", cycle, err)
+		}
+		obs = g.DeviceObservations()[gpu]
+		for name, q := range map[string]resourceview.Quantity{
+			"util":     obs.UtilizationRatio,
+			"mem_used": obs.MemoryUsedBytes,
+			"mem_phys": obs.MemoryPhysicalBytes,
+		} {
+			if q.Value != nil || q.State == nil || q.State.Reason != "target_down" {
+				t.Fatalf("down cycle %d %s = %+v, want Unknown/target_down", cycle, name, q)
+			}
+		}
+	}
+
+	// Target recovery without reporting this GPU must report sample_missing, not target_down.
+	dcgmDown = false
+	emitSamples = false
+	targetUp = 1
+	now = now.Add(30 * time.Second)
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
+		t.Fatalf("recovery refresh error = %v", err)
+	}
+	obs = g.DeviceObservations()[gpu]
+	if obs.UtilizationRatio.State == nil || obs.UtilizationRatio.State.Reason != "sample_missing" {
+		t.Fatalf("recovery util = %+v, want sample_missing when target is up", obs.UtilizationRatio)
+	}
+}
+
+type stubInstanceProfilingDialect struct {
+	provider.TelemetryDialect
+}
+
+func (d stubInstanceProfilingDialect) InstanceBatchKey(device resourceview.Device) (string, bool) {
+	return device.Identity.DeviceID, device.Identity.DeviceID != ""
+}
+
+func (d stubInstanceProfilingDialect) InstanceQuerySpec(escapedKeys []string) ([]string, []prom.Matcher) {
+	return []string{"stub_prof_active"}, []prom.Matcher{prom.Re("UUID", strings.Join(escapedKeys, "|"))}
+}
+
+func (d stubInstanceProfilingDialect) ReadInstanceProfiling(
+	device resourceview.Device,
+	samples provider.TelemetryRawFamilies,
+	at time.Time,
+	_ *time.Time,
+	targets map[provider.TelemetryTarget]provider.TelemetryTargetEvidence,
+	_ []uint32,
+	_ bool,
+) provider.DeviceInstanceProfiling {
+	rows := samples["stub_prof_active"]
+	if len(rows) == 0 {
+		return provider.DeviceInstanceProfiling{DeviceUtil: provider.TelemetryReading{Err: provider.ErrTelemetryMissing}}
+	}
+	src := provider.TelemetryTarget{Job: rows[0].Labels["job"], Instance: rows[0].Labels["instance"]}
+	if ev, ok := targets[src]; !ok || ev.Unavailable != nil {
+		return provider.DeviceInstanceProfiling{DeviceUtil: provider.TelemetryReading{Err: provider.ErrTelemetryTargetDown}}
+	}
+	return provider.DeviceInstanceProfiling{
+		DeviceUtil: provider.TelemetryReading{
+			Selection: provider.TelemetrySelection{
+				Value:          rows[0].Value * 100,
+				Source:         src,
+				SourceOverride: "stub_prof",
+				RawName:        "stub_prof_active",
+				SampleAt:       rows[0].SampleAt,
+			},
+		},
+		Instances: map[provider.InstanceActivityKey]provider.InstanceActivitySample{
+			{InstanceID: 1}: {Value: rows[0].Value, SampleAt: rows[0].SampleAt, Source: src, InstanceID: 1},
+		},
+	}
+}
+
+func TestSharedBatcherRunsPhysicalBeforeProfilingAndIsolatesFailure(t *testing.T) {
+	at := time.UnixMilli(1760000000000).UTC()
+	sampleAt := at.Add(-10 * time.Second)
+	gpu := resourceview.DeviceIdentity{Provider: biz.NvidiaGPUDevice, Node: "host", NodeUID: "uid-1", DeviceID: "GPU-prof-1"}
+	snap := resourceview.Snapshot{
+		At:           at,
+		NodeCoverage: completeCoverage("node", "shared_node_informer", 1),
+		Nodes:        []resourceview.Node{{Name: gpu.Node, UID: gpu.NodeUID}},
+		Devices:      []resourceview.Device{{Identity: gpu, Kind: "physical", Model: "A100"}},
+	}
+	dialect := stubInstanceProfilingDialect{TelemetryDialect: nvidia.NewTelemetryDialect()}
+	g := &MetricsGenerator{
+		resourceSource:    &sequenceFacts{available: []resourceview.Snapshot{snap, snap}},
+		telemetryDialects: []provider.TelemetryDialect{dialect},
+		now:               func() time.Time { return at },
+	}
+
+	var order []string
+	failProf := true
+	query := func(_ context.Context, expr string, evalAt time.Time) (model.Value, error) {
+		if !evalAt.Equal(at) {
+			t.Fatalf("evalAt = %v, want %v", evalAt, at)
+		}
+		var rows model.Vector
+		add := func(name string, labels model.Metric, v float64) {
+			if !strings.Contains(expr, sampleValuePrefix+name) {
+				return
+			}
+			val := labels.Clone()
+			val[model.MetricNameLabel] = model.LabelValue(name)
+			val[sampleRoleLabel] = model.LabelValue(sampleValuePrefix + name)
+			rows = append(rows, &model.Sample{Metric: val, Value: model.SampleValue(v)})
+			ts := labels.Clone()
+			ts[sampleRoleLabel] = model.LabelValue(sampleTimePrefix + name)
+			rows = append(rows, &model.Sample{Metric: ts, Value: model.SampleValue(float64(sampleAt.UnixMilli()) / 1000)})
+		}
+		base := model.Metric{"job": "dcgm", "instance": "host:9400", "node": "host", "UUID": "GPU-prof-1"}
+		switch {
+		case strings.Contains(expr, "stub_prof_active"):
+			order = append(order, "profiling")
+			if failProf {
+				return nil, errors.New("profiling query timeout")
+			}
+			add("stub_prof_active", base, 0.5)
+		case strings.Contains(expr, "timestamp(up"):
+			order = append(order, "up")
+			add("up", model.Metric{"job": "dcgm", "instance": "host:9400", "node": "host"}, 1)
+		default:
+			order = append(order, "physical")
+			add("DCGM_FI_DEV_FB_USED_BYTES", base, 128*bytesPerMiB)
+			add("DCGM_FI_DEV_FB_FREE_BYTES", base, 896*bytesPerMiB)
+		}
+		return rows, nil
+	}
+
+	// Cycle 1: profiling fails, physical memory must still commit intact, physical runs before profiling.
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err == nil {
+		t.Fatal("expected profiling query error")
+	}
+	if len(order) < 3 || order[0] != "physical" || order[len(order)-2] != "profiling" || order[len(order)-1] != "up" {
+		t.Fatalf("unexpected execution order: %v", order)
+	}
+	obs := g.DeviceObservations()[gpu]
+	if used, ok := obs.MemoryUsedBytes.KnownValue(); !ok || used != 128*bytesPerMiB {
+		t.Fatalf("physical memory lost on profiling failure: %+v", obs.MemoryUsedBytes)
+	}
+	if len(g.publishedInstanceProfiling()) != 0 {
+		t.Fatalf("expected no published profiling on error, got %+v", g.publishedInstanceProfiling())
+	}
+
+	// Cycle 2: profiling succeeds and fills missing physical utilization using shared up evidence.
+	order = nil
+	failProf = false
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
+		t.Fatalf("unexpected error on profiling recovery: %v", err)
+	}
+	obs = g.DeviceObservations()[gpu]
+	if util, ok := obs.UtilizationRatio.KnownValue(); !ok || util != 0.5 {
+		t.Fatalf("profiling util = (%v, %t), want (0.5, true)", util, ok)
+	}
+	if obs.UtilizationRatio.State.GetSource() != "stub_prof" {
+		t.Fatalf("SourceOverride = %q, want stub_prof", obs.UtilizationRatio.State.GetSource())
+	}
+	if len(g.publishedInstanceProfiling()[gpu].Instances) != 1 {
+		t.Fatalf("published profiling instances = %+v, want 1", g.publishedInstanceProfiling()[gpu])
+	}
+}

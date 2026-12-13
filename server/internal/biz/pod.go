@@ -23,6 +23,7 @@ type Container struct {
 	Status           string
 	StatusDetail     *ContainerStatusDetail
 	CreateTime       time.Time
+	StartedAt        time.Time // Running container State.Running.StartedAt; zero when not running
 	Priority         string
 	NodeUID          string
 	Namespace        string

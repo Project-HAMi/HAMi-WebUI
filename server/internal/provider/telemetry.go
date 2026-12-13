@@ -49,12 +49,13 @@ type TelemetryTargetEvidence struct {
 }
 
 type TelemetrySelection struct {
-	Value    float64
-	Source   TelemetryTarget
-	Node     string
-	RawName  string
-	SampleAt time.Time
-	Labels   map[string]string
+	Value          float64
+	Source         TelemetryTarget
+	SourceOverride string
+	Node           string
+	RawName        string
+	SampleAt       time.Time
+	Labels         map[string]string
 }
 
 type TelemetryReading struct {
@@ -113,6 +114,53 @@ type TelemetryDialect interface {
 		nodeCreated *time.Time,
 		targets map[TelemetryTarget]TelemetryTargetEvidence,
 	) PhysicalReadings
+}
+
+// InstanceActivityKey identifies one hardware instance (or compute sub-instance)
+// within a physical device.
+type InstanceActivityKey struct {
+	InstanceID   uint32
+	ComputeID    uint32
+	HasComputeID bool
+}
+
+// InstanceActivitySample is one verified hardware-instance compute activity
+// observation (0..1 ratio) bound to its physical device and original sample time.
+type InstanceActivitySample struct {
+	Value            float64
+	SampleAt         time.Time
+	Source           TelemetryTarget
+	Profile          string
+	InstanceID       uint32
+	ComputeID        uint32
+	HasComputeID     bool
+	WitnessComputeID *uint32
+}
+
+// DeviceInstanceProfiling holds verified per-instance profiling samples and an
+// optional slice-weighted whole-device utilization reading (0..100 percent scale).
+type DeviceInstanceProfiling struct {
+	DeviceUtil           TelemetryReading
+	Instances            map[InstanceActivityKey]InstanceActivitySample
+	InstanceHasComputeID map[uint32]bool
+	AmbiguousInstances   map[uint32]bool
+}
+
+// InstanceProfilingDialect is an optional TelemetryDialect extension for
+// providers that derive per-instance and slice-weighted whole-device compute
+// utilization from hardware-instance profiling metrics.
+type InstanceProfilingDialect interface {
+	InstanceBatchKey(device resourceview.Device) (string, bool)
+	InstanceQuerySpec(escapedKeys []string) (families []string, matchers []prom.Matcher)
+	ReadInstanceProfiling(
+		device resourceview.Device,
+		samples TelemetryRawFamilies,
+		at time.Time,
+		nodeCreated *time.Time,
+		targets map[TelemetryTarget]TelemetryTargetEvidence,
+		boundInstances []uint32,
+		boundComplete bool,
+	) DeviceInstanceProfiling
 }
 
 func FailedPhysicalReadings(err error) PhysicalReadings {

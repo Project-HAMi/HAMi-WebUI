@@ -195,7 +195,7 @@ var (
 
 	HamiWebUIContainerComputeActivityRatio = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "hami_webui_container_compute_activity_ratio",
-		Help: "Measured container compute activity as a ratio (1.0 = 100%) scoped by basis (board_process_sm, virtual_device_busy); process SM sums may exceed 1.0.",
+		Help: "Measured container compute activity as a ratio (1.0 = 100%) scoped by basis (board_process_sm, mig_instance_dcgm, virtual_device_busy); process SM sums may exceed 1.0.",
 	}, []string{"node_uid", "provider", "device_id", "pod_uid", "container_name", "basis", "node", "namespace_name", "pod_name"})
 
 	HamiWebUIContainerComputeQuotaRatio = prometheus.NewGaugeVec(prometheus.GaugeOpts{

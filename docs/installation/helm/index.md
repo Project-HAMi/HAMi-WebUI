@@ -534,28 +534,43 @@ Then query a metric that matches the installed hardware:
 
 | Hardware | Example query |
 | --- | --- |
-| NVIDIA | `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}` |
+| NVIDIA (HAMi-core / whole-GPU) | `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}` |
+| NVIDIA (MIG) | `{__name__=~"DCGM_FI_DEV_FB_USED(_BYTES)?",GPU_I_ID!=""}` |
 | Ascend | `npu_chip_info_utilization` |
 | DCU | `dcu_utilizationrate` |
 | HCU | `hcu_utilizationrate` |
 | MLU | `mlu_utilization` |
 | MetaX | `mx_gpu_usage` |
 
-For NVIDIA, `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}` is a presence check
-matching both legacy DCGM collectors (`3.x` through `4.8.4`, which emit
-`DCGM_FI_DEV_GPU_UTIL`) and `4.9.0+` defaults (`DCGM_FI_DEV_GPU_UTIL_RATIO`).
-When using an existing NVIDIA GPU Operator `dcgm-exporter`, disable
-HAMi-WebUI's bundled subchart (`dcgm-exporter.enabled=false`) and verify that
-the selected Prometheus scrapes the GPU Operator target. If a **custom**
-counter CSV is configured on `dcgm-exporter` `4.8.3` or `4.8.4`, select
-`DCGM_FI_DEV_GPU_UTIL` instead of `DCGM_FI_DEV_GPU_UTIL_RATIO`: those two
-releases map the `_RATIO` name to the legacy percentage field, so a ratio-based
-decoder cannot distinguish `1%` from `100%`.
+For NVIDIA whole-GPU or HAMi-core nodes, `{__name__=~"DCGM_FI_DEV_GPU_UTIL(_RATIO)?"}`
+is a presence check matching both legacy DCGM collectors (`3.x` through `4.8.4`,
+which emit `DCGM_FI_DEV_GPU_UTIL`) and `4.9.0+` defaults
+(`DCGM_FI_DEV_GPU_UTIL_RATIO`). On **pure-MIG** nodes, NVIDIA DCGM does not emit
+parent-card `DCGM_FI_DEV_GPU_UTIL(_RATIO)?`: verify `up` for the DCGM target plus
+`{__name__=~"DCGM_FI_DEV_FB_USED(_BYTES)?",GPU_I_ID!=""}` (for MIG instance memory),
+and optionally `{__name__=~"DCGM_FI_PROF_GR_ENGINE_(ACTIVE|UTIL_RATIO)",GPU_I_ID!=""}`
+when external DCGM profiling is enabled for MIG container utilization and
+slice-weighted whole-card MIG utilization.
 
-For NVIDIA, also query `hami_container_device_utilization_ratio` while a HAMi
-workload is active. It is NVIDIA container telemetry, not a cross-vendor
-installation check. Missing applicable series means the address, selector,
-namespace selector, scrape ownership, or vendor exporter is still incomplete.
+The bundled `dcgm-exporter` subchart stays on `3.5.0` for broad baseline
+compatibility. If the cluster already runs an NVIDIA GPU Operator
+`dcgm-exporter`, reuse that exporter and disable the bundled subchart
+(`dcgm-exporter.enabled=false`) rather than installing a second collector. On
+MIG clusters that also want whole-card parent temperature and power sensors
+alongside MIG metrics, ensure the reused or standalone external `dcgm-exporter`
+is `4.10.0+` (with `dcgm-exporter.enabled=false`) and verify that the selected
+Prometheus scrapes that target. If a **custom** counter CSV is configured on
+`dcgm-exporter` `4.8.3` or `4.8.4`, select `DCGM_FI_DEV_GPU_UTIL` instead of
+`DCGM_FI_DEV_GPU_UTIL_RATIO`: those two releases map the `_RATIO` name to the
+legacy percentage field, so a ratio-based decoder cannot distinguish `1%` from
+`100%`.
+
+For HAMi-core NVIDIA workloads, also query `hami_container_device_utilization_ratio`
+while a workload is active (for MIG workloads, container compute utilization comes
+from DCGM profiling above rather than `hami_container_device_utilization_ratio`).
+This is NVIDIA container telemetry, not a cross-vendor installation check. Missing
+applicable series means the address, selector, namespace selector, scrape
+ownership, or vendor exporter is still incomplete.
 
 ### Single-container service boundary
 

@@ -51,6 +51,9 @@ type ContainerDevice struct {
 	MigPlacement          MigPlacement
 	MigComputeSlices      int32 // verified hardware compute slice count n for MIG, 0 when absent/unverified
 	MigTotalComputeSlices int32 // verified card compute slice denominator D for MIG, 0 when absent/unverified
+	MigUUID               string
+	MigGPUInstanceID      *uint32
+	MigComputeInstanceID  *uint32
 	ComputeUnlimited      bool
 	CoreAllocationUnknown bool
 	CoreReason            string

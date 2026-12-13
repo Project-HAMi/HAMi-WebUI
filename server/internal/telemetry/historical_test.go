@@ -352,12 +352,12 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("container trends failed: %v", err)
 	}
-	if len(seenQueries) != 6 || len(containerReply.GetSeries()) != 6 {
-		t.Fatalf("container queries/series = (%d, %d), want (6, 6)", len(seenQueries), len(containerReply.GetSeries()))
+	if len(seenQueries) != 7 || len(containerReply.GetSeries()) != 7 {
+		t.Fatalf("container queries/series = (%d, %d), want (7, 7)", len(seenQueries), len(containerReply.GetSeries()))
 	}
-	if containerReply.GetSeries()[4].GetMetric() != "memory_used_bytes" || containerReply.GetSeries()[4].GetUnit() != "bytes" ||
-		containerReply.GetSeries()[5].GetMetric() != "memory_allocated_bytes" || containerReply.GetSeries()[5].GetUnit() != "bytes" {
-		t.Fatalf("unexpected container memory byte series metadata: %+v %+v", containerReply.GetSeries()[4], containerReply.GetSeries()[5])
+	if containerReply.GetSeries()[5].GetMetric() != "memory_used_bytes" || containerReply.GetSeries()[5].GetUnit() != "bytes" ||
+		containerReply.GetSeries()[6].GetMetric() != "memory_allocated_bytes" || containerReply.GetSeries()[6].GetUnit() != "bytes" {
+		t.Fatalf("unexpected container memory byte series metadata: %+v %+v", containerReply.GetSeries()[5], containerReply.GetSeries()[6])
 	}
 	for i, q := range seenQueries {
 		if strings.Contains(q, "hami_webui_device_") {
@@ -366,7 +366,7 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 		if strings.Contains(q, "clamp_min") {
 			t.Fatalf("container query must not clamp zero memory denominator to 1: %s", q)
 		}
-		if i < 3 {
+		if i < 4 {
 			if !strings.Contains(q, `pod_uid="pod-uid-1"`) || !strings.Contains(q, `hami_webui_container_allocated_slots`) {
 				t.Fatalf("schema-2 container query[%d] missing pod_uid or allocated_slots pairing: %s", i, q)
 			}
@@ -388,7 +388,7 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(seenQueries[4], "1048576") || !strings.Contains(seenQueries[5], "1048576") {
+	if !strings.Contains(seenQueries[5], "1048576") || !strings.Contains(seenQueries[6], "1048576") {
 		t.Fatalf("container memory byte queries must scale MiB to bytes: used=%s alloc=%s", seenQueries[4], seenQueries[5])
 	}
 	if !strings.Contains(seenQueries[0], "sum(") || !strings.Contains(seenQueries[0], "hami_webui_container_compute_quota_ratio") {

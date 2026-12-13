@@ -885,6 +885,27 @@ func buildContainerTrendSpecs(namespace, pod, container, podUID string) []namedT
 		return requireCompleteBijection(base, act)
 	}
 
+	// MIG containers report per-parent-card mean DCGM profiling activity under
+	// basis="mig_instance_dcgm" (isolating legacy silent-zero basis="mig_instance"
+	// history). Weight parent cards by allocated MIG slot count so asymmetric
+	// multi-card MIG containers average across all allocated instances equally.
+	// Filter both multiplication operands to unique series per card before `*` so a
+	// transient duplicate timestamp degrades to a gap via uniqueAlloc / bijection
+	// instead of failing the entire range query with a many-to-many error.
+	migAct := pairedActivity(prom.Eq("basis", "mig_instance_dcgm"))
+	uMigAct := uniqueBy(migAct, schema2Group)
+	uAlloc := uniqueBy(allocRaw, schema2Group)
+	migWeighted := prom.Mul(uMigAct, uAlloc, prom.On(schema2Group...))
+	migBase := prom.And(
+		prom.Div(
+			prom.Mul(prom.Scalar(100), prom.Sum(migWeighted)),
+			prom.Cmp(prom.CmpGt, prom.Sum(allocRaw), prom.Scalar(0)),
+		),
+		uniqueAlloc,
+		prom.On(),
+	)
+	migInstanceActivityQuery := requireCompleteBijection(migBase, migAct)
+
 	// Denominator-weighted quota utilization across complete device set D(t):
 	// 100 * sum(activity_ratio) / sum(quota_ratio). Mixed finite + unlimited
 	// allocations fail count(pairedQuota) == allocCount and withhold the ratio.
@@ -945,6 +966,7 @@ func buildContainerTrendSpecs(namespace, pod, container, podUID string) []namedT
 	return []namedTrendSpec{
 		{metric: "compute_quota_utilization_percent", unit: "percent", query: quotaUtilQuery},
 		{metric: "compute_board_activity_percent", unit: "percent", query: meanActivityQuery(prom.Eq("basis", "board_process_sm"))},
+		{metric: "compute_instance_activity_percent", unit: "percent", query: migInstanceActivityQuery},
 		{metric: "compute_utilization_percent", unit: "percent", query: meanActivityQuery(prom.Eq("basis", "virtual_device_busy"))},
 		{metric: "memory_utilization_percent", unit: "percent", query: memQuery},
 		{metric: "memory_used_bytes", unit: "bytes", query: memUsedBytesQuery},

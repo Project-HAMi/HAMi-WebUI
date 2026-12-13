@@ -432,6 +432,13 @@ export default {
     overviewMemUsageRateDescription:
       'Total physical memory in use ÷ total physical memory. Only cards with both values are included.',
     memUsageRateDescription: 'Used physical memory divided by total physical memory.',
+    telemetryReason: {
+      targetDown: 'Reason: the monitoring scrape target is down or not ready (up = 0).',
+      sampleExpired: 'Reason: the latest telemetry sample has expired.',
+      ambiguous: 'Reason: multiple conflicting or unattributable telemetry sources were reported.',
+      invalidSample: 'Reason: the telemetry sample value is invalid or out of range.',
+      queryFailed: 'Reason: querying the monitoring backend for physical telemetry failed.',
+    },
     migMemoryMissing: 'No whole-GPU reading or usable MIG instance memory samples.',
     migInstancesUsed: 'MIG instance usage',
     migInstancesUsedHelp: 'Total memory used by the reporting GPU instances.',
@@ -833,6 +840,7 @@ export default {
       currentPerCardQuota: 'Current avg quota / card: {value}',
       computeUsage: 'Utilization',
       avgComputeUsage: 'Avg utilization',
+      migInstanceActivity: 'MIG instance utilization',
       neutralLabel: 'Utilization',
       computeQuota: 'Quota',
     },

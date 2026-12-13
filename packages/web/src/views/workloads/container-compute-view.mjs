@@ -126,10 +126,12 @@ export const buildContainerComputeView = ({
 
   const quota = get('compute_quota_utilization_percent');
   const board = get('compute_board_activity_percent');
+  const migInstance = get('compute_instance_activity_percent');
   const vdev = get('compute_utilization_percent');
 
   const cardCount = cardCountOf(detail);
   const multiCard = cardCount > 1;
+  const mig = Boolean(detail && isMigContainer(detail));
   const unlimited = Boolean(detail && isUnreservedSoftSplit(detail));
   const metaxSgpu = Boolean(detail && isMetaxSgpuContainer(detail));
   const hcu = Boolean(detail && isHcuContainer(detail));
@@ -140,7 +142,9 @@ export const buildContainerComputeView = ({
 
   // Pick one consistent perspective from actual series availability and allocation contract.
   let mode = 'neutral';
-  if (vdev.hasFinite || (!quota.hasFinite && !board.hasFinite && (metaxSgpu || hcu))) {
+  if (migInstance.hasFinite || (mig && !quota.hasFinite && !board.hasFinite && !vdev.hasFinite)) {
+    mode = 'migInstance';
+  } else if (vdev.hasFinite || (!quota.hasFinite && !board.hasFinite && (metaxSgpu || hcu))) {
     mode = 'vdev';
   } else if ((unlimited && nvidiaSoft) || (!quota.hasFinite && board.hasFinite)) {
     mode = 'board';
@@ -149,6 +153,16 @@ export const buildContainerComputeView = ({
   }
 
   const singleViewSpecs = {
+    migInstance: {
+      legendName: t('task.compute.migInstanceActivity'),
+      series: migInstance.series,
+      readouts: [{
+        key: 'mig-instance',
+        emphasis: 'primary',
+        label: t('task.compute.migInstanceActivity'),
+        value: formatPercent(migInstance.latest),
+      }],
+    },
     vdev: {
       legendName: t('task.compute.neutralLabel'),
       series: vdev.series,

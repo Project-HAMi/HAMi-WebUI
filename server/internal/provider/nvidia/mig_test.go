@@ -2,6 +2,7 @@ package nvidia
 
 import (
 	"io"
+	"reflect"
 	"testing"
 
 	"github.com/go-kratos/kratos/v2/log"
@@ -20,6 +21,8 @@ func podWith(annotations map[string]string) *corev1.Pod {
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}
 }
 
+func uint32Ptr(v uint32) *uint32 { return &v }
+
 func TestAllocationsNameAModeOnlyWhenHAMiStatesIt(t *testing.T) {
 	registered := map[string]string{"GPU-C": ModeHamiCore, "GPU-M": ModeMig}
 	reserved := podWith(map[string]string{MigAllocationsAnnotation: reservedGPUM})
@@ -33,21 +36,21 @@ func TestAllocationsNameAModeOnlyWhenHAMiStatesIt(t *testing.T) {
 		want      Device
 	}{
 		{"hami-core GPU", reserved, registered, 0, "GPU-C", Device{UUID: "GPU-C", Mode: ModeHamiCore}},
-		{"reserved MIG device", reserved, registered, 1, "GPU-M", Device{UUID: "GPU-M", Mode: ModeMig, Profile: "3g.40gb", Start: 4, Size: 4}},
+		{"reserved MIG device", reserved, registered, 1, "GPU-M", Device{UUID: "GPU-M", Mode: ModeMig, Profile: "3g.40gb", Start: 4, Size: 4, MigUUID: "MIG-1", GPUInstanceID: uint32Ptr(2), ComputeInstanceID: uint32Ptr(0)}},
 		{"MIG GPU without its reservation", reserved, registered, 0, "GPU-M", Device{UUID: "GPU-M", Reason: ReasonMigReservationMissing}},
 		{"reservation for another GPU", reserved, map[string]string{"GPU-X": ModeMig}, 1, "GPU-X", Device{UUID: "GPU-X", Reason: ReasonMigReservationMismatch}},
 		{"reservation on a hami-core GPU", podWith(map[string]string{MigAllocationsAnnotation: `[{"containerIndex":1,"deviceIndex":0,"gpuUUID":"GPU-C","profile":"1g.5gb","placement":{"start":0,"size":1}}]`}), registered, 1, "GPU-C", Device{UUID: "GPU-C", Reason: ReasonMigReservationMismatch}},
 		{"GPU recorded before HAMi v2.10", podWith(nil), registered, 0, "GPU-M[0-1]", Device{UUID: "GPU-M", Mode: ModeMig}},
 		{"unusable reservations on a hami-core GPU", broken, registered, 0, "GPU-C", Device{UUID: "GPU-C", Mode: ModeHamiCore}},
 		{"unusable reservations on a MIG GPU", broken, registered, 1, "GPU-M", Device{UUID: "GPU-M", Reason: ReasonMigReservationInvalid}},
-		{"node unread, reservation matches", reserved, nil, 1, "GPU-M", Device{UUID: "GPU-M", Mode: ModeMig, Profile: "3g.40gb", Start: 4, Size: 4}},
+		{"node unread, reservation matches", reserved, nil, 1, "GPU-M", Device{UUID: "GPU-M", Mode: ModeMig, Profile: "3g.40gb", Start: 4, Size: 4, MigUUID: "MIG-1", GPUInstanceID: uint32Ptr(2), ComputeInstanceID: uint32Ptr(0)}},
 		{"node unread, nothing stated", podWith(nil), nil, 0, "GPU-C", Device{UUID: "GPU-C", Reason: ReasonDeviceModeUnknown}},
 		{"node unread, Pod asked for hami-core", podWith(map[string]string{VGPUModeAnnotation: "hami-core"}), nil, 0, "GPU-C", Device{UUID: "GPU-C", Mode: ModeHamiCore}},
 		{"node unread, Pod asked for mps", podWith(map[string]string{VGPUModeAnnotation: "mps"}), nil, 0, "GPU-C", Device{UUID: "GPU-C", Mode: ModeHamiCore}},
 		{"GPU missing from the registration", podWith(nil), registered, 0, "GPU-Z", Device{UUID: "GPU-Z", Reason: ReasonDeviceModeUnknown}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := ReadAllocations(tt.pod, tt.modes).Device(tt.container, 0, tt.uuid); got != tt.want {
+			if got := ReadAllocations(tt.pod, tt.modes).Device(tt.container, 0, tt.uuid); !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
 		})

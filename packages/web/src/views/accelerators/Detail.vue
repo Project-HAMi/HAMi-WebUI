@@ -135,6 +135,11 @@
                       <span class="resource-card-footer-label">
                         {{ $t('dashboard.used') }}
                       </span>
+                      <metric-help
+                        v-if="computeUsageHelp"
+                        :description="computeUsageHelp"
+                        :help-label="$t('dashboard.metricHelpLabel', { metric: $t('dashboard.computeUsageRate') })"
+                      />
                     </div>
                     <div class="resource-card-footer-value">
                       <span class="resource-card-footer-reading">
@@ -209,6 +214,7 @@
                         {{ migInstanceMemory ? $t('dashboard.migInstancesUsed') : $t('dashboard.used') }}
                       </span>
                       <metric-help
+                        multiline
                         :description="memoryUsageHelp"
                         :help-label="$t('dashboard.metricHelpLabel', { metric: $t(migInstanceMemory ? 'dashboard.migInstancesUsed' : 'dashboard.memUsageRate') })"
                       />
@@ -684,13 +690,31 @@ const migInstanceMemory = computed(() => {
   };
 });
 
+const telemetryFailureText = (reason) => {
+  const key = {
+    target_down: 'dashboard.telemetryReason.targetDown',
+    sample_expired: 'dashboard.telemetryReason.sampleExpired',
+    ambiguous_source_or_identity: 'dashboard.telemetryReason.ambiguous',
+    invalid_sample: 'dashboard.telemetryReason.invalidSample',
+    query_failed: 'dashboard.telemetryReason.queryFailed',
+  }[reason];
+  return key ? t(key) : '';
+};
+
+const computeUsageHelp = computed(() => {
+  if (!isDetailReady.value || computeUsageRatioRaw.value !== undefined) return '';
+  return telemetryFailureText(detail.value?.utilizationReason);
+});
+
 const memoryUsageHelp = computed(() => {
   if (!migInstanceMemory.value) {
-    return t(
+    const base = t(
       isDetailReady.value && detail.value?.mode === 'mig' && !wholeMemoryUsage.value
         ? 'dashboard.migMemoryMissing'
         : 'dashboard.memUsageRateDescription',
     );
+    const reasonText = wholeMemoryUsage.value ? '' : telemetryFailureText(detail.value?.memoryUsageReason);
+    return reasonText ? `${base}\n${reasonText}` : base;
   }
   const { totalGiB, percent } = migInstanceMemory.value;
   return percent === undefined ? t('dashboard.migInstancesUsedHelp')

@@ -430,6 +430,13 @@ export default {
     overviewMemUsageRateDescription:
       '已用物理显存 ÷ 物理显存总量。只统计两项数据都可用的卡。',
     memUsageRateDescription: '已用物理显存 ÷ 物理显存总量。',
+    telemetryReason: {
+      targetDown: '原因：对应监控采集目标离线或未就绪（up = 0）。',
+      sampleExpired: '原因：最近采集样本已过期，暂不展示陈旧读数。',
+      ambiguous: '原因：存在多个冲突或无法唯一归因的遥测来源。',
+      invalidSample: '原因：上报遥测样本数值异常或超出有效范围。',
+      queryFailed: '原因：向监控数据源查询物理遥测失败。',
+    },
     migMemoryMissing: '暂无整卡读数，也没有可汇总的 MIG 实例显存读数。',
     migInstancesUsed: 'MIG 实例已用',
     migInstancesUsedHelp: '已上报的 GPU 实例合计使用的显存。',
@@ -828,6 +835,7 @@ export default {
       currentPerCardQuota: '当前每卡平均配额 {value}',
       computeUsage: '利用率',
       avgComputeUsage: '均值利用率',
+      migInstanceActivity: 'MIG 实例利用率',
       neutralLabel: '利用率',
       computeQuota: '配额',
     },

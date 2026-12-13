@@ -472,6 +472,32 @@ func TestMIGWorkloadsExcludeRoundedCoresAndPreserveSoftClusterCapacity(t *testin
 	if unreachGPU.NodeSchedulable == nil || *unreachGPU.NodeSchedulable {
 		t.Fatalf("unreachable GetGPU.NodeSchedulable = %v, want false", unreachGPU.NodeSchedulable)
 	}
+
+	// CardService surfaces actionable telemetry failure reasons when physical metrics are unavailable.
+	failedObs := cardObsReader{
+		softDev.Identity: {
+			UtilizationRatio: resourceview.Quantity{State: &obsv1.FieldState{State: resourceview.Unknown, Reason: "target_down"}},
+			MemoryUsedBytes:  resourceview.Quantity{State: &obsv1.FieldState{State: resourceview.Conflict, Reason: "ambiguous_source_or_identity"}},
+		},
+		migDev.Identity: {
+			UtilizationRatio: resourceview.Quantity{State: &obsv1.FieldState{State: resourceview.Unknown, Reason: "sample_missing"}},
+		},
+	}
+	reasonSvc := NewCardService(nodeUC, podUC, resourceview.WithObservations(cardTestSnapshotSource{snap: snap}, failedObs))
+	softGPU, err := reasonSvc.GetGPU(context.Background(), &pb.GetGpuReq{Uid: "GPU-SOFT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if softGPU.GetUtilizationReason() != "target_down" || softGPU.GetMemoryUsageReason() != "ambiguous_source_or_identity" {
+		t.Fatalf("failure reasons = (%q, %q), want (target_down, ambiguous_source_or_identity)", softGPU.GetUtilizationReason(), softGPU.GetMemoryUsageReason())
+	}
+	migGPU, err := reasonSvc.GetGPU(context.Background(), &pb.GetGpuReq{Uid: "GPU-MIG"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migGPU.UtilizationReason != nil || migGPU.MemoryUsageReason != nil {
+		t.Fatalf("sample_missing must keep reason omitted, got (%v, %v)", migGPU.UtilizationReason, migGPU.MemoryUsageReason)
+	}
 }
 
 func TestVerifiedMigComputeSlicesFlowAcrossOverviewNodeCardAndOverlapGuard(t *testing.T) {

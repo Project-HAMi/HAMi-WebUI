@@ -15,6 +15,7 @@ import (
 
 const (
 	computeBasisBoardProcessSM    = "board_process_sm"
+	computeBasisMigInstanceDCGM   = "mig_instance_dcgm"
 	computeBasisVirtualDeviceBusy = "virtual_device_busy"
 )
 

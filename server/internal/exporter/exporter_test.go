@@ -18,6 +18,7 @@ import (
 	viewv1 "vgpu/api/observability/v1"
 	"vgpu/internal/biz"
 	"vgpu/internal/data/prom"
+	"vgpu/internal/provider"
 	"vgpu/internal/provider/metax"
 	"vgpu/internal/resourceview"
 
@@ -1563,6 +1564,60 @@ func TestSumMigInstanceMemoryAndDeviceSupplementalObservations(t *testing.T) {
 		t.Fatal("expected mismatched floored MIG MiB vs bytes to be rejected")
 	}
 
+	// DCGM 4.8+ emits MIG FB metrics with GPU_CI_ID set (and no GI-only row).
+	ci48Rows := model.Vector{
+		sample("1", "USED", 10533, map[string]string{"GPU_CI_ID": "0"}),
+		sample("1", "FREE", 9562, map[string]string{"GPU_CI_ID": "0"}),
+		sample("11", "USED", 2681, map[string]string{"GPU_CI_ID": "0"}),
+		sample("11", "FREE", 2183, map[string]string{"GPU_CI_ID": "0"}),
+	}
+	wantCI48Used := int64(10533+2681) * 1024 * 1024
+	wantCI48Total := wantCI48Used + int64(9562+2183)*1024*1024
+	if u, tot, ok := sumMigInstanceMemory(ci48Rows, uuid); !ok || tot == nil || u != wantCI48Used || *tot != wantCI48Total {
+		t.Fatalf("DCGM 4.8 CI-labelled MIG = (%d, %v, %v), want (%d, %d, true)", u, tot, ok, wantCI48Used, wantCI48Total)
+	}
+	// DCGM 4.10+ emits *_BYTES with GPU_CI_ID="0"; multiple CIs in the same GI share
+	// framebuffer memory and deduplicate when equal, or withhold when conflicting.
+	const (
+		ci1UsedBytes  int64 = 11044782080
+		ci1FreeBytes  int64 = 10027401216
+		ci11UsedBytes int64 = 2811232256
+		ci11FreeBytes int64 = 2289041408
+	)
+	ci410Rows := model.Vector{
+		sample("1", "USED_BYTES", float64(ci1UsedBytes), map[string]string{"GPU_CI_ID": "0"}),
+		sample("1", "USED_BYTES", float64(ci1UsedBytes), map[string]string{"GPU_CI_ID": "1"}),
+		sample("1", "FREE_BYTES", float64(ci1FreeBytes), map[string]string{"GPU_CI_ID": "0"}),
+		sample("1", "FREE_BYTES", float64(ci1FreeBytes), map[string]string{"GPU_CI_ID": "1"}),
+		sample("11", "USED_BYTES", float64(ci11UsedBytes), map[string]string{"GPU_CI_ID": "0"}),
+		sample("11", "FREE_BYTES", float64(ci11FreeBytes), map[string]string{"GPU_CI_ID": "0"}),
+	}
+	wantCI410Used := ci1UsedBytes + ci11UsedBytes
+	wantCI410Total := wantCI410Used + ci1FreeBytes + ci11FreeBytes
+	if u, tot, ok := sumMigInstanceMemory(ci410Rows, uuid); !ok || tot == nil || u != wantCI410Used || *tot != wantCI410Total {
+		t.Fatalf("DCGM 4.10 CI-labelled MIG = (%d, %v, %v), want (%d, %d, true)", u, tot, ok, wantCI410Used, wantCI410Total)
+	}
+	if _, _, ok := sumMigInstanceMemory(append(ci410Rows, sample("1", "USED_BYTES", float64(ci1UsedBytes+4096), map[string]string{"GPU_CI_ID": "2"})), uuid); ok {
+		t.Fatal("expected conflicting CI-level MIG readings to be rejected")
+	}
+	// When GI-level rows exist for a GI, conflicting CI-level rows are ignored.
+	mixedGICI := model.Vector{
+		sample("1", "USED_BYTES", float64(ci1UsedBytes)),
+		sample("1", "FREE_BYTES", float64(ci1FreeBytes)),
+		sample("1", "USED_BYTES", float64(ci1UsedBytes+4096), map[string]string{"GPU_CI_ID": "0"}),
+		sample("1", "USED_BYTES", float64(ci1UsedBytes+8192), map[string]string{"GPU_CI_ID": "1"}),
+	}
+	if u, tot, ok := sumMigInstanceMemory(mixedGICI, uuid); !ok || tot == nil || u != ci1UsedBytes || *tot != ci1UsedBytes+ci1FreeBytes {
+		t.Fatalf("GI-preferred over CI = (%d, %v, %v), want (%d, %d, true)", u, tot, ok, ci1UsedBytes, ci1UsedBytes+ci1FreeBytes)
+	}
+	// Process-attributed CI-only rows still withhold cleanly.
+	if _, _, ok := sumMigInstanceMemory(model.Vector{
+		sample("1", "USED_BYTES", float64(ci1UsedBytes), map[string]string{"GPU_CI_ID": "0", "pod_uid": "workload-uid"}),
+		sample("1", "FREE_BYTES", float64(ci1FreeBytes), map[string]string{"GPU_CI_ID": "0", "pod_uid": "workload-uid"}),
+	}, uuid); ok {
+		t.Fatal("expected process-only CI-level MIG rows to be rejected")
+	}
+
 	now := time.Unix(1760000000, 0).UTC()
 	migUUID := "GPU-mig-1"
 	migIdentity := resourceview.DeviceIdentity{
@@ -1837,35 +1892,152 @@ func TestGenerateContainerMetricsRetainsUnregisteredAllocatedSlots(t *testing.T)
 	assertTrackedGaugeValue(t, generator, HamiContainerVgpuAllocated, []string{"node-1", biz.NvidiaGPUDevice, "NVIDIA", "GPU-B", "train", "worker", "research", "worker:pod-uid"}, 1)
 }
 
-func TestGenerateContainerMetricsSkipsParentFallbackForMIGContainers(t *testing.T) {
+func TestGenerateContainerMetricsQueriesDynamicMIGRuntimeUUIDs(t *testing.T) {
 	logger := log.NewStdLogger(io.Discard)
 	gpuM := &biz.DeviceInfo{
 		Id: "GPU-M", AliasId: "GPU-M", Type: "NVIDIA-A100", Provider: biz.NvidiaGPUDevice,
 		NodeName: "node-1", NodeUid: "uid-1", Mode: "mig", Devmem: 40960, Devcore: 100, Count: 7,
 	}
 
-	querier := &fakeInstantQuerier{}
-	generator := &MetricsGenerator{
-		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{gpuM}}, logger),
-		podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
-			Name: "worker", PodName: "mig-pod", PodUID: "mig-uid", Namespace: "ml",
-			NodeName: "node-1", NodeUID: "uid-1",
-			ContainerDevices: biz.ContainerDevices{
-				{UUID: "GPU-M", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Shape: biz.SplitShapeMig, Template: "1g.5gb", MigPlacement: biz.MigPlacement{Start: 0, Size: 1}, Usedmem: 5120},
-			},
-		}}}, logger),
-		promQuerier: querier,
-		log:         log.NewHelper(logger),
-	}
-	t.Cleanup(func() { deleteTrackedTestCells(generator) })
+	t.Run("runtime MIG UUIDs query memory per instance and read compute activity from DCGM profiling", func(t *testing.T) {
+		now := time.Unix(1_760_000_000, 0).UTC()
+		startedAt := now.Add(-2 * time.Minute)
+		sampledAt := now.Add(-15 * time.Second)
+		gi1, gi2, ci0 := uint32(11), uint32(12), uint32(0)
 
-	if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
-		t.Fatalf("GenerateContainerMetrics() error = %v", err)
-	}
-	if len(querier.queries) != 0 {
-		t.Fatalf("MIG container must not query parent GPU telemetry, got %v", querier.queries)
-	}
-	canon := containerCanonicalDeviceID(biz.NvidiaGPUDevice, "node-1", "GPU-M")
-	quotaLabels := []string{"uid-1", biz.NvidiaGPUDevice, canon, "mig-uid", "worker", "node-1", "ml", "mig-pod"}
-	assertGaugeTracked(t, generator, HamiWebUIContainerComputeQuotaRatio, quotaLabels, false)
+		var seen []string
+		querier := &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
+			q := req.GetQuery()
+			seen = append(seen, q)
+			switch {
+			case strings.Contains(q, "hami_container_device_utilization_ratio"):
+				t.Fatalf("MIG container must never query hami_container_device_utilization_ratio: %s", q)
+				return nil, nil
+			case strings.Contains(q, `device_uuid="MIG-1"`) && strings.Contains(q, "hami_vgpu_memory_used_bytes"):
+				return instantValue(1024 * 1024 * 1024), nil
+			case strings.Contains(q, `device_uuid="MIG-2"`) && strings.Contains(q, "hami_vgpu_memory_used_bytes"):
+				return instantValue(2048 * 1024 * 1024), nil
+			default:
+				return nil, nil
+			}
+		}}
+		devID := resourceview.DeviceIdentity{Provider: biz.NvidiaGPUDevice, Node: "node-1", NodeUID: "uid-1", DeviceID: "GPU-M"}
+		generator := &MetricsGenerator{
+			nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{gpuM}}, logger),
+			podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
+				Name: "worker", UUID: "containerd://mig-worker-1", PodName: "mig-pod", PodUID: "mig-uid", Namespace: "ml",
+				NodeName: "node-1", NodeUID: "uid-1", StartedAt: startedAt,
+				ContainerDevices: biz.ContainerDevices{
+					{UUID: "GPU-M", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Shape: biz.SplitShapeMig, Template: "1g.5gb", MigPlacement: biz.MigPlacement{Start: 0, Size: 1}, MigUUID: "MIG-1", MigGPUInstanceID: &gi1, MigComputeInstanceID: &ci0, Usedmem: 5120},
+					{UUID: "GPU-M", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Shape: biz.SplitShapeMig, Template: "1g.5gb", MigPlacement: biz.MigPlacement{Start: 1, Size: 1}, MigUUID: "MIG-2", MigGPUInstanceID: &gi2, MigComputeInstanceID: &ci0, Usedmem: 5120},
+				},
+			}}}, logger),
+			promQuerier: querier,
+			now:         func() time.Time { return now },
+			instanceProfiling: map[resourceview.DeviceIdentity]provider.DeviceInstanceProfiling{
+				devID: {
+					Instances: map[provider.InstanceActivityKey]provider.InstanceActivitySample{
+						{InstanceID: 11, ComputeID: 0, HasComputeID: true}: {Value: 0.60, SampleAt: sampledAt, Profile: "1g.5gb", InstanceID: 11, ComputeID: 0, HasComputeID: true},
+						{InstanceID: 12, ComputeID: 0, HasComputeID: true}: {Value: 0.80, SampleAt: sampledAt, Profile: "1g.5gb", InstanceID: 12, ComputeID: 0, HasComputeID: true},
+					},
+					InstanceHasComputeID: map[uint32]bool{11: true, 12: true},
+				},
+			},
+			log: log.NewHelper(logger),
+		}
+		t.Cleanup(func() { deleteTrackedTestCells(generator) })
+
+		if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
+			t.Fatalf("GenerateContainerMetrics() error = %v", err)
+		}
+		for _, q := range seen {
+			if strings.Contains(q, `device_uuid="GPU-M"`) {
+				t.Fatalf("dynamic MIG query must use runtime MIG UUID, not parent GPU UUID: %s", q)
+			}
+		}
+		canon := containerCanonicalDeviceID(biz.NvidiaGPUDevice, "node-1", "GPU-M")
+		actLabels := []string{"uid-1", biz.NvidiaGPUDevice, canon, "mig-uid", "worker", computeBasisMigInstanceDCGM, "node-1", "ml", "mig-pod"}
+		quotaLabels := []string{"uid-1", biz.NvidiaGPUDevice, canon, "mig-uid", "worker", "node-1", "ml", "mig-pod"}
+		memLabels := []string{"node-1", biz.NvidiaGPUDevice, "NVIDIA-A100", "GPU-M", "mig-pod", "worker", "ml"}
+		assertTrackedGaugeValue(t, generator, HamiWebUIContainerComputeActivityRatio, actLabels, 0.70)
+		assertGaugeTracked(t, generator, HamiWebUIContainerComputeQuotaRatio, quotaLabels, false)
+		assertTrackedGaugeValue(t, generator, HamiContainerMemoryUsed, memLabels, 3072)
+	})
+
+	t.Run("pending dynamic MIG reservation without runtime MIG UUID omits telemetry", func(t *testing.T) {
+		querier := &fakeInstantQuerier{}
+		generator := &MetricsGenerator{
+			nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{gpuM}}, logger),
+			podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
+				Name: "worker", PodName: "mig-pending", PodUID: "mig-uid-2", Namespace: "ml",
+				NodeName: "node-1", NodeUID: "uid-1",
+				ContainerDevices: biz.ContainerDevices{
+					{UUID: "GPU-M", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Shape: biz.SplitShapeMig, MigPlacement: biz.MigPlacement{Start: 0, Size: 2}, Usedmem: 10240},
+				},
+			}}}, logger),
+			promQuerier: querier,
+			log:         log.NewHelper(logger),
+		}
+		t.Cleanup(func() { deleteTrackedTestCells(generator) })
+
+		if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
+			t.Fatalf("GenerateContainerMetrics() error = %v", err)
+		}
+		if len(querier.queries) != 0 {
+			t.Fatalf("dynamic MIG without runtime MigUUID must not fall back to parent GPU query, got %v", querier.queries)
+		}
+	})
+
+	t.Run("missing MIG reservation on MIG GPU omits telemetry without parent fallback", func(t *testing.T) {
+		querier := &fakeInstantQuerier{}
+		generator := &MetricsGenerator{
+			nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{gpuM}}, logger),
+			podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
+				Name: "worker", PodName: "mig-missing-res", PodUID: "mig-uid-3", Namespace: "ml",
+				NodeName: "node-1", NodeUID: "uid-1",
+				ContainerDevices: biz.ContainerDevices{
+					{UUID: "GPU-M", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Shape: biz.SplitShapeUnknown, ShapeReason: "mig_reservation_missing", Usedmem: 10240},
+				},
+			}}}, logger),
+			promQuerier: querier,
+			log:         log.NewHelper(logger),
+		}
+		t.Cleanup(func() { deleteTrackedTestCells(generator) })
+
+		if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
+			t.Fatalf("GenerateContainerMetrics() error = %v", err)
+		}
+		if len(querier.queries) != 0 {
+			t.Fatalf("missing MIG reservation must not query parent GPU UUID, got %v", querier.queries)
+		}
+	})
+
+	t.Run("duplicate runtime MIG UUID across two parent GPUs in one container omits telemetry on both", func(t *testing.T) {
+		gpuN := &biz.DeviceInfo{
+			Id: "GPU-N", AliasId: "GPU-N", Type: "NVIDIA-A100", Provider: biz.NvidiaGPUDevice,
+			NodeName: "node-1", NodeUid: "uid-1", Mode: "mig", Devmem: 40960, Devcore: 100, Count: 7,
+		}
+		querier := &fakeInstantQuerier{}
+		generator := &MetricsGenerator{
+			nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{gpuM, gpuN}}, logger),
+			podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
+				Name: "worker", PodName: "mig-dup", PodUID: "mig-uid-4", Namespace: "ml",
+				NodeName: "node-1", NodeUID: "uid-1",
+				ContainerDevices: biz.ContainerDevices{
+					{UUID: "GPU-M", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Shape: biz.SplitShapeMig, MigPlacement: biz.MigPlacement{Start: 0, Size: 2}, MigUUID: "MIG-1", Usedmem: 10240},
+					{UUID: "GPU-N", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Shape: biz.SplitShapeMig, MigPlacement: biz.MigPlacement{Start: 0, Size: 2}, MigUUID: "MIG-1", Usedmem: 10240},
+				},
+			}}}, logger),
+			promQuerier: querier,
+			log:         log.NewHelper(logger),
+		}
+		t.Cleanup(func() { deleteTrackedTestCells(generator) })
+
+		if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
+			t.Fatalf("GenerateContainerMetrics() error = %v", err)
+		}
+		if len(querier.queries) != 0 {
+			t.Fatalf("duplicate runtime MIG UUID across parents must not emit telemetry on either parent, got %v", querier.queries)
+		}
+	})
 }

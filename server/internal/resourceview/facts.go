@@ -41,7 +41,8 @@ type Device struct {
 	RequireVerifiedRawBinding                bool
 	SlotsCapacity                            Quantity
 	ComputeCapacityShare                     Quantity
-	ComputeSlicesTotal                       int32 // verified discrete compute slice count (e.g. MIG D=7/4), 0 when absent/unverified
+	ComputeSlicesTotal                       int32            // verified discrete compute slice count (e.g. MIG D=7/4), 0 when absent/unverified
+	ComputeProfileSlices                     map[string]int32 // verified normalized profile -> compute slice count
 	MemoryCapacityBytes, MemoryPhysicalBytes Quantity
 	// Telemetry is separate from registration capacity. Missing never becomes 0.
 	MemoryUsedBytes, UtilizationRatio       Quantity

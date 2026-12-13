@@ -58,8 +58,8 @@ func TestTelemetryServiceGetTrendsValidatesHistoricalDeviceSetPerTimestamp(t *te
 	if err != nil {
 		t.Fatalf("GetTrends(container) error = %v", err)
 	}
-	if len(reply.GetSeries()) != 6 || len(querier.queries) != 6 {
-		t.Fatalf("container trend series/queries = (%d, %d), want (6, 6)", len(reply.GetSeries()), len(querier.queries))
+	if len(reply.GetSeries()) != 7 || len(querier.queries) != 7 {
+		t.Fatalf("container trend series/queries = (%d, %d), want (7, 7)", len(reply.GetSeries()), len(querier.queries))
 	}
 	if !strings.Contains(querier.queries[0], "hami_webui_container_compute_quota_ratio") ||
 		!strings.Contains(querier.queries[0], "hami_webui_container_compute_activity_ratio") {
