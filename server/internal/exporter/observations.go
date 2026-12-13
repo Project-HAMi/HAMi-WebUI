@@ -145,20 +145,7 @@ func observationQuantity(reading provider.TelemetryReading, scale float64, unit,
 				return stale
 			}
 		}
-		result := unknownObservation(unit, source, "sample_missing")
-		switch {
-		case errors.Is(reading.Err, errTelemetryQuery):
-			result.State.Reason = "query_failed"
-		case errors.Is(reading.Err, provider.ErrTelemetryTargetDown):
-			result.State.Reason = "target_down"
-		case errors.Is(reading.Err, provider.ErrTelemetryStale):
-			result.State.Reason = "sample_expired"
-		case errors.Is(reading.Err, provider.ErrTelemetryInvalid):
-			result.State.Reason = "invalid_sample"
-		case errors.Is(reading.Err, provider.ErrTelemetryAmbiguous):
-			result.State.State, result.State.Reason = resourceview.Conflict, "ambiguous_source_or_identity"
-		}
-		return result
+		return resourceview.Quantity{Unit: unit, State: fieldStateForError(reading.Err, source)}
 	}
 
 	value := reading.Selection.Value * scale

@@ -96,8 +96,8 @@ func TestEveryExporterQueryEnforcesExternalLabelMatchersOnAllLeaves(t *testing.T
 		biz.MetaxGPUDevice,
 		metax.MetaxSGPUDevice,
 	} {
-		_, _ = gen.taskCoreUsed(ctx, p, "ml", "trainer-0", "worker", "pod-uid-1", "dev-0", "node-1")
-		_, _ = gen.taskMemoryUsed(ctx, p, "ml", "trainer-0", "worker", "pod-uid-1", "dev-0", "node-1")
+		_, _ = gen.taskCoreUsed(ctx, p, "ml", "trainer-0", "worker", "dev-0", "node-1", time.Time{}, time.Time{})
+		_, _ = gen.taskMemoryUsed(ctx, p, "ml", "trainer-0", "worker", "pod-uid-1", "dev-0", "node-1", time.Time{}, time.Time{})
 	}
 	for _, p := range []string{biz.CambriconGPUDevice, biz.AscendGPUDevice, biz.HygonGPUDevice, biz.HygonHCUDevice, biz.MetaxGPUDevice} {
 		_, _ = gen.gpuTemperature(ctx, "node-1", p, "dev-0")
@@ -112,7 +112,6 @@ func TestEveryExporterQueryEnforcesExternalLabelMatchersOnAllLeaves(t *testing.T
 		"DCGM_FI_DEV_FB_(USED|FREE)(_BYTES)?",
 		prom.Eq("UUID", "GPU-mig-0"),
 		prom.Neq("GPU_I_ID", ""),
-		prom.Eq("GPU_CI_ID", ""),
 	).Render(scope)
 	if err != nil {
 		t.Fatal(err)
@@ -120,14 +119,12 @@ func TestEveryExporterQueryEnforcesExternalLabelMatchersOnAllLeaves(t *testing.T
 	promtest.AssertEveryLeafScoped(t, "mig-families", migRendered, 1, wantMatchers...)
 
 	// Inspect every recorded query from fakeInstantQuerier.
-	if len(querier.queries) < 35 {
-		t.Fatalf("expected >= 35 recorded exporter queries, got %d", len(querier.queries))
+	if len(querier.queries) < 28 {
+		t.Fatalf("expected >= 28 recorded exporter queries, got %d", len(querier.queries))
 	}
 	for i, q := range querier.queries {
 		minSel := 1
 		switch {
-		case strings.Contains(q, "group_right"):
-			minSel = 2 // both mlu_utilization and mlu_container
 		case strings.Contains(q, "mx_gpu_state"):
 			minSel = 2 // both mx_sgpu_* and mx_gpu_state
 		case strings.Contains(q, "vhcu_"):
@@ -256,8 +253,11 @@ func TestDualClusterReplayIsolatesIdenticalNodePodAndTargetLabels(t *testing.T) 
 		t.Fatalf("cluster-a device utilization = (%v, %v), want (0.25, true)", got, ok)
 	}
 	containerLabels := []string{"worker-1", biz.NvidiaGPUDevice, "L4", "GPU-shared-0", "trainer-0", "worker", "ml"}
-	if got := testutil.ToFloat64(HamiContainerCoreUtil.WithLabelValues(containerLabels...)); got != 30 {
-		t.Fatalf("cluster-a container util = %v, want 30 (isolated from cluster-b 90)", got)
+	if got := testutil.ToFloat64(HamiContainerCoreUsed.WithLabelValues(containerLabels...)); got != 30 {
+		t.Fatalf("cluster-a container core used = %v, want 30 (isolated from cluster-b 90)", got)
+	}
+	if got := testutil.ToFloat64(HamiContainerCoreUtil.WithLabelValues(containerLabels...)); got != 60 {
+		t.Fatalf("cluster-a container quota util = %v, want 60 (30 / 50 quota, isolated from cluster-b 90)", got)
 	}
 
 	mu.Lock()

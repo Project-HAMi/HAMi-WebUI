@@ -166,14 +166,12 @@ func TestExprRenderInjectsScopeIntoEveryLeaf(t *testing.T) {
 		ratio := Mul(Scalar(100), Avg(uniq))
 		gated := And(ratio, Cmp(CmpGt, Count(Series("up")), Scalar(0)), On())
 		withFallback := Or(Count(Series("up")), Vector(0))
-		mluJoin := Avg(Mul(Series("mlu_utilization"), Series("mlu_container", Eq("pod", "p1")), OnGroupRight([]string{"uuid"})))
 		divExpr := Div(Sum(m), Max(m, "node"))
 		ignExpr := And(m, Series("hami_webui_device_info", Eq("configured", "true")), Ignoring("configured", "mode"))
 
 		for name, e := range map[string]Expr{
 			"gated":        gated,
 			"withFallback": withFallback,
-			"mluJoin":      mluJoin,
 			"divExpr":      divExpr,
 			"ignExpr":      ignExpr,
 		} {
@@ -189,13 +187,9 @@ func TestExprRenderInjectsScopeIntoEveryLeaf(t *testing.T) {
 		if !strings.Contains(gotGated, "and on ()") {
 			t.Fatalf("expected explicit empty on () in %s", gotGated)
 		}
-		gotMluJoin, _ := mluJoin.Render(scope)
-		if !strings.Contains(gotMluJoin, "on (uuid) group_right () (mlu_container{") {
-			t.Fatalf("expected explicit empty group_right () before right operand in %s", gotMluJoin)
-		}
-		gotMluJoinExtra, err := Mul(Series("mlu_utilization"), Series("mlu_container"), OnGroupRight([]string{"uuid"}, "pod")).Render(scope)
-		if err != nil || !strings.Contains(gotMluJoinExtra, "on (uuid) group_right (pod) (mlu_container{") {
-			t.Fatalf("expected group_right (pod) in %s (err=%v)", gotMluJoinExtra, err)
+		gotIgn, _ := ignExpr.Render(scope)
+		if !strings.Contains(gotIgn, "and ignoring (configured, mode)") {
+			t.Fatalf("expected ignoring (configured, mode) in %s", gotIgn)
 		}
 	})
 

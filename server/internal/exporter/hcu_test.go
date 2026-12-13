@@ -122,7 +122,6 @@ func TestHCUContainerTelemetryJoinsRegisteredSerialAndKeepsMissingUsageAbsent(t 
 			assertTrackedGaugeValue(t, generator, HamiContainerVcoreAllocated, allocationLabels, tt.wantCores)
 			assertTrackedGaugeValue(t, generator, HamiContainerVmemoryAllocated, allocationLabels, float64(tt.memoryMiB))
 			for gauge, want := range map[*prometheus.GaugeVec]float64{
-				HamiContainerCoreUsed:   float64(tt.busy) * tt.wantCores / 100,
 				HamiContainerCoreUtil:   float64(tt.busy),
 				HamiContainerMemoryUsed: float64(tt.used) / 1024 / 1024,
 				HamiContainerMemoryUtil: tt.wantMemoryUtil,
@@ -132,12 +131,18 @@ func TestHCUContainerTelemetryJoinsRegisteredSerialAndKeepsMissingUsageAbsent(t 
 					assertTrackedGaugeValue(t, generator, gauge, labels, want)
 				}
 			}
-			if tt.wantCores > 0 {
-				if len(querier.queries) != 2 || querier.queries[0] != computeQuery || querier.queries[1] != memoryQuery {
-					t.Fatalf("queries must use only exporter workload identities, without physical-card fallback queries: %v", querier.queries)
-				}
-			} else if len(querier.queries) != 1 || querier.queries[0] != memoryQuery {
-				t.Fatalf("zero-core queries must use only exporter workload memory identity: %v", querier.queries)
+			// HCU virtual-device busy percent must never fabricate physical-card share in core_used.
+			assertGaugeTracked(t, generator, HamiContainerCoreUsed, labels, false)
+			canonicalID := containerCanonicalDeviceID("HCU", node.Name, device.ID)
+			actLabels := []string{"", "HCU", canonicalID, string(pod.UID), "worker", computeBasisVirtualDeviceBusy, node.Name, pod.Namespace, pod.Name}
+			assertGaugeTracked(t, generator, HamiWebUIContainerComputeActivityRatio, actLabels, tt.present)
+			if tt.present {
+				assertTrackedGaugeValue(t, generator, HamiWebUIContainerComputeActivityRatio, actLabels, float64(tt.busy)/100)
+			}
+			quotaLabels := []string{"", "HCU", canonicalID, string(pod.UID), "worker", node.Name, pod.Namespace, pod.Name}
+			assertGaugeTracked(t, generator, HamiWebUIContainerComputeQuotaRatio, quotaLabels, false)
+			if len(querier.queries) != 2 || querier.queries[0] != computeQuery || querier.queries[1] != memoryQuery {
+				t.Fatalf("queries must use only exporter workload identities, without physical-card fallback queries: %v", querier.queries)
 			}
 		})
 	}

@@ -107,21 +107,19 @@ func NewHistoricalObservationReaderWithQuerier(querier RangeQuerier) *Historical
 }
 
 type parsedTrendsQuery struct {
-	scope               string
-	entityScope         string
-	node                string
-	nodeUID             string
-	deviceID            string
-	namespace           string
-	pod                 string
-	container           string
-	podUID              string
-	expectedDeviceCount int
-	expectedVgpuCount   int
-	start               time.Time
-	end                 time.Time
-	step                time.Duration
-	specs               []namedTrendSpec
+	scope       string
+	entityScope string
+	node        string
+	nodeUID     string
+	deviceID    string
+	namespace   string
+	pod         string
+	container   string
+	podUID      string
+	start       time.Time
+	end         time.Time
+	step        time.Duration
+	specs       []namedTrendSpec
 }
 
 type namedTrendSpec struct {
@@ -154,35 +152,12 @@ func (r *HistoricalObservationReader) effectiveTTL() time.Duration {
 // Trends validates req and returns named historical trend series aligned onto a
 // uniform time grid. Missing samples remain nil (omitted), never coerced to zero.
 func (r *HistoricalObservationReader) Trends(ctx context.Context, req *obsv1.TrendsRequest) (*obsv1.TrendsReply, error) {
-	return r.trends(ctx, req, 0, 0)
-}
-
-// TrendsWithExpectedAllocation behaves like Trends while requiring container
-// scope queries to match the expected unique device count and vGPU slot sum.
-func (r *HistoricalObservationReader) TrendsWithExpectedAllocation(
-	ctx context.Context,
-	req *obsv1.TrendsRequest,
-	expectedDeviceCount, expectedVgpuCount int,
-) (*obsv1.TrendsReply, error) {
-	return r.trends(ctx, req, expectedDeviceCount, expectedVgpuCount)
-}
-
-func (r *HistoricalObservationReader) trends(
-	ctx context.Context,
-	req *obsv1.TrendsRequest,
-	expectedDeviceCount, expectedVgpuCount int,
-) (*obsv1.TrendsReply, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	parsed, err := parseTrendsQuery(req, r.clockNow())
 	if err != nil {
 		return nil, err
-	}
-	if parsed.scope == "container" && expectedDeviceCount > 0 && expectedVgpuCount >= expectedDeviceCount {
-		parsed.expectedDeviceCount = expectedDeviceCount
-		parsed.expectedVgpuCount = expectedVgpuCount
-		parsed.specs = buildTrendSpecs(parsed)
 	}
 	if r == nil || r.querier == nil {
 		return r.unavailableReply(parsed, "prom_unavailable"), nil
@@ -500,8 +475,6 @@ func (q parsedTrendsQuery) cacheKey() string {
 		q.pod,
 		q.container,
 		q.podUID,
-		strconv.Itoa(q.expectedDeviceCount),
-		strconv.Itoa(q.expectedVgpuCount),
 		strconv.FormatInt(q.start.Unix(), 10),
 		strconv.FormatInt(q.end.Unix(), 10),
 		strconv.FormatInt(int64(q.step/time.Second), 10),
@@ -705,7 +678,7 @@ func selectAutoStep(window time.Duration) time.Duration {
 
 func buildTrendSpecs(q parsedTrendsQuery) []namedTrendSpec {
 	if q.scope == "container" {
-		return buildContainerTrendSpecs(q.namespace, q.pod, q.container, q.podUID, q.expectedDeviceCount, q.expectedVgpuCount)
+		return buildContainerTrendSpecs(q.namespace, q.pod, q.container, q.podUID)
 	}
 	var extraMatchers []prom.Matcher
 	switch q.scope {
@@ -874,97 +847,107 @@ func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
 	}
 }
 
-func buildContainerTrendSpecs(namespace, pod, container, podUID string, expectedDeviceCount, expectedVgpuCount int) []namedTrendSpec {
-	groupLabels := []string{"node", "provider", "device_uuid"}
+func buildContainerTrendSpecs(namespace, pod, container, podUID string) []namedTrendSpec {
+	schema2Group := []string{"node_uid", "provider", "device_id"}
+	schema2Matchers := []prom.Matcher{
+		prom.Eq("pod_uid", podUID),
+		prom.Eq("container_name", container),
+		prom.Eq("namespace_name", namespace),
+		prom.Eq("pod_name", pod),
+	}
 
+	// Verify per-timestamp device-set completeness against the container's
+	// historical allocated device set D(t) instead of today's live allocation.
+	// Mixed-basis containers (for example MIG plus soft-sliced cards, or a
+	// vendor without container compute telemetry) intentionally withhold a
+	// single container-wide compute ratio instead of silently dropping cards.
+	// By the pigeonhole principle, once count(allocRaw) == allocCount and a
+	// paired series satisfies both count(paired) == allocCount and
+	// count(max by (key) (paired)) == allocCount, every device in D(t) has
+	// exactly one unique matched sample without exponential uniqueBy nesting.
+	allocRaw := prom.Cmp(prom.CmpGt, prom.Series("hami_webui_container_allocated_slots", schema2Matchers...), prom.Scalar(0))
+	allocCount := prom.Count(prom.Max(allocRaw, schema2Group...))
+	uniqueAlloc := prom.Cmp(prom.CmpEq, prom.Count(allocRaw), allocCount)
+	requireCompleteBijection := func(base, paired prom.Expr) prom.Expr {
+		e := prom.And(base, prom.Cmp(prom.CmpEq, prom.Count(paired), allocCount), prom.On())
+		return prom.And(e, prom.Cmp(prom.CmpEq, prom.Count(prom.Max(paired, schema2Group...)), allocCount), prom.On())
+	}
+
+	pairedActivity := func(basisMatcher prom.Matcher) prom.Expr {
+		matchers := append(slices.Clone(schema2Matchers), basisMatcher)
+		raw := prom.Cmp(prom.CmpGte, prom.Series("hami_webui_container_compute_activity_ratio", matchers...), prom.Scalar(0))
+		return prom.And(raw, allocRaw, prom.On(schema2Group...))
+	}
+
+	meanActivityQuery := func(basisMatcher prom.Matcher) prom.Expr {
+		act := pairedActivity(basisMatcher)
+		base := prom.And(prom.Mul(prom.Scalar(100), prom.Avg(act)), uniqueAlloc, prom.On())
+		return requireCompleteBijection(base, act)
+	}
+
+	// Denominator-weighted quota utilization across complete device set D(t):
+	// 100 * sum(activity_ratio) / sum(quota_ratio). Mixed finite + unlimited
+	// allocations fail count(pairedQuota) == allocCount and withhold the ratio.
+	smAct := pairedActivity(prom.Eq("basis", "board_process_sm"))
+	quotaRaw := prom.Cmp(prom.CmpGt, prom.Series("hami_webui_container_compute_quota_ratio", schema2Matchers...), prom.Scalar(0))
+	pairedQuota := prom.And(quotaRaw, allocRaw, prom.On(schema2Group...))
+	quotaBase := prom.And(
+		prom.Div(
+			prom.Mul(prom.Scalar(100), prom.Sum(smAct)),
+			prom.Cmp(prom.CmpGt, prom.Sum(pairedQuota), prom.Scalar(0)),
+		),
+		uniqueAlloc,
+		prom.On(),
+	)
+	quotaUtilQuery := requireCompleteBijection(requireCompleteBijection(quotaBase, smAct), pairedQuota)
+
+	// Container memory utilization stays strictly positive-denominator gated per timestamp.
+	legacyGroup := []string{"node", "provider", "device_uuid"}
 	baseMatchers := []prom.Matcher{
 		prom.Eq("namespace_name", namespace),
 		prom.Eq("pod_name", pod),
 		prom.Eq("container_name", container),
 	}
 	allocMatchers := append(slices.Clone(baseMatchers), prom.Eq("container_pod_uuid", container+":"+podUID))
-
 	posVgpu := prom.Cmp(prom.CmpGt, prom.Series("hami_container_vgpu_allocated", allocMatchers...), prom.Scalar(0))
 	posMemAlloc := prom.Cmp(prom.CmpGt, prom.Series("hami_container_vmemory_allocated", allocMatchers...), prom.Scalar(0))
 	allocMem := prom.And(posMemAlloc, posVgpu)
-	pairedCore := prom.And(
-		prom.Series("hami_container_core_util", baseMatchers...),
-		posVgpu,
-		prom.Ignoring("container_pod_uuid"),
-	)
 	pairedMemUsed := prom.And(
 		prom.Series("hami_container_memory_used", baseMatchers...),
 		posVgpu,
 		prom.Ignoring("container_pod_uuid"),
 	)
-	devices := prom.Max(posVgpu, groupLabels...)
-
-	// Gate memory ratio strictly on a positive allocation denominator rather
-	// than clamping zero denominators to 1 MiB. Because count(posVgpu) == count(devices)
-	// guarantees a single unique producer per (node, provider, device_uuid), each
-	// label-matched series in allocMem, pairedCore, and pairedMemUsed has at most
-	// one producer per device without nesting duplicate selectors.
+	legacyDevices := prom.Max(posVgpu, legacyGroup...)
+	legacyDeviceCount := prom.Count(legacyDevices)
+	gateLegacyMemory := func(expr prom.Expr) prom.Expr {
+		return prom.And(
+			prom.And(
+				prom.And(
+					prom.And(expr, prom.Cmp(prom.CmpEq, prom.Count(posVgpu), legacyDeviceCount), prom.On()),
+					prom.Cmp(prom.CmpEq, prom.Count(posMemAlloc), legacyDeviceCount),
+					prom.On(),
+				),
+				prom.Cmp(prom.CmpEq, prom.Count(allocMem), legacyDeviceCount),
+				prom.On(),
+			),
+			prom.Cmp(prom.CmpEq, prom.Count(pairedMemUsed), legacyDeviceCount),
+			prom.On(),
+		)
+	}
 	memRatio := prom.Div(
 		prom.Mul(prom.Scalar(100), prom.Sum(pairedMemUsed)),
 		prom.Cmp(prom.CmpGt, prom.Sum(allocMem), prom.Scalar(0)),
 	)
+	memQuery := gateLegacyMemory(memRatio)
+	memUsedBytesQuery := gateLegacyMemory(prom.Mul(prom.Scalar(1024*1024), prom.Sum(pairedMemUsed)))
+	memAllocatedBytesQuery := gateLegacyMemory(prom.Mul(prom.Scalar(1024*1024), prom.Sum(allocMem)))
 
-	if expectedDeviceCount > 0 && expectedVgpuCount >= expectedDeviceCount {
-		expDevices := prom.Scalar(float64(expectedDeviceCount))
-		expVgpu := prom.Scalar(float64(expectedVgpuCount))
-		withCompleteDevices := func(base prom.Expr) prom.Expr {
-			e := prom.And(base, prom.Cmp(prom.CmpEq, prom.Count(devices), expDevices), prom.On())
-			e = prom.And(e, prom.Cmp(prom.CmpEq, prom.Count(posVgpu), expDevices), prom.On())
-			return prom.And(e, prom.Cmp(prom.CmpEq, prom.Sum(posVgpu), expVgpu), prom.On())
-		}
-		computeQuery := prom.And(
-			withCompleteDevices(prom.Avg(pairedCore)),
-			prom.Cmp(prom.CmpEq, prom.Count(pairedCore), expDevices),
-			prom.On(),
-		)
-		memQuery := prom.And(
-			prom.And(
-				prom.And(
-					withCompleteDevices(memRatio),
-					prom.Cmp(prom.CmpEq, prom.Count(posMemAlloc), expDevices),
-					prom.On(),
-				),
-				prom.Cmp(prom.CmpEq, prom.Count(allocMem), expDevices),
-				prom.On(),
-			),
-			prom.Cmp(prom.CmpEq, prom.Count(pairedMemUsed), expDevices),
-			prom.On(),
-		)
-		return []namedTrendSpec{
-			{metric: "compute_utilization_percent", unit: "percent", query: computeQuery},
-			{metric: "memory_utilization_percent", unit: "percent", query: memQuery},
-		}
-	}
-
-	deviceCount := prom.Count(devices)
-	withUniqueDevices := func(base prom.Expr) prom.Expr {
-		return prom.And(base, prom.Cmp(prom.CmpEq, prom.Count(posVgpu), deviceCount), prom.On())
-	}
-	computeQuery := prom.And(
-		withUniqueDevices(prom.Avg(pairedCore)),
-		prom.Cmp(prom.CmpEq, prom.Count(pairedCore), deviceCount),
-		prom.On(),
-	)
-	memQuery := prom.And(
-		prom.And(
-			prom.And(
-				withUniqueDevices(memRatio),
-				prom.Cmp(prom.CmpEq, prom.Count(posMemAlloc), deviceCount),
-				prom.On(),
-			),
-			prom.Cmp(prom.CmpEq, prom.Count(allocMem), deviceCount),
-			prom.On(),
-		),
-		prom.Cmp(prom.CmpEq, prom.Count(pairedMemUsed), deviceCount),
-		prom.On(),
-	)
 	return []namedTrendSpec{
-		{metric: "compute_utilization_percent", unit: "percent", query: computeQuery},
+		{metric: "compute_quota_utilization_percent", unit: "percent", query: quotaUtilQuery},
+		{metric: "compute_board_activity_percent", unit: "percent", query: meanActivityQuery(prom.Eq("basis", "board_process_sm"))},
+		{metric: "compute_utilization_percent", unit: "percent", query: meanActivityQuery(prom.Eq("basis", "virtual_device_busy"))},
 		{metric: "memory_utilization_percent", unit: "percent", query: memQuery},
+		{metric: "memory_used_bytes", unit: "bytes", query: memUsedBytesQuery},
+		{metric: "memory_allocated_bytes", unit: "bytes", query: memAllocatedBytesQuery},
 	}
 }

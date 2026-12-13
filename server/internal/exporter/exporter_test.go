@@ -166,16 +166,44 @@ func (f *fakePodRepo) FindOne(context.Context, string, string) (*biz.Container, 
 }
 
 func TestNvidiaTaskCoreUsedQueryIncludesIdleSamples(t *testing.T) {
-	query, err := nvidiaTaskCoreUsedQuery("GPU-1", "research", "train", "worker").Render(prom.Scope{})
+	query, err := nvidiaTaskCoreUsedQuery("GPU-1", "research", "train", "worker", time.Minute, 0).Render(prom.Scope{})
 	if err != nil {
 		t.Fatalf("render failed: %v", err)
 	}
-	want := `avg(avg_over_time(hami_container_device_utilization_ratio{device_uuid="GPU-1",namespace="research",pod="train",container="worker"}[1m]))`
+	want := `sum(avg by (vdevice_index) (avg_over_time(hami_container_device_utilization_ratio{device_uuid="GPU-1",namespace="research",pod="train",container="worker"}[1m])))`
 	if query != want {
 		t.Fatalf("query mismatch\nwant: %s\n got: %s", want, query)
 	}
 	if strings.Contains(query, "!=") || strings.Contains(query, "count_over_time") {
 		t.Fatalf("query must include valid zero samples: %s", query)
+	}
+
+	// Pod lifecycle boundary clamps rolling windows and filters pre-creation samples for reused Pod names.
+	now := time.Unix(1_760_000_100, 0).UTC()
+	if w, minUnix, ok := containerActivityWindow(now, now.Add(-5*time.Second)); !ok || w != 0 || minUnix != now.Add(-5*time.Second).Unix() {
+		t.Fatalf("age=5s window = (%v, %d, %v), want (0, createUnix, true)", w, minUnix, ok)
+	}
+	if w, minUnix, ok := containerActivityWindow(now, now.Add(-30*time.Second)); !ok || w != 30*time.Second || minUnix != 0 {
+		t.Fatalf("age=30s window = (%v, %d, %v), want (30s, 0, true)", w, minUnix, ok)
+	}
+	if w, minUnix, ok := containerActivityWindow(now, now.Add(-90*time.Second)); !ok || w != time.Minute || minUnix != 0 {
+		t.Fatalf("age=90s window = (%v, %d, %v), want (1m, 0, true)", w, minUnix, ok)
+	}
+	if _, _, ok := containerActivityWindow(now, now.Add(time.Second)); ok {
+		t.Fatal("future createTime must be rejected")
+	}
+	// Instant queries must keep the CreateTime lower bound even past 5 minutes
+	// so Prometheus instances with longer lookback-delta never inherit old Pod samples.
+	sixMinAgo := now.Add(-6 * time.Minute)
+	if minUnix, ok := containerInstantMinUnix(now, sixMinAgo); !ok || minUnix != sixMinAgo.Unix() {
+		t.Fatalf("age=6m instant minUnix = (%d, %v), want (%d, true)", minUnix, ok, sixMinAgo.Unix())
+	}
+	if _, ok := containerInstantMinUnix(now, now.Add(time.Second)); ok {
+		t.Fatal("future createTime must be rejected by instant gate")
+	}
+	freshQuery, err := nvidiaTaskCoreUsedQuery("GPU-1", "research", "train", "worker", 0, 1_760_000_095).Render(prom.Scope{})
+	if err != nil || !strings.Contains(freshQuery, "timestamp(") || !strings.Contains(freshQuery, ">= (1760000095)") {
+		t.Fatalf("fresh Pod query must gate on timestamp >= createUnix: %s (err=%v)", freshQuery, err)
 	}
 }
 
@@ -185,10 +213,10 @@ func TestTaskUsageQueriesDistinguishMissingFailureAndIdle(t *testing.T) {
 		read func(*MetricsGenerator) (float32, error)
 	}{
 		{name: "compute", read: func(generator *MetricsGenerator) (float32, error) {
-			return generator.taskCoreUsed(context.Background(), biz.CambriconGPUDevice, "research", "train", "worker", "pod-uid", "MLU-1", "node-1")
+			return generator.taskCoreUsed(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "GPU-1", "node-1", time.Time{}, time.Time{})
 		}},
 		{name: "memory", read: func(generator *MetricsGenerator) (float32, error) {
-			return generator.taskMemoryUsed(context.Background(), biz.CambriconGPUDevice, "research", "train", "worker", "pod-uid", "MLU-1", "node-1")
+			return generator.taskMemoryUsed(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", time.Time{}, time.Time{})
 		}},
 	}
 
@@ -220,46 +248,26 @@ func TestTaskUsageQueriesDistinguishMissingFailureAndIdle(t *testing.T) {
 	}
 }
 
-func TestCambriconTaskQueriesMatchAnyModel(t *testing.T) {
-	querier := &fakeInstantQuerier{responses: []*testInstantResponse{{}, {}}}
-	generator := &MetricsGenerator{promQuerier: querier}
-	_, _ = generator.taskCoreUsed(context.Background(), biz.CambriconGPUDevice, "research", "train", "worker", "pod-uid", "MLU-1", "node-1")
-	_, _ = generator.taskMemoryUsed(context.Background(), biz.CambriconGPUDevice, "research", "train", "worker", "pod-uid", "MLU-1", "node-1")
-
-	want := []string{
-		`avg((mlu_utilization) * on (uuid) group_right () (mlu_container{namespace="research",pod="train",container="worker",type=~".+[.]smlu[.]vcore"}))`,
-		`avg((mlu_memory_utilization) * on (uuid) group_right () (mlu_container{namespace="research",pod="train",container="worker",type=~".+[.]smlu[.]vmemory"}))`,
-	}
-	if got := strings.Join(querier.queries, "\n"); got != strings.Join(want, "\n") {
-		t.Fatalf("queries:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
-	}
-}
-
-func TestAscendTaskUsageIsUnsupported(t *testing.T) {
-	readers := []struct {
-		name string
-		read func(*MetricsGenerator) (float32, error)
-	}{
-		{name: "compute", read: func(generator *MetricsGenerator) (float32, error) {
-			return generator.taskCoreUsed(context.Background(), biz.AscendGPUDevice, "research", "train", "worker", "pod-uid", "ascend-1", "node-1")
-		}},
-		{name: "memory", read: func(generator *MetricsGenerator) (float32, error) {
-			return generator.taskMemoryUsed(context.Background(), biz.AscendGPUDevice, "research", "train", "worker", "pod-uid", "ascend-1", "node-1")
-		}},
-	}
-
-	for _, reader := range readers {
-		t.Run(reader.name, func(t *testing.T) {
-			querier := &fakeInstantQuerier{}
-			generator := &MetricsGenerator{promQuerier: querier}
-			_, err := reader.read(generator)
-			if !errors.Is(err, errWorkloadTelemetryUnsupported) {
-				t.Fatalf("expected errWorkloadTelemetryUnsupported, got %v", err)
-			}
-			if len(querier.queries) != 0 {
-				t.Fatalf("unsupported telemetry made %d queries, want 0", len(querier.queries))
-			}
-		})
+func TestUnattributableProviderTaskUsageIsUnsupported(t *testing.T) {
+	for _, provider := range []string{biz.AscendGPUDevice, biz.CambriconGPUDevice, biz.HygonGPUDevice} {
+		for _, kind := range []string{"compute", "memory"} {
+			t.Run(provider+"/"+kind, func(t *testing.T) {
+				querier := &fakeInstantQuerier{}
+				generator := &MetricsGenerator{promQuerier: querier}
+				var err error
+				if kind == "compute" {
+					_, err = generator.taskCoreUsed(context.Background(), provider, "research", "train", "worker", "dev-1", "node-1", time.Time{}, time.Time{})
+				} else {
+					_, err = generator.taskMemoryUsed(context.Background(), provider, "research", "train", "worker", "pod-uid", "dev-1", "node-1", time.Time{}, time.Time{})
+				}
+				if !errors.Is(err, errWorkloadTelemetryUnsupported) {
+					t.Fatalf("%s/%s expected errWorkloadTelemetryUnsupported, got %v", provider, kind, err)
+				}
+				if len(querier.queries) != 0 {
+					t.Fatalf("%s/%s unsupported telemetry made %d queries, want 0", provider, kind, len(querier.queries))
+				}
+			})
+		}
 	}
 }
 
@@ -571,6 +579,9 @@ func TestDeviceMemoryQueriesConvertVendorUnitsToMiB(t *testing.T) {
 		}
 		if _, err := generator.deviceMemTotal(context.Background(), provider, "device-1"); !errors.Is(err, errTelemetryUnsupported) {
 			t.Fatalf("deviceMemTotal(%s) err = %v, want errTelemetryUnsupported", provider, err)
+		}
+		if _, err := generator.deviceCoreUtil(context.Background(), provider, "device-1"); !errors.Is(err, errTelemetryUnsupported) {
+			t.Fatalf("deviceCoreUtil(%s) err = %v, want errTelemetryUnsupported", provider, err)
 		}
 	}
 	if legacyPhysicalQueryAllowed(&biz.DeviceInfo{Provider: biz.CambriconGPUDevice, NodeName: "n", Id: "MLU-HW-0"}) {
@@ -1088,18 +1099,23 @@ func deleteTrackedTestCells(generator *MetricsGenerator) {
 
 func TestNvidiaContainerCoreMetrics(t *testing.T) {
 	tests := []struct {
-		name      string
-		raw       float32
-		allocated int32
-		wantUsed  float64
-		wantUtil  float64
+		name        string
+		raw         float32
+		allocated   int32
+		known       bool
+		isMig       bool
+		wantRatio   float64
+		wantBasis   string
+		wantUsed    float64
+		wantUtil    float64
+		wantHasUtil bool
 	}{
-		{name: "idle", raw: 0, allocated: 50, wantUsed: 0, wantUtil: 0},
-		{name: "intermittent activity", raw: 70.93, allocated: 50, wantUsed: 35.47, wantUtil: 70.9},
-		{name: "force policy full activity", raw: 100, allocated: 20, wantUsed: 20, wantUtil: 100},
-		{name: "source activity is bounded", raw: 125, allocated: 50, wantUsed: 50, wantUtil: 100},
-		{name: "single-card estimate is bounded", raw: 100, allocated: 200, wantUsed: 100, wantUtil: 100},
-		{name: "negative source is bounded", raw: -5, allocated: 50, wantUsed: 0, wantUtil: 0},
+		{name: "idle", raw: 0, allocated: 50, known: true, wantRatio: 0, wantBasis: computeBasisBoardProcessSM, wantUsed: 0, wantUtil: 0, wantHasUtil: true},
+		{name: "quota match", raw: 20, allocated: 20, known: true, wantRatio: 0.2, wantBasis: computeBasisBoardProcessSM, wantUsed: 20, wantUtil: 100, wantHasUtil: true},
+		{name: "elastic borrowing exceeds quota uncapped", raw: 35, allocated: 20, known: true, wantRatio: 0.35, wantBasis: computeBasisBoardProcessSM, wantUsed: 35, wantUtil: 175, wantHasUtil: true},
+		{name: "multi-process sum above 100 remains uncapped", raw: 125, allocated: 50, known: true, wantRatio: 1.25, wantBasis: computeBasisBoardProcessSM, wantUsed: 125, wantUtil: 250, wantHasUtil: true},
+		{name: "unlimited gpucores=0 publishes activity and omits quota util", raw: 73, allocated: 0, known: true, wantRatio: 0.73, wantBasis: computeBasisBoardProcessSM, wantUsed: 73, wantHasUtil: false},
+		{name: "unknown quota still publishes activity and omits quota util", raw: 42, allocated: 0, known: false, wantRatio: 0.42, wantBasis: computeBasisBoardProcessSM, wantUsed: 42, wantHasUtil: false},
 	}
 
 	for _, tt := range tests {
@@ -1107,12 +1123,28 @@ func TestNvidiaContainerCoreMetrics(t *testing.T) {
 			fake := &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: tt.raw}}}}}
 			generator := &MetricsGenerator{promQuerier: fake}
 
-			used, hasUsed, util, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", tt.allocated, nil)
+			got, err := generator.containerCoreMetrics(context.Background(), containerCoreQuery{
+				provider:            biz.NvidiaGPUDevice,
+				namespace:           "research",
+				pod:                 "train",
+				container:           "worker",
+				deviceUUID:          "GPU-1",
+				hostname:            "node-1",
+				allocatedCore:       tt.allocated,
+				coreAllocationKnown: tt.known,
+				isMig:               tt.isMig,
+			})
 			if err != nil {
 				t.Fatalf("containerCoreMetrics() error = %v", err)
 			}
-			if !hasUsed || math.Abs(used-tt.wantUsed) > 0.001 || math.Abs(util-tt.wantUtil) > 0.001 {
-				t.Fatalf("containerCoreMetrics() = (%v, %v, %v), want (%v, true, %v)", used, hasUsed, util, tt.wantUsed, tt.wantUtil)
+			if math.Abs(got.activityRatio-tt.wantRatio) > 0.001 || got.basis != tt.wantBasis {
+				t.Fatalf("activity = (%v, %q), want (%v, %q)", got.activityRatio, got.basis, tt.wantRatio, tt.wantBasis)
+			}
+			if !got.hasUsed || math.Abs(got.used-tt.wantUsed) > 0.001 {
+				t.Fatalf("used = (%v, %v), want (%v, true)", got.used, got.hasUsed, tt.wantUsed)
+			}
+			if got.hasUtil != tt.wantHasUtil || (tt.wantHasUtil && math.Abs(got.util-tt.wantUtil) > 0.001) {
+				t.Fatalf("util = (%v, %v), want (%v, %v)", got.util, got.hasUtil, tt.wantUtil, tt.wantHasUtil)
 			}
 			if len(fake.queries) != 1 {
 				t.Fatalf("NVIDIA metrics made %d queries, want 1 (no device-level fallback)", len(fake.queries))
@@ -1122,13 +1154,36 @@ func TestNvidiaContainerCoreMetrics(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("MIG skips hami_container_device_utilization_ratio completely", func(t *testing.T) {
+		fake := &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: 0}}}}}
+		generator := &MetricsGenerator{promQuerier: fake}
+		_, err := generator.containerCoreMetrics(context.Background(), containerCoreQuery{
+			provider:            biz.NvidiaGPUDevice,
+			namespace:           "research",
+			pod:                 "mig-worker",
+			container:           "worker",
+			deviceUUID:          "GPU-1",
+			hostname:            "node-1",
+			allocatedCore:       15,
+			coreAllocationKnown: true,
+			isMig:               true,
+		})
+		if !errors.Is(err, errNoMetricData) {
+			t.Fatalf("MIG containerCoreMetrics() err = %v, want errNoMetricData", err)
+		}
+		if len(fake.queries) != 0 {
+			t.Fatalf("MIG containerCoreMetrics() issued %d queries (%v), want 0", len(fake.queries), fake.queries)
+		}
+	})
 }
 
-func TestNvidiaContainerCoreMetricsRejectsNonFiniteValues(t *testing.T) {
+func TestNvidiaContainerCoreMetricsRejectsInvalidValues(t *testing.T) {
 	tests := []struct {
 		name string
 		raw  float32
 	}{
+		{name: "negative", raw: -5},
 		{name: "NaN", raw: float32(math.NaN())},
 		{name: "positive infinity", raw: float32(math.Inf(1))},
 		{name: "negative infinity", raw: float32(math.Inf(-1))},
@@ -1139,7 +1194,10 @@ func TestNvidiaContainerCoreMetricsRejectsNonFiniteValues(t *testing.T) {
 			fake := &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: tt.raw}}}}}
 			generator := &MetricsGenerator{promQuerier: fake}
 
-			_, _, _, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", 50, nil)
+			_, err := generator.containerCoreMetrics(context.Background(), containerCoreQuery{
+				provider: biz.NvidiaGPUDevice, namespace: "research", pod: "train", container: "worker",
+				deviceUUID: "GPU-1", hostname: "node-1", allocatedCore: 50, coreAllocationKnown: true,
+			})
 			if !errors.Is(err, errNoMetricData) {
 				t.Fatalf("expected errNoMetricData, got %v", err)
 			}
@@ -1147,28 +1205,15 @@ func TestNvidiaContainerCoreMetricsRejectsNonFiniteValues(t *testing.T) {
 	}
 }
 
-func TestContainerCoreMetricsZeroAndNegativeAllocation(t *testing.T) {
-	t.Run("nvidia zero core publishes measured activity without quota used", func(t *testing.T) {
-		fake := &fakeInstantQuerier{responses: []*testInstantResponse{instantValue(73)}}
-		generator := &MetricsGenerator{promQuerier: fake}
-
-		used, hasUsed, util, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-Z", "node-1", "", "", 0, nil)
-		if err != nil {
-			t.Fatalf("containerCoreMetrics() error = %v", err)
-		}
-		if hasUsed || used != 0 || util != 73 {
-			t.Fatalf("containerCoreMetrics() = (used=%v, hasUsed=%v, util=%v), want (0, false, 73)", used, hasUsed, util)
-		}
-		if len(fake.queries) != 1 {
-			t.Fatalf("NVIDIA zero-core should query container activity once, got %d queries", len(fake.queries))
-		}
-	})
-
-	t.Run("nvidia negative allocation rejected without querying", func(t *testing.T) {
+func TestContainerCoreMetricsDualViewAndProviderProtection(t *testing.T) {
+	t.Run("negative allocation rejected without querying", func(t *testing.T) {
 		fake := &fakeInstantQuerier{}
 		generator := &MetricsGenerator{promQuerier: fake}
 
-		_, _, _, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", -1, nil)
+		_, err := generator.containerCoreMetrics(context.Background(), containerCoreQuery{
+			provider: biz.NvidiaGPUDevice, namespace: "research", pod: "train", container: "worker",
+			deviceUUID: "GPU-1", hostname: "node-1", allocatedCore: -1, coreAllocationKnown: true,
+		})
 		if !errors.Is(err, errInvalidCoreCapacity) {
 			t.Fatalf("expected errInvalidCoreCapacity, got %v", err)
 		}
@@ -1177,22 +1222,7 @@ func TestContainerCoreMetricsZeroAndNegativeAllocation(t *testing.T) {
 		}
 	})
 
-	t.Run("non-nvidia zero allocation rejected without querying", func(t *testing.T) {
-		for _, provider := range []string{biz.HygonHCUDevice, biz.HygonGPUDevice, biz.CambriconGPUDevice, metax.MetaxSGPUDevice} {
-			fake := &fakeInstantQuerier{}
-			generator := &MetricsGenerator{promQuerier: fake}
-
-			_, _, _, err := generator.containerCoreMetrics(context.Background(), provider, "research", "train", "worker", "pod-uid", "DEV-1", "node-1", "", "", 0, nil)
-			if !errors.Is(err, errInvalidCoreCapacity) {
-				t.Fatalf("%s expected errInvalidCoreCapacity, got %v", provider, err)
-			}
-			if len(fake.queries) != 0 {
-				t.Fatalf("%s invalid allocation should not query Prometheus, got %d queries", provider, len(fake.queries))
-			}
-		}
-	})
-
-	t.Run("GenerateContainerMetrics publishes NVIDIA zero-core activity and omits core used", func(t *testing.T) {
+	t.Run("GenerateContainerMetrics publishes NVIDIA unlimited activity and omits quota gauges", func(t *testing.T) {
 		logger := log.NewStdLogger(io.Discard)
 		dev := &biz.DeviceInfo{
 			Id: "GPU-Z", AliasId: "GPU-Z", Type: "NVIDIA-T4", Provider: biz.NvidiaGPUDevice,
@@ -1220,65 +1250,46 @@ func TestContainerCoreMetricsZeroAndNegativeAllocation(t *testing.T) {
 		}
 		labels := []string{"node-1", biz.NvidiaGPUDevice, "NVIDIA-T4", "GPU-Z", "train", "worker", "research"}
 		allocLabels := append(append([]string{}, labels...), "worker:pod-uid")
+		canonicalID := containerCanonicalDeviceID(biz.NvidiaGPUDevice, "node-1", "GPU-Z")
+		actLabels := []string{"uid-1", biz.NvidiaGPUDevice, canonicalID, "pod-uid", "worker", computeBasisBoardProcessSM, "node-1", "research", "train"}
+		quotaLabels := []string{"uid-1", biz.NvidiaGPUDevice, canonicalID, "pod-uid", "worker", "node-1", "research", "train"}
 		assertTrackedGaugeValue(t, generator, HamiContainerVcoreAllocated, allocLabels, 0)
-		assertTrackedGaugeValue(t, generator, HamiContainerCoreUtil, labels, 73)
-		assertGaugeTracked(t, generator, HamiContainerCoreUsed, labels, false)
+		assertTrackedGaugeValue(t, generator, HamiContainerCoreUsed, labels, 73)
+		assertGaugeTracked(t, generator, HamiContainerCoreUtil, labels, false)
+		assertTrackedGaugeValue(t, generator, HamiWebUIContainerComputeActivityRatio, actLabels, 0.73)
+		assertGaugeTracked(t, generator, HamiWebUIContainerComputeQuotaRatio, quotaLabels, false)
 	})
-}
 
-func TestContainerCoreMetricsKeepsLegacyProviderConversions(t *testing.T) {
-	tests := []struct {
-		name        string
-		provider    string
-		deviceID    string
-		aliasID     string
-		taskValue   float32
-		cardValue   float64
-		allocated   int32
-		wantUsed    float64
-		wantUtil    float64
-		wantQueries int
-		seedObs     bool
-	}{
-		{name: "Cambricon task metric", provider: biz.CambriconGPUDevice, deviceID: "device-1", taskValue: 50, cardValue: 50, allocated: 40, wantUsed: 20, wantUtil: 50, wantQueries: 2},
-		{name: "Cambricon legacy card fallback", provider: biz.CambriconGPUDevice, deviceID: "device-1", taskValue: 50, cardValue: 100, allocated: 40, wantUsed: 40, wantUtil: 100, wantQueries: 2},
-		{name: "Hygon board-serial observation", provider: biz.HygonGPUDevice, deviceID: "DCU-board-1", taskValue: 25, cardValue: 50, allocated: 50, wantUsed: 25, wantUtil: 50, wantQueries: 1, seedObs: true},
-		{name: "Hygon numeric DCU legacy card fallback", provider: biz.HygonGPUDevice, deviceID: "legacy-serial", aliasID: "node-1-dcu-3", taskValue: 25, cardValue: 98, allocated: 50, wantUsed: 49, wantUtil: 98, wantQueries: 2},
-		{name: "Hygon numeric DCU with DCU-prefixed serial", provider: biz.HygonGPUDevice, deviceID: "DCU-board-3", aliasID: "node-1-dcu-3", taskValue: 25, cardValue: 98, allocated: 50, wantUsed: 49, wantUtil: 98, wantQueries: 2},
-		{name: "Hygon blank DCU serial skips legacy query", provider: biz.HygonGPUDevice, deviceID: "", aliasID: "node-1-dcu-3", taskValue: 25, cardValue: 98, allocated: 50, wantUsed: 25, wantUtil: 50, wantQueries: 1},
-		{name: "Metax sGPU observation", provider: metax.MetaxSGPUDevice, deviceID: "device-1", taskValue: 25, cardValue: 50, allocated: 50, wantUsed: 25, wantUtil: 50, wantQueries: 1, seedObs: true},
-		{name: "Metax sGPU saturated observation fallback", provider: metax.MetaxSGPUDevice, deviceID: "device-1", taskValue: 25, cardValue: 98, allocated: 50, wantUsed: 49, wantUtil: 98, wantQueries: 1, seedObs: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeInstantQuerier{responses: []*testInstantResponse{
-				{Data: []*testSample{{Value: tt.taskValue}}},
-				{Data: []*testSample{{Value: float32(tt.cardValue)}}},
-			}}
+	t.Run("HCU and MetaX sGPU preserve virtual-device busy percent without dividing by quota or card fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			provider string
+			raw      float32
+			quota    int32
+		}{
+			{provider: biz.HygonHCUDevice, raw: 80, quota: 20},
+			{provider: metax.MetaxSGPUDevice, raw: 60, quota: 20},
+			{provider: metax.MetaxSGPUDevice, raw: 45, quota: 0},
+		} {
+			fake := &fakeInstantQuerier{responses: []*testInstantResponse{instantValue(tc.raw)}}
 			generator := &MetricsGenerator{promQuerier: fake}
-			var observations resourceview.DeviceObservations
-			if tt.seedObs {
-				seedTestObservation(generator, time.Now(), biz.MetaxGPUDevice, "node-1", tt.deviceID, nil, nil, &tt.cardValue)
-				if tt.provider != metax.MetaxSGPUDevice {
-					generator.observations = nil
-					seedTestObservation(generator, time.Now(), tt.provider, "node-1", tt.deviceID, nil, nil, &tt.cardValue)
-				}
-				observations = generator.DeviceObservations()
-			}
-
-			used, hasUsed, util, err := generator.containerCoreMetrics(context.Background(), tt.provider, "research", "train", "worker", "pod-uid", tt.deviceID, "node-1", "", tt.aliasID, tt.allocated, observations)
+			got, err := generator.containerCoreMetrics(context.Background(), containerCoreQuery{
+				provider: tc.provider, namespace: "research", pod: "train", container: "worker",
+				deviceUUID: "DEV-1", hostname: "node-1", allocatedCore: tc.quota, coreAllocationKnown: true,
+			})
 			if err != nil {
-				t.Fatalf("containerCoreMetrics() error = %v", err)
+				t.Fatalf("%s error = %v", tc.provider, err)
 			}
-			if !hasUsed || used != tt.wantUsed || util != tt.wantUtil {
-				t.Fatalf("containerCoreMetrics() = (%v, %v, %v), want (%v, true, %v)", used, hasUsed, util, tt.wantUsed, tt.wantUtil)
+			if got.basis != computeBasisVirtualDeviceBusy || math.Abs(got.activityRatio-float64(tc.raw)/100) > 0.001 {
+				t.Fatalf("%s activity = %+v, want %v/%s", tc.provider, got, float64(tc.raw)/100, computeBasisVirtualDeviceBusy)
 			}
-			if len(fake.queries) != tt.wantQueries {
-				t.Fatalf("legacy provider made %d queries, want %d", len(fake.queries), tt.wantQueries)
+			if got.hasUsed || !got.hasUtil || got.util != float64(tc.raw) {
+				t.Fatalf("%s legacy = (hasUsed=%v, hasUtil=%v, util=%v), want (false, true, %v)", tc.provider, got.hasUsed, got.hasUtil, got.util, tc.raw)
 			}
-		})
-	}
+			if len(fake.queries) != 1 {
+				t.Fatalf("%s made %d queries, want 1 (no physical-card saturation fallback)", tc.provider, len(fake.queries))
+			}
+		}
+	})
 }
 
 func TestGenerateContainerMetricsPreservesMissingAndIdleUsage(t *testing.T) {
@@ -1450,10 +1461,10 @@ func TestSGPUTaskQueriesResolvePhysicalUUID(t *testing.T) {
 	queries := &fakeInstantQuerier{}
 	g := &MetricsGenerator{promQuerier: queries}
 	ctx := context.Background()
-	if _, err := g.taskCoreUsed(ctx, metax.MetaxSGPUDevice, "ns", "pod", "worker", "pod-uid", "GPU-B", "node"); !errors.Is(err, errNoMetricData) {
+	if _, err := g.taskCoreUsed(ctx, metax.MetaxSGPUDevice, "ns", "pod", "worker", "GPU-B", "node", time.Time{}, time.Time{}); !errors.Is(err, errNoMetricData) {
 		t.Errorf("core usage: got %v, want unavailable", err)
 	}
-	if _, err := g.taskMemoryUsed(ctx, metax.MetaxSGPUDevice, "ns", "pod", "worker", "pod-uid", "GPU-B", "node"); !errors.Is(err, errNoMetricData) {
+	if _, err := g.taskMemoryUsed(ctx, metax.MetaxSGPUDevice, "ns", "pod", "worker", "pod-uid", "GPU-B", "node", time.Time{}, time.Time{}); !errors.Is(err, errNoMetricData) {
 		t.Errorf("memory usage: got %v, want unavailable", err)
 	}
 	for i, metric := range []string{"mx_sgpu_usage", "mx_sgpu_used_memory"} {
@@ -1782,4 +1793,79 @@ func TestAscendSensorQueriesAndContainerMetricsScopeByNode(t *testing.T) {
 		"pod_namespace": "ml", "container_pod_uuid": "ctr-unbound:p-u",
 	}
 	assertGaugeLabelsPresent(t, HamiContainerVgpuAllocated, labelsUnboundOnA, false)
+}
+
+func TestGenerateContainerMetricsRetainsUnregisteredAllocatedSlots(t *testing.T) {
+	logger := log.NewStdLogger(io.Discard)
+	gpuA := &biz.DeviceInfo{
+		Id: "GPU-A", AliasId: "GPU-A", Type: "NVIDIA-A100", Provider: biz.NvidiaGPUDevice,
+		NodeName: "node-1", NodeUid: "uid-1", Devmem: 40960, Devcore: 100, Count: 4,
+	}
+	querier := &fakeInstantQuerier{responses: []*testInstantResponse{
+		instantValue(20),
+		instantValue(2048 * 1024 * 1024),
+	}}
+	generator := &MetricsGenerator{
+		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{gpuA}}, logger),
+		podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
+			Name: "worker", PodName: "train", PodUID: "pod-uid", Namespace: "research",
+			NodeName: "node-1", NodeUID: "uid-1",
+			ContainerDevices: biz.ContainerDevices{
+				{UUID: "GPU-A", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Usedmem: 8192, Usedcores: 25},
+				{UUID: "GPU-B", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Usedmem: 8192, Usedcores: 75},
+			},
+		}}}, logger),
+		promQuerier: querier,
+		log:         log.NewHelper(logger),
+	}
+	t.Cleanup(func() { deleteTrackedTestCells(generator) })
+
+	if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
+		t.Fatalf("GenerateContainerMetrics() error = %v", err)
+	}
+	canonA := containerCanonicalDeviceID(biz.NvidiaGPUDevice, "node-1", "GPU-A")
+	canonB := containerCanonicalDeviceID(biz.NvidiaGPUDevice, "node-1", "GPU-B")
+	slotsA := []string{"uid-1", biz.NvidiaGPUDevice, canonA, "pod-uid", "worker", "node-1", "research", "train"}
+	slotsB := []string{"uid-1", biz.NvidiaGPUDevice, canonB, "pod-uid", "worker", "node-1", "research", "train"}
+	actB := []string{"uid-1", biz.NvidiaGPUDevice, canonB, "pod-uid", "worker", computeBasisBoardProcessSM, "node-1", "research", "train"}
+	quotaB := []string{"uid-1", biz.NvidiaGPUDevice, canonB, "pod-uid", "worker", "node-1", "research", "train"}
+
+	assertTrackedGaugeValue(t, generator, HamiWebUIContainerAllocatedSlots, slotsA, 1)
+	assertTrackedGaugeValue(t, generator, HamiWebUIContainerAllocatedSlots, slotsB, 1)
+	assertGaugeTracked(t, generator, HamiWebUIContainerComputeActivityRatio, actB, false)
+	assertGaugeTracked(t, generator, HamiWebUIContainerComputeQuotaRatio, quotaB, false)
+	assertTrackedGaugeValue(t, generator, HamiContainerVgpuAllocated, []string{"node-1", biz.NvidiaGPUDevice, "NVIDIA", "GPU-B", "train", "worker", "research", "worker:pod-uid"}, 1)
+}
+
+func TestGenerateContainerMetricsSkipsParentFallbackForMIGContainers(t *testing.T) {
+	logger := log.NewStdLogger(io.Discard)
+	gpuM := &biz.DeviceInfo{
+		Id: "GPU-M", AliasId: "GPU-M", Type: "NVIDIA-A100", Provider: biz.NvidiaGPUDevice,
+		NodeName: "node-1", NodeUid: "uid-1", Mode: "mig", Devmem: 40960, Devcore: 100, Count: 7,
+	}
+
+	querier := &fakeInstantQuerier{}
+	generator := &MetricsGenerator{
+		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{gpuM}}, logger),
+		podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{{
+			Name: "worker", PodName: "mig-pod", PodUID: "mig-uid", Namespace: "ml",
+			NodeName: "node-1", NodeUID: "uid-1",
+			ContainerDevices: biz.ContainerDevices{
+				{UUID: "GPU-M", Type: "NVIDIA", Vendor: biz.NvidiaGPUDevice, Shape: biz.SplitShapeMig, Template: "1g.5gb", MigPlacement: biz.MigPlacement{Start: 0, Size: 1}, Usedmem: 5120},
+			},
+		}}}, logger),
+		promQuerier: querier,
+		log:         log.NewHelper(logger),
+	}
+	t.Cleanup(func() { deleteTrackedTestCells(generator) })
+
+	if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
+		t.Fatalf("GenerateContainerMetrics() error = %v", err)
+	}
+	if len(querier.queries) != 0 {
+		t.Fatalf("MIG container must not query parent GPU telemetry, got %v", querier.queries)
+	}
+	canon := containerCanonicalDeviceID(biz.NvidiaGPUDevice, "node-1", "GPU-M")
+	quotaLabels := []string{"uid-1", biz.NvidiaGPUDevice, canon, "mig-uid", "worker", "node-1", "ml", "mig-pod"}
+	assertGaugeTracked(t, generator, HamiWebUIContainerComputeQuotaRatio, quotaLabels, false)
 }

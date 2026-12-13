@@ -342,77 +342,60 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}
 
 	seenQueries = nil
-	if _, err := reader.Trends(context.Background(), &obsv1.TrendsRequest{
+	containerReply, err := reader.Trends(context.Background(), &obsv1.TrendsRequest{
 		Scope:     "container",
 		Namespace: "ml",
 		Pod:       "trainer-0",
 		Container: "worker",
 		PodUid:    "pod-uid-1",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("container trends failed: %v", err)
 	}
-	if len(seenQueries) != 2 {
-		t.Fatalf("container queries = %d, want 2", len(seenQueries))
+	if len(seenQueries) != 6 || len(containerReply.GetSeries()) != 6 {
+		t.Fatalf("container queries/series = (%d, %d), want (6, 6)", len(seenQueries), len(containerReply.GetSeries()))
 	}
-	for _, q := range seenQueries {
+	if containerReply.GetSeries()[4].GetMetric() != "memory_used_bytes" || containerReply.GetSeries()[4].GetUnit() != "bytes" ||
+		containerReply.GetSeries()[5].GetMetric() != "memory_allocated_bytes" || containerReply.GetSeries()[5].GetUnit() != "bytes" {
+		t.Fatalf("unexpected container memory byte series metadata: %+v %+v", containerReply.GetSeries()[4], containerReply.GetSeries()[5])
+	}
+	for i, q := range seenQueries {
 		if strings.Contains(q, "hami_webui_device_") {
 			t.Fatalf("container scope must not query physical metrics: %s", q)
 		}
 		if strings.Contains(q, "clamp_min") {
 			t.Fatalf("container query must not clamp zero memory denominator to 1: %s", q)
 		}
-		if !strings.Contains(q, `container_pod_uuid="worker:pod-uid-1"`) {
-			t.Fatalf("container query missing canonical container_pod_uuid: %s", q)
-		}
-		if !strings.Contains(q, "and ignoring (container_pod_uuid)") {
-			t.Fatalf("container query must pair target identity before aggregation: %s", q)
-		}
-		if !strings.Contains(q, "== (count(max by (node, provider, device_uuid)") {
-			t.Fatalf("container query missing device-set completeness guard: %s", q)
-		}
-	}
-	if !strings.Contains(seenQueries[1], "(hami_container_vmemory_allocated{") || !strings.Contains(seenQueries[1], ") > (0)") {
-		t.Fatalf("container memory query missing positive denominator gate: %s", seenQueries[1])
-	}
-
-	seenQueries = nil
-	req := &obsv1.TrendsRequest{
-		Scope:     "container",
-		Namespace: "ml",
-		Pod:       "trainer-0",
-		Container: "worker",
-		PodUid:    "pod-uid-1",
-		Start:     "2026-01-01T10:00:00Z",
-		End:       "2026-01-01T11:00:00Z",
-	}
-	if _, err := reader.TrendsWithExpectedAllocation(context.Background(), req, 2, 3); err != nil {
-		t.Fatalf("container trends with expected allocation failed: %v", err)
-	}
-	if len(seenQueries) != 2 {
-		t.Fatalf("container expected-allocation queries = %d, want 2", len(seenQueries))
-	}
-	for _, q := range seenQueries {
-		if !strings.Contains(q, ") == (2))") || !strings.Contains(q, "and on () ((sum(") || !strings.Contains(q, ") == (3))") {
-			t.Fatalf("expected device/vGPU completeness guard missing in %s", q)
-		}
-		if !strings.Contains(q, "count(avg by (node, provider, device_uuid)") && !strings.Contains(q, "count(max by (node, provider, device_uuid)") {
-			t.Fatalf("expected per-metric count guard missing in %s", q)
+		if i < 3 {
+			if !strings.Contains(q, `pod_uid="pod-uid-1"`) || !strings.Contains(q, `hami_webui_container_allocated_slots`) {
+				t.Fatalf("schema-2 container query[%d] missing pod_uid or allocated_slots pairing: %s", i, q)
+			}
+			if !strings.Contains(q, `container_name="worker"`) || !strings.Contains(q, `namespace_name="ml"`) || !strings.Contains(q, `pod_name="trainer-0"`) {
+				t.Fatalf("schema-2 container query[%d] must use collision-free *_name workload labels: %s", i, q)
+			}
+			if strings.Contains(q, "exclusive_board") {
+				t.Fatalf("schema-2 container query[%d] must not reference dead exclusive_board basis: %s", i, q)
+			}
+			if !strings.Contains(q, "on (node_uid, provider, device_id)") {
+				t.Fatalf("schema-2 container query[%d] missing 1-to-1 per-device pairing: %s", i, q)
+			}
+		} else {
+			if !strings.Contains(q, `container_pod_uuid="worker:pod-uid-1"`) || !strings.Contains(q, "and ignoring (container_pod_uuid)") {
+				t.Fatalf("container memory query[%d] missing canonical container_pod_uuid pairing: %s", i, q)
+			}
+			if !strings.Contains(q, "(hami_container_vmemory_allocated{") || !strings.Contains(q, ") > (0)") {
+				t.Fatalf("container memory query[%d] missing positive denominator gate: %s", i, q)
+			}
 		}
 	}
-	if strings.Count(seenQueries[0], ") == (2)") < 3 {
-		t.Fatalf("compute query missing device/producer/core == 2 guards: %s", seenQueries[0])
+	if !strings.Contains(seenQueries[4], "1048576") || !strings.Contains(seenQueries[5], "1048576") {
+		t.Fatalf("container memory byte queries must scale MiB to bytes: used=%s alloc=%s", seenQueries[4], seenQueries[5])
 	}
-	if strings.Count(seenQueries[1], ") == (2)") < 5 {
-		t.Fatalf("memory query missing device/producer/memAlloc/pairedMemUsed == 2 guards: %s", seenQueries[1])
+	if !strings.Contains(seenQueries[0], "sum(") || !strings.Contains(seenQueries[0], "hami_webui_container_compute_quota_ratio") {
+		t.Fatalf("quota utilization query must be denominator-weighted sum(activity)/sum(quota): %s", seenQueries[0])
 	}
-
-	// Changing expected counts must not reuse cached trends from a different shape.
-	seenQueries = nil
-	if _, err := reader.TrendsWithExpectedAllocation(context.Background(), req, 1, 2); err != nil {
-		t.Fatalf("container trends with updated expected allocation failed: %v", err)
-	}
-	if len(seenQueries) != 2 || !strings.Contains(seenQueries[0], ") == (1))") || !strings.Contains(seenQueries[0], ") == (2))") {
-		t.Fatalf("expected cache separation for different allocation counts, got %v", seenQueries)
+	if strings.Contains(seenQueries[0], "hami_container_core_util") {
+		t.Fatalf("quota utilization query must not fall back to legacy hami_container_core_util: %s", seenQueries[0])
 	}
 }
 

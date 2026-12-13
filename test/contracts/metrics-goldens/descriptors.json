@@ -336,6 +336,49 @@
     ]
   },
   {
+    "name": "hami_webui_container_allocated_slots",
+    "type": "gauge",
+    "labels": [
+      "container_name",
+      "device_id",
+      "namespace_name",
+      "node",
+      "node_uid",
+      "pod_name",
+      "pod_uid",
+      "provider"
+    ]
+  },
+  {
+    "name": "hami_webui_container_compute_activity_ratio",
+    "type": "gauge",
+    "labels": [
+      "basis",
+      "container_name",
+      "device_id",
+      "namespace_name",
+      "node",
+      "node_uid",
+      "pod_name",
+      "pod_uid",
+      "provider"
+    ]
+  },
+  {
+    "name": "hami_webui_container_compute_quota_ratio",
+    "type": "gauge",
+    "labels": [
+      "container_name",
+      "device_id",
+      "namespace_name",
+      "node",
+      "node_uid",
+      "pod_name",
+      "pod_uid",
+      "provider"
+    ]
+  },
+  {
     "name": "hami_webui_device_compute_allocated_ratio",
     "type": "gauge",
     "labels": [

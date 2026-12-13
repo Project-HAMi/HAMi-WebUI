@@ -28,6 +28,8 @@ export const buildTimeSeriesOptions = ({
   unit = '%',
   digits = 2,
   animation = false,
+  referenceLine = null,
+  tooltipExtraRows = null,
 } = {}) => {
   const normalized = series.map((item) => ({
     ...item,
@@ -40,6 +42,9 @@ export const buildTimeSeriesOptions = ({
   const timestamps = normalized.flatMap((item) => item.data.map((point) => point.timestamp)).filter((timestamp) => timestamp !== null);
   const extent = timestamps.reduce((range, timestamp) => [Math.min(range[0], timestamp), Math.max(range[1], timestamp)], [Infinity, -Infinity]);
   const showLegend = normalized.length > 1;
+  const referenceValue = referenceLine && Number.isFinite(Number(referenceLine.value))
+    ? Number(referenceLine.value)
+    : null;
   const states = new Map(normalized.filter((item) => item.legendLabel).map((item) => [item.name, item.legendLabel]));
   // A lone report has no duration; keep a small window around that instant.
   if (timestamps.length && extent[0] === extent[1]) {
@@ -72,6 +77,7 @@ export const buildTimeSeriesOptions = ({
         digits,
         unit,
         fallbackColor: CHART_COLORS.single,
+        extraRows: tooltipExtraRows,
       }),
     },
     grid: {
@@ -94,11 +100,14 @@ export const buildTimeSeriesOptions = ({
     },
     yAxis: {
       type: 'value',
+      ...(referenceValue !== null ? {
+        max: (axisExtent) => (Number.isFinite(axisExtent?.max) && axisExtent.max > referenceValue ? null : referenceValue),
+      } : {}),
       axisLabel: {
         formatter: (value) => (unit ? `${value} ${unit}` : `${value}`),
       },
     },
-    series: normalized.map((item) => ({
+    series: normalized.map((item, idx) => ({
       ...buildRangeLineSeries({
         name: item.name,
         data: item.data,
@@ -111,6 +120,22 @@ export const buildTimeSeriesOptions = ({
           color: item.color || CHART_COLORS.single,
         },
       }),
+      ...(idx === 0 && referenceValue !== null ? {
+        markLine: {
+          silent: true,
+          symbol: ['none', 'none'],
+          lineStyle: { type: 'dashed', color: '#94a3b8', width: 1 },
+          label: {
+            show: Boolean(referenceLine.label),
+            formatter: referenceLine.label || '',
+            position: 'insideEndBottom',
+            distance: 3,
+            color: '#697886',
+            fontSize: 11,
+          },
+          data: [{ yAxis: referenceValue }],
+        },
+      } : {}),
       // Each series keeps its own timestamps, including missing-value gaps.
       data: item.data.map(({ timestamp, value }) => [timestamp, value]),
     })),

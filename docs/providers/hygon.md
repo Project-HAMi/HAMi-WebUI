@@ -91,7 +91,7 @@ or as `exported_container` (scraped without it).
 | `hcu_utilizationrate` | `device_id` | Physical-device utilization percent |
 | `hcu_temp`, `hcu_temp_mem` | `device_id` | Degrees Celsius |
 | `hcu_power_usage` | `device_id`, `minor_number` | Watts; minor number supplies the displayed device number |
-| `vhcu_utilizationrate` | `device_id`, `node`, `hcu_pod_namespace`, `hcu_pod_name`, `container` | Busy percent of the vHCU's own compute units, averaged over the last minute. WebUI uses it as allocated-compute activity and estimates active vCore as busy percent × allocated vCore / 100 |
+| `vhcu_utilizationrate` | `device_id`, `node`, `hcu_pod_namespace`, `hcu_pod_name`, `container` | Busy percent of the vHCU's own compute units, averaged over the last minute. WebUI exports it directly as virtual-device busy percent (`basis="virtual_device_busy"`) without fabricating physical-card `core_used` or estimated active vCore |
 | `vhcu_usedmemory_bytes` | Same workload identity | Bytes, converted to MiB |
 
 `vhcu_usedmemory_percent` is not consumed. The exporter reports it as a 0-1 ratio
@@ -130,16 +130,19 @@ physical card:
   value cannot be a share of a physical card with dozens of compute units.
 - The vendor Grafana dashboards chart the raw value directly as a 0-100 percent.
 
-WebUI therefore handles it like NVIDIA container utilization: utilization is the
-busy percent without rescaling, and used vCore scales it by the allocation. This
-is not yet confirmed on hardware. A single-device allocation with
-`hygon.com/hcucores: 25` and partial memory that saturates its vHCU should read
-about 100, not 25.
+WebUI therefore reports the raw busy percent directly as virtual-device busy
+activity (`hami_container_core_util` and
+`hami_webui_container_compute_activity_ratio` with `basis="virtual_device_busy"`)
+without rescaling it into a physical-card share or fabricating `core_used` /
+estimated active vCore. This is not yet confirmed on hardware. A single-device
+allocation with `hygon.com/hcucores: 25` and partial memory that saturates its
+vHCU should read about 100%, not 25%.
 
 The plugin rounds compute units up, so a vHCU can exceed its allocated percentage
 by less than one compute unit. An explicit `hygon.com/hcucores: 0` with partial
-memory yields a one-compute-unit vHCU. WebUI follows the HAMi allocation encoding
-and reports that allocation as a whole card, which overstates its used vCore.
+memory yields a one-compute-unit vHCU; because WebUI does not rescale busy
+percent into physical `core_used`, that reading remains scoped to the vHCU's own
+busy percent rather than fabricating whole-card core usage.
 
 The exporter does not expose a Pod UID label. Workload identity therefore uses
 its node/namespace/Pod/container labels, plus the physical device serial. Driver

@@ -49,12 +49,9 @@ func TestHistoricalTrendQueriesInjectScopeIntoEverySelectorLeaf(t *testing.T) {
 			t.Fatalf("Trends(%s) failed: %v", req.Scope, err)
 		}
 	}
-	if _, err := reader.TrendsWithExpectedAllocation(context.Background(), requests[3], 2, 2); err != nil {
-		t.Fatalf("TrendsWithExpectedAllocation failed: %v", err)
-	}
 
-	if len(seen) != 4+4+6+2+2 {
-		t.Fatalf("recorded queries = %d, want 18", len(seen))
+	if len(seen) != 4+4+6+6 {
+		t.Fatalf("recorded queries = %d, want 20", len(seen))
 	}
 	for i, q := range seen {
 		promtest.AssertEveryLeafScoped(t, "historical-trend", q, 1, `env="prod"`, `k8s_cluster="sh-01"`)
@@ -68,8 +65,12 @@ func TestHistoricalTrendQueriesInjectScopeIntoEverySelectorLeaf(t *testing.T) {
 			if !strings.Contains(q, ") == (1)") {
 				t.Fatalf("physical/sensor query[%d] missing single-producer uniqueness guard: %s", i, q)
 			}
+		} else if i < 17 {
+			if !strings.Contains(q, "count((hami_webui_container_allocated_slots") {
+				t.Fatalf("schema-2 container query[%d] missing allocation producer-count guard: %s", i, q)
+			}
 		} else if !strings.Contains(q, "count((hami_container_vgpu_allocated") {
-			t.Fatalf("container query[%d] missing raw allocation producer-count guard: %s", i, q)
+			t.Fatalf("container memory query[%d] missing raw allocation producer-count guard: %s", i, q)
 		}
 	}
 }
@@ -88,7 +89,7 @@ func TestContainerMemoryTrendQueryStaysCompactUnderLargeExternalScope(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	specs := buildContainerTrendSpecs("ml-training", "trainer-worker-0", "pytorch", "pod-uid-12345678-1234-1234-1234-1234567890ab", 1, 1)
+	specs := buildContainerTrendSpecs("ml-training", "trainer-worker-0", "pytorch", "pod-uid-12345678-1234-1234-1234-1234567890ab")
 	for _, spec := range specs {
 		rendered, err := spec.query.Render(scope)
 		if err != nil {
@@ -96,16 +97,6 @@ func TestContainerMemoryTrendQueryStaysCompactUnderLargeExternalScope(t *testing
 		}
 		if len(rendered) >= 12_000 {
 			t.Fatalf("%s rendered query length %d >= 12000 bytes (must stay well below VM 16384 limit)", spec.metric, len(rendered))
-		}
-	}
-	fallbackSpecs := buildContainerTrendSpecs("ml-training", "trainer-worker-0", "pytorch", "pod-uid-12345678-1234-1234-1234-1234567890ab", 0, 0)
-	for _, spec := range fallbackSpecs {
-		rendered, err := spec.query.Render(scope)
-		if err != nil {
-			t.Fatalf("fallback %s Render() error = %v", spec.metric, err)
-		}
-		if len(rendered) >= 12_000 {
-			t.Fatalf("fallback %s rendered query length %d >= 12000 bytes", spec.metric, len(rendered))
 		}
 	}
 }
