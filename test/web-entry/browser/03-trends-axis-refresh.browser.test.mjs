@@ -822,3 +822,102 @@ test('chart loading reserves the painted plot and legend rows on narrow hourly a
     })
   }
 })
+
+test('trend range switch never mixes windows and repeated same-window partial refreshes keep advancing in Chromium', async() => {
+  const target = await suite.getTarget()
+  await suite.withPage({ locale: 'en-US', timezoneId: 'UTC', viewport: { width: 1440, height: 1000 } }, async(page) => {
+    await page.clock.install()
+    await page.clock.setFixedTime(new Date('2026-10-07T12:00:00Z'))
+    const keys = [
+      'compute_allocation_percent',
+      'compute_utilization_percent',
+      'memory_allocation_percent',
+      'memory_utilization_percent',
+    ]
+    const errors = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    const requests = []
+    let nextValues = [10, 11, 12, 13]
+    const endpoint = /\/api\/v1\/telemetry\/trends/
+
+    await page.route(endpoint, async(route) => {
+      const params = new URL(route.request().url()).searchParams
+      const start = params.get('start')
+      const end = params.get('end')
+      requests.push([start, end])
+      if (nextValues === 503) {
+        return route.fulfill({ status: 503, json: { message: 'upstream unavailable' } })
+      }
+      const mid = new Date((Date.parse(start) + Date.parse(end)) / 2).toISOString()
+      const series = keys.map((metric, i) => (
+        nextValues[i] == null
+          ? { metric, state: { state: 'unknown', reason: 'query_failed' }, points: [] }
+          : { metric, state: { state: 'known' }, points: [start, mid, end].map((at) => ({ at, value: nextValues[i] })) }
+      ))
+      await route.fulfill({
+        json: {
+          scope: 'cluster',
+          stepSeconds: requests.length === 1 ? 60 : 180,
+          start,
+          end,
+          series,
+        },
+      })
+    })
+
+    const charts = page.locator('.home-bottom-trend-row .metric-chart')
+    const warningSelector = '.metric-chart__refresh--error'
+    const readChart = async(chart) => {
+      const stale = Boolean(await chart.locator(warningSelector).count())
+      if (!await chart.locator('canvas').count()) {
+        return { stale, nums: [] }
+      }
+      await waitForChartPaint(chart)
+      await chart.locator('canvas').hover()
+      const tip = chart.locator('div[style*="9999999"]')
+      await tip.first().waitFor({ state: 'visible', timeout: 2500 })
+      const text = await tip.first().innerText()
+      await page.mouse.move(0, 0)
+      return { stale, nums: Array.from(text.matchAll(/(\d+(?:\.\d+)?)\s*%/g), (m) => Number(m[1])) }
+    }
+
+    const step = async(label, response, expectedNums, expectedWarnings = [false, false]) => {
+      const before = requests.length
+      nextValues = response
+      const pending = page.waitForResponse(endpoint, { timeout: 5000 })
+      if (!before) {
+        await page.goto(`${target}${deepRoute}`, { waitUntil: 'domcontentloaded' })
+      } else {
+        await selectTrendRange(page, '3h')
+      }
+      const reply = await pending
+      await reply.finished()
+      assert.equal(reply.status(), response === 503 ? 503 : 200, label)
+      await waitUntil(async() => await page.locator('.home-bottom-trend-row .metric-chart[aria-busy="false"]').count() === 2, label)
+      assert.equal(requests.length, before + 1, label)
+      assert.deepEqual(
+        requests.at(-1),
+        [before ? '2026-10-07T09:00:00Z' : '2026-10-07T11:00:00Z', '2026-10-07T12:00:00Z'],
+        label,
+      )
+      const shown = [await readChart(charts.first()), await readChart(charts.last())]
+      assert.deepEqual(shown.map((c) => c.nums), expectedNums, label)
+      assert.deepEqual(shown.map((c) => c.stale), expectedWarnings, label)
+    }
+
+    // 1. Baseline 1h, then 503 and all-series failures keep 1h charts with refresh-error badges.
+    await step('baseline 1h', [10, 11, 12, 13], [[10, 11], [12, 13]])
+    await step('3h HTTP 503 keeps 1h', 503, [[10, 11], [12, 13]], [true, true])
+    await step('3h all-series fail keeps 1h', [null, null, null, null], [[10, 11], [12, 13]], [true, true])
+
+    // 2. Cross-window partial success advances compute to 3h (70) and clears failed memory instead of mixing 1h memory.
+    await step('3h cross-window partial', [70, null, null, null], [[70], []])
+
+    // 3. Consecutive same-window partial refreshes advance (70 -> 80 -> 91), whole-group failure keeps 91 with warning, then full recovery.
+    await step('3h same-window partial advances 70 -> 80', [80, null, 72, 73], [[80], [72, 73]])
+    await step('3h same-window flipped partial advances to 91', [null, 91, 74, 75], [[91], [74, 75]])
+    await step('3h whole compute group fail retains 91 with warning', [null, null, 0, 76], [[91], [0, 76]], [true, false])
+    await step('3h full recovery', [95, 92, 76, 77], [[95, 92], [76, 77]])
+    assert.deepEqual(errors, [])
+  })
+})

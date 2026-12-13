@@ -132,6 +132,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
   let requestId = 0;
   let activeController = null;
   let resolvedScopeKey = null;
+  let displayedRange = null;
   let drawableGroups = new Set();
   let groupSteps = new Map();
   const metricGroups = groupIndicesBySection(metrics);
@@ -166,6 +167,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
 
     if (!hasRequiredScopeParams(currentScope, currentParams)) {
       resolvedScopeKey = null;
+      displayedRange = null;
       drawableGroups = new Set();
       groupSteps = new Map();
       data.value = initialSeries(metrics);
@@ -175,6 +177,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
 
     const sameScope = resolvedScopeKey === currentKey;
     if (!sameScope) {
+      displayedRange = null;
       drawableGroups = new Set();
       groupSteps = new Map();
       stepSeconds.value = null;
@@ -189,25 +192,37 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
     activeController = controller;
 
     try {
+      const from = formatQueryTimestamp(start);
+      const to = formatQueryTimestamp(end);
+      const range = JSON.stringify([from, to]);
       const reply = await client.getTelemetryTrends(
         {
           scope: currentScope,
           ...currentParams,
-          start: formatQueryTimestamp(start),
-          end: formatQueryTimestamp(end),
+          start: from,
+          end: to,
         },
         { signal: controller.signal },
       );
       if (controller.signal.aborted || myRequestId !== requestId) return;
 
       const projected = projectTrendSeries(reply, metrics);
+      // Never display a previous window beside a section from a new window.
+      // When every metric fails, keep the previous window as the displayed window.
+      const allFailed = projected.length > 0 && projected.every((item) => isFailedStatus(item.status));
+      const canReuse = sameScope && (range === displayedRange || allFailed);
+      if (!allFailed) displayedRange = range;
       const nextSeries = new Array(metrics.length);
       const parsedStep = Number(reply?.stepSeconds);
       const replyStep = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : null;
       for (const [gKey, indices] of metricGroups.entries()) {
-        const wasDrawable = sameScope && drawableGroups.has(gKey);
+        const wasDrawable = canReuse && drawableGroups.has(gKey);
         const groupProjected = indices.map((index) => projected[index]);
-        if (wasDrawable && groupProjected.some((item) => isFailedStatus(item.status))) {
+        if (
+          wasDrawable
+          && groupProjected.some((item) => isFailedStatus(item.status))
+          && !hasDrawableOutcome(groupProjected)
+        ) {
           for (const index of indices) {
             nextSeries[index] = {
               ...data.value[index],
