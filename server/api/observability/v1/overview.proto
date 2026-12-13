@@ -34,6 +34,9 @@ message InventoryResourceSummary {
   optional double memory_physical_bytes = 7;
   optional int32 compute_allocation_devices = 8;
   optional int32 compute_allocation_mig_excluded = 9;
+  optional int32 memory_allocation_devices = 10;
+  optional int32 utilization_devices = 11;
+  optional int32 memory_usage_devices = 12;
 }
 message InventoryNode {
   string name = 1;

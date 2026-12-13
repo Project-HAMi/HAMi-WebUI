@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,11 +205,30 @@ type goldenRangeQuerier struct {
 	circuitOpen bool
 }
 
-func (q goldenRangeQuerier) Range(_ context.Context, _ prom.Expr, _ promv1.Range) (prom.Result, error) {
+func (q goldenRangeQuerier) Range(_ context.Context, expr prom.Expr, _ promv1.Range) (prom.Result, error) {
 	if q.circuitOpen {
 		return prom.Result{}, prom.ErrCircuitOpen
 	}
 	end := q.at.Truncate(time.Minute)
+	rendered, _ := expr.Render(prom.Scope{})
+	if strings.Contains(rendered, `"hami_ratio_part"`) {
+		return prom.Result{Value: model.Matrix{
+			&model.SampleStream{
+				Metric: model.Metric{"hami_ratio_part": "num"},
+				Values: []model.SamplePair{
+					{Timestamp: model.Time(end.Add(-time.Minute).UnixMilli()), Value: 42.5},
+					{Timestamp: model.Time(end.UnixMilli()), Value: 50},
+				},
+			},
+			&model.SampleStream{
+				Metric: model.Metric{"hami_ratio_part": "den"},
+				Values: []model.SamplePair{
+					{Timestamp: model.Time(end.Add(-time.Minute).UnixMilli()), Value: 100},
+					{Timestamp: model.Time(end.UnixMilli()), Value: 100},
+				},
+			},
+		}}, nil
+	}
 	return prom.Result{Value: model.Matrix{
 		&model.SampleStream{
 			Values: []model.SamplePair{

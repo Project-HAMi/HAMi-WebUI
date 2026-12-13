@@ -4,7 +4,7 @@
     <div v-if="(note && notePlacement === 'above') || refreshError" class="metric-chart__status" role="status">
       <span v-if="note && notePlacement === 'above'" class="metric-chart__note">{{ note }}</span>
       <span v-if="refreshError" class="metric-chart__refresh metric-chart__refresh--error">
-        {{ $t('common.refreshFailedShowingPreviousResult') }}
+        {{ $t(isTimeSeries ? 'common.trendRefreshFailedShowingPreviousResult' : 'common.refreshFailedShowingPreviousResult') }}
       </span>
     </div>
 
@@ -76,6 +76,7 @@ const props = defineProps({
 
 const isLoading = computed(() => props.status === REQUEST_STATUS.LOADING);
 const isReady = computed(() => props.status === REQUEST_STATUS.READY);
+const isTimeSeries = computed(() => props.option?.xAxis?.type === 'time');
 
 const bodyRef = ref(null);
 const chartWidth = ref(600);

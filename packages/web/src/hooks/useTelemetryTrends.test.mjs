@@ -94,6 +94,7 @@ test('useTelemetryTrends aborts stale requests and preserves resolved data on re
   assert.equal(call, 2);
 
   await new Promise((r) => setTimeout(r, 10));
+  assert.equal(state.stepSeconds.value, Number(clusterGolden.stepSeconds));
   for (const item of state.data.value) {
     assert.equal(item.status, REQUEST_STATUS.READY);
     assert.equal(item.refreshing, false);
@@ -156,4 +157,38 @@ test('useTelemetryTrends preserves failed chart section on partial refresh witho
   }
 
   scope.stop();
+});
+
+test('projectTrendSeries preserves ratioUnit and finite point numerator/denominator pairs', () => {
+  const projected = projectTrendSeries({
+    series: [
+      {
+        metric: 'compute_allocation_percent',
+        unit: 'percent',
+        ratioUnit: 'shares',
+        state: { state: 'known' },
+        points: [
+          { at: '2026-10-06T12:00:00Z', value: 73.75, numerator: 5.9, denominator: 8 },
+          { at: '2026-10-06T12:01:00Z' },
+        ],
+      },
+      {
+        metric: 'compute_utilization_percent',
+        unit: 'percent',
+        ratioUnit: 'devices',
+        state: { state: 'known' },
+        points: [
+          { at: '2026-10-06T12:00:00Z', value: 33.4, denominator: 8 },
+        ],
+      },
+    ],
+  }, OVERVIEW_METRICS.slice(0, 2));
+
+  assert.equal(projected[0].ratioUnit, 'shares');
+  assert.equal(projected[0].data[0].numerator, 5.9);
+  assert.equal(projected[0].data[0].denominator, 8);
+  assert.equal(projected[0].data[1].numerator, undefined);
+  assert.equal(projected[1].ratioUnit, 'devices');
+  assert.equal(projected[1].data[0].numerator, undefined);
+  assert.equal(projected[1].data[0].denominator, 8);
 });

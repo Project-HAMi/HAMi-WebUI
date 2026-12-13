@@ -186,7 +186,6 @@ func (u *nodeUsage) fill(row *pb.NodeReply) {
 type nodeAllocations struct{ slots, compute, memory nodeAllocation }
 type nodeAllocation struct {
 	totalCapacity, pairedCapacity, used *big.Rat
-	hasCapacity                         bool
 }
 
 func (p *nodeAllocation) add(capacity resourceview.Quantity, used resourceview.OccupancyTotal, covered bool) {
@@ -194,7 +193,6 @@ func (p *nodeAllocation) add(capacity resourceview.Quantity, used resourceview.O
 	if !known {
 		return
 	}
-	p.hasCapacity = true
 	if p.totalCapacity == nil {
 		p.totalCapacity = new(big.Rat)
 	}
@@ -234,7 +232,7 @@ func wholeInt32Rat(value *big.Rat, multiply, divide int64) *int32 {
 }
 
 func (p nodeAllocation) amounts(multiply, divide int64) (*int32, *int32) {
-	if !p.hasCapacity {
+	if p.totalCapacity == nil {
 		return nil, nil
 	}
 	total := wholeInt32Rat(p.totalCapacity, multiply, divide)
@@ -250,13 +248,36 @@ func (p nodeAllocation) percent() *float64 {
 	}
 	// Keep the two accumulated rational quantities exact through division.
 	// Converting them separately can push 92 GiB / 640 GiB below 14.375%.
-	used := new(big.Rat)
-	if p.used != nil {
-		used.Set(p.used)
-	}
-	used.Mul(used, big.NewRat(100, 1))
+	used := new(big.Rat).Mul(p.used, big.NewRat(100, 1))
 	percent, _ := used.Quo(used, p.pairedCapacity).Float64()
 	return &percent
+}
+
+func (p nodeAllocation) pairedFloats() (*float64, *float64) {
+	if p.pairedCapacity == nil || p.pairedCapacity.Sign() <= 0 {
+		return nil, nil
+	}
+	usedVal, _ := p.used.Float64()
+	capVal, _ := p.pairedCapacity.Float64()
+	if !validFiniteNonNeg(usedVal) || !validFiniteNonNeg(capVal) || capVal <= 0 {
+		return nil, nil
+	}
+	return proto.Float64(usedVal), proto.Float64(capVal)
+}
+
+func (p nodeAllocation) pairedInt64() (*int64, *int64) {
+	if p.pairedCapacity == nil || p.pairedCapacity.Sign() <= 0 {
+		return nil, nil
+	}
+	usedRat, capRat := p.used, p.pairedCapacity
+	if usedRat.Sign() < 0 || !usedRat.IsInt() || !capRat.IsInt() || !usedRat.Num().IsInt64() || !capRat.Num().IsInt64() {
+		return nil, nil
+	}
+	u, c := usedRat.Num().Int64(), capRat.Num().Int64()
+	if u < 0 || c <= 0 {
+		return nil, nil
+	}
+	return proto.Int64(u), proto.Int64(c)
 }
 
 func (a *nodeAllocations) fill(row *pb.NodeReply) {
@@ -264,6 +285,8 @@ func (a *nodeAllocations) fill(row *pb.NodeReply) {
 	row.CoreUsed, row.CoreTotal = a.compute.amounts(100, 1)
 	row.MemoryUsed, row.MemoryTotal = a.memory.amounts(1, 1024*1024)
 	row.CoreAllocationPercent, row.MemoryAllocationPercent = a.compute.percent(), a.memory.percent()
+	row.CoreAllocatedShare, row.CoreCapacityShare = a.compute.pairedFloats()
+	row.MemoryAllocatedBytes, row.MemoryCapacityBytes = a.memory.pairedInt64()
 	if row.CoreUsed != nil {
 		row.CoreUsedKnown = proto.Bool(true)
 	}

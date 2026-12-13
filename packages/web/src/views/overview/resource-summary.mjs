@@ -35,9 +35,15 @@ export function readResourceInventory(reply) {
       memory: device.memoryUsageRatio == null ? null : device.memoryUsageRatio * 100 });
   }
   const models = physicalModelDistribution(devices, deviceCoverage);
+  let issueStatus = 'empty';
+  if (nodes.length || devices.length) {
+    issueStatus = issues.length === 0 && devices.length > 0 && health.healthy === 0 && health.unknown > 0
+      ? 'unknown'
+      : 'ready';
+  }
   return {
     nodes, models, devices: readings, issues, resourceSummary,
-    issueStatus: nodes.length || devices.length ? 'ready' : 'empty',
+    issueStatus,
     usageStatus: deviceCoverage.complete || devices.length ? 'ready' : 'error',
     summary: {
       nodes: { ...nodeInventory, schedulable: nodeInventory.count === undefined ? undefined : schedulable,
@@ -81,13 +87,18 @@ function readUtilizationGauge(base, ratio, inventoryStatus) {
   return { ...base, status: 'ready', used: percent, total: 100, percent };
 }
 
+function optionalDeviceCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 export function readOverviewGauges(summary, inventoryStatus = 'ready') {
-  const computeAllocDevices = Number.isSafeInteger(summary?.computeAllocationDevices)
-    ? summary.computeAllocationDevices
-    : undefined;
+  const computeAllocDevices = optionalDeviceCount(summary?.computeAllocationDevices);
   const computeAllocMigExcluded = Number.isSafeInteger(summary?.computeAllocationMigExcluded) && summary.computeAllocationMigExcluded > 0
     ? summary.computeAllocationMigExcluded
     : 0;
+  const memoryAllocDevices = optionalDeviceCount(summary?.memoryAllocationDevices);
+  const utilizationDevices = optionalDeviceCount(summary?.utilizationDevices);
+  const memoryUsageDevices = optionalDeviceCount(summary?.memoryUsageDevices);
   return [
     readPairedGauge(
       {
@@ -112,6 +123,7 @@ export function readOverviewGauges(summary, inventoryStatus = 'ready') {
         descriptionKey: 'dashboard.overviewMemAllocRateDescription',
         detailMode: 'ratio',
         unit: 'GiB',
+        includedDevices: memoryAllocDevices,
       },
       summary?.memoryAllocatedBytes,
       summary?.memoryCapacityBytes,
@@ -126,6 +138,7 @@ export function readOverviewGauges(summary, inventoryStatus = 'ready') {
         descriptionKey: 'dashboard.computeUsageRateDescription',
         detailMode: 'value',
         unit: '%',
+        includedDevices: utilizationDevices,
       },
       summary?.utilizationRatio,
       inventoryStatus,
@@ -138,6 +151,7 @@ export function readOverviewGauges(summary, inventoryStatus = 'ready') {
         descriptionKey: 'dashboard.overviewMemUsageRateDescription',
         detailMode: 'ratio',
         unit: 'GiB',
+        includedDevices: memoryUsageDevices,
       },
       summary?.memoryUsedBytes,
       summary?.memoryPhysicalBytes,
@@ -145,6 +159,26 @@ export function readOverviewGauges(summary, inventoryStatus = 'ready') {
       inventoryStatus,
     ),
   ];
+}
+
+// Describe whether an overview KPI covers a strict subset or an incomplete inventory.
+export function describeOverviewGaugeCoverage(gauge, deviceSummary) {
+  const included = gauge?.includedDevices;
+  const total = deviceSummary?.count;
+  const partial = Boolean(deviceSummary?.partial);
+  if (!Number.isSafeInteger(included) || included <= 0) {
+    return { mode: 'none' };
+  }
+  if (partial) {
+    if (Number.isSafeInteger(total) && total > 0 && included < total) {
+      return { mode: 'partial-subset', included, total };
+    }
+    return { mode: 'partial-all', included, total: Number.isSafeInteger(total) ? total : included };
+  }
+  if (Number.isSafeInteger(total) && total > 0 && included < total) {
+    return { mode: 'subset', included, total };
+  }
+  return { mode: 'none' };
 }
 
 // The unfiltered workload list counts these groups before it paginates items.

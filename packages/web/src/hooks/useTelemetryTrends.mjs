@@ -46,16 +46,22 @@ export function projectTrendSeries(reply, metricConfigs = []) {
     const data = Array.isArray(rawSeries?.points)
       ? rawSeries.points.map((point) => {
           const timestamp = Date.parse(point?.at);
+          const numerator = toFinitePointValue(point?.numerator);
+          const denominator = toFinitePointValue(point?.denominator);
           return {
             timestamp: Number.isFinite(timestamp) ? timestamp : null,
             value: toFinitePointValue(point?.value),
+            ...(numerator !== null ? { numerator } : {}),
+            ...(denominator !== null ? { denominator } : {}),
           };
         })
       : [];
     const status = classifySeriesStatus(rawSeries, data);
+    const ratioUnit = typeof rawSeries?.ratioUnit === 'string' ? rawSeries.ratioUnit : '';
     return {
       ...config,
       status,
+      ...(ratioUnit ? { ratioUnit } : {}),
       data: status === REQUEST_STATUS.READY || status === REQUEST_STATUS.MISSING ? data : [],
     };
   });
@@ -107,6 +113,7 @@ function hasRequiredScopeParams(scope, params) {
  */
 export function useTelemetryTrends({ scope, params, metrics = [], times, client = apiClient }) {
   const data = ref(initialSeries(metrics));
+  const stepSeconds = ref(null);
   let requestId = 0;
   let activeController = null;
   let resolvedScopeKey = null;
@@ -145,11 +152,15 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
       resolvedScopeKey = null;
       drawableGroups = new Set();
       data.value = initialSeries(metrics);
+      stepSeconds.value = null;
       return;
     }
 
     const sameScope = resolvedScopeKey === currentKey;
-    if (!sameScope) drawableGroups = new Set();
+    if (!sameScope) {
+      drawableGroups = new Set();
+      stepSeconds.value = null;
+    }
     data.value = metrics.map((config, index) => (
       sameScope && drawableGroups.has(groupKey(config))
         ? { ...data.value[index], refreshing: true, refreshError: null }
@@ -173,6 +184,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
 
       const projected = projectTrendSeries(reply, metrics);
       const nextSeries = new Array(metrics.length);
+      let appliedReply = false;
       for (const [gKey, indices] of metricGroups.entries()) {
         const wasDrawable = sameScope && drawableGroups.has(gKey);
         const groupProjected = indices.map((index) => projected[index]);
@@ -186,6 +198,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
           }
           continue;
         }
+        appliedReply = true;
         for (const index of indices) {
           nextSeries[index] = {
             ...projected[index],
@@ -197,6 +210,12 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
         else drawableGroups.delete(gKey);
       }
 
+      if (appliedReply) {
+        const parsedStep = Number(reply?.stepSeconds);
+        stepSeconds.value = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : null;
+      } else if (drawableGroups.size === 0) {
+        stepSeconds.value = null;
+      }
       data.value = nextSeries;
       resolvedScopeKey = currentKey;
     } catch (error) {
@@ -211,6 +230,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
         }
         if (!wasDrawable) drawableGroups.delete(gKey);
       }
+      if (drawableGroups.size === 0) stepSeconds.value = null;
       data.value = nextSeries;
       resolvedScopeKey = currentKey;
     } finally {
@@ -224,6 +244,7 @@ export function useTelemetryTrends({ scope, params, metrics = [], times, client 
 
   return {
     data,
+    stepSeconds,
     refresh: fetchTrends,
   };
 }

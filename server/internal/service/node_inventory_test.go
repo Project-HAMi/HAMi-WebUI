@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/big"
 	"testing"
 
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
@@ -343,6 +344,41 @@ func TestNodeInventoryUnresolvedDeviceMetadata(t *testing.T) {
 	overview, err := (&OverviewService{source: &src}).GetInventory(ctx, &view.InventoryRequest{})
 	if err != nil || len(overview.Nodes) != 1 || overview.Nodes[0].PhysicalDevices != nil || len(overview.Devices) != 0 {
 		t.Fatalf("overview leaked unresolved physical devices: %v, err = %v", overview, err)
+	}
+}
+
+func TestNodeInventoryPairedAllocationAmounts(t *testing.T) {
+	var alloc nodeAllocations
+	// Fractional Ascend template share (19/8 = 2.375 across 8 cards = 29.6875%) cannot fit in int32 percentage points,
+	// yet the paired share fields preserve exact numerator and denominator matching CoreAllocationPercent.
+	alloc.compute.add(
+		testMetric("8", "share"),
+		resourceview.OccupancyTotal{Rat: big.NewRat(19, 8)},
+		true,
+	)
+	alloc.memory.add(
+		testMetric("64Gi", "bytes"),
+		resourceview.OccupancyTotal{Rat: big.NewRat(12*1024*1024*1024, 1)},
+		true,
+	)
+	// Uncovered card increases legacy totalCapacity but must not enter pairedCapacity.
+	alloc.compute.add(testMetric("1", "share"), resourceview.OccupancyTotal{}, false)
+	alloc.memory.add(testMetric("64Gi", "bytes"), resourceview.OccupancyTotal{}, false)
+
+	row := &pb.NodeReply{}
+	alloc.fill(row)
+	if row.CoreUsed != nil {
+		t.Fatalf("legacy CoreUsed = %v, want nil for fractional share", *row.CoreUsed)
+	}
+	if row.CoreAllocatedShare == nil || math.Abs(*row.CoreAllocatedShare-2.375) > 1e-12 || row.CoreCapacityShare == nil || *row.CoreCapacityShare != 8 {
+		t.Fatalf("paired compute = (%v, %v), want (2.375, 8)", row.CoreAllocatedShare, row.CoreCapacityShare)
+	}
+	if row.CoreAllocationPercent == nil || math.Abs(*row.CoreAllocationPercent-29.6875) > 1e-12 {
+		t.Fatalf("CoreAllocationPercent = %v, want 29.6875", row.CoreAllocationPercent)
+	}
+	wantMemUsed, wantMemCap := int64(12*1024*1024*1024), int64(64*1024*1024*1024)
+	if row.MemoryAllocatedBytes == nil || *row.MemoryAllocatedBytes != wantMemUsed || row.MemoryCapacityBytes == nil || *row.MemoryCapacityBytes != wantMemCap {
+		t.Fatalf("paired memory bytes = (%v, %v), want (%d, %d)", row.MemoryAllocatedBytes, row.MemoryCapacityBytes, wantMemUsed, wantMemCap)
 	}
 }
 

@@ -69,16 +69,22 @@
         </template>
       </t-date-range-picker>
     </div>
-    <refresh-button
-      class="trend-time-filter-refresh"
-      compact
-      :refreshing="loading"
-      :disabled="loading"
-      :label="t('timeRange.refresh')"
-      :title="t(showCustomDateRangePicker ? 'timeRange.refreshCustom' : 'timeRange.refreshPreset')"
-      @click="refreshCurrentRange"
-      @keydown.capture="onPresetKeydown"
-    />
+    <div class="trend-time-filter-actions">
+      <span v-if="coarseStepInfo" class="trend-time-filter-step">
+        <span class="trend-time-filter-step__label">{{ coarseStepInfo.label }}</span>
+        <MetricHelp :description="coarseStepInfo.description" :help-label="coarseStepInfo.label" />
+      </span>
+      <refresh-button
+        class="trend-time-filter-refresh"
+        compact
+        :refreshing="loading"
+        :disabled="loading"
+        :label="t('timeRange.refresh')"
+        :title="t(showCustomDateRangePicker ? 'timeRange.refreshCustom' : 'timeRange.refreshPreset')"
+        @click="refreshCurrentRange"
+        @keydown.capture="onPresetKeydown"
+      />
+    </div>
     <span class="trend-time-filter-feedback" role="status" aria-atomic="true">{{ feedback }}</span>
   </div>
 </template>
@@ -90,6 +96,7 @@ import { MessagePlugin } from 'tdesign-vue-next';
 import { useI18n } from 'vue-i18n';
 import SegmentedControl from './SegmentedControl/index.vue';
 import RefreshButton from './RefreshButton.vue';
+import MetricHelp from './MetricHelp.vue';
 import useTrendTimeRange from './useTrendTimeRange.js';
 
 const props = defineProps({
@@ -105,6 +112,10 @@ const props = defineProps({
   maxRangeMs: {
     type: Number,
     default: Infinity,
+  },
+  stepSeconds: {
+    type: Number,
+    default: null,
   },
 });
 
@@ -126,6 +137,26 @@ const {
   { minRangeMs: props.minRangeMs, maxRangeMs: props.maxRangeMs },
 );
 const showCustomDateRangePicker = computed(() => currentDateRange.value === 'custom');
+const coarseStepInfo = computed(() => {
+  const secs = Number(props.stepSeconds);
+  if (!Number.isFinite(secs) || secs < 3600) return null;
+  const hours = secs / 3600;
+  if (Number.isInteger(hours)) {
+    return {
+      label: t('timeRange.coarseStepHoursLabel', { count: hours }),
+      description: t('timeRange.coarseStepNote', {
+        step: t('timeRange.coarseStepHours', { count: hours }),
+      }),
+    };
+  }
+  const minutes = Math.round(secs / 60);
+  return {
+    label: t('timeRange.coarseStepMinutesLabel', { count: minutes }),
+    description: t('timeRange.coarseStepNote', {
+      step: t('timeRange.coarseStepMinutes', { count: minutes }),
+    }),
+  };
+});
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const renderTimezone = (h) => h('span', { class: 'trend-time-filter-timezone' }, t('timeRange.timezone', { timezone }));
 const filterElement = ref(null);
@@ -329,7 +360,7 @@ const onCustomBlur = ({ e }) => {
 .trend-time-filter {
   container-type: inline-size;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) 32px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
   gap: 8px 12px;
   min-width: 0;
@@ -346,9 +377,29 @@ const onCustomBlur = ({ e }) => {
   }
 }
 
-.trend-time-filter-refresh {
+.trend-time-filter-actions {
   grid-column: 3;
   grid-row: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.trend-time-filter-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  color: var(--td-text-color-secondary);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+
+  &__label {
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 .trend-time-filter-presets {

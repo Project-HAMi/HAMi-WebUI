@@ -37,7 +37,10 @@ function validSummary(summary) {
     && optionalNonNegative(summary.memoryUsedBytes)
     && optionalNonNegative(summary.memoryPhysicalBytes)
     && optionalCount(summary.computeAllocationDevices)
-    && optionalCount(summary.computeAllocationMigExcluded);
+    && optionalCount(summary.computeAllocationMigExcluded)
+    && optionalCount(summary.memoryAllocationDevices)
+    && optionalCount(summary.utilizationDevices)
+    && optionalCount(summary.memoryUsageDevices);
 }
 
 export const physicalDeviceKey = ({ node, provider, deviceId }) => JSON.stringify([node, provider, deviceId]);
