@@ -8,7 +8,6 @@ import (
 
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
 	"google.golang.org/protobuf/proto"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 
 	pb "vgpu/api/v1"
@@ -184,33 +183,49 @@ func (u *nodeUsage) fill(row *pb.NodeReply) {
 
 type nodeAllocations struct{ slots, compute, memory nodeAllocation }
 type nodeAllocation struct {
-	totalCapacity, pairedCapacity, used resource.Quantity
+	totalCapacity, pairedCapacity, used *big.Rat
 	hasCapacity                         bool
 }
 
 func (p *nodeAllocation) add(capacity resourceview.Quantity, used resourceview.OccupancyTotal, covered bool) {
-	if _, known := capacity.KnownValue(); !known {
+	capRat, known := capacity.Rat()
+	if !known {
 		return
 	}
 	p.hasCapacity = true
-	p.totalCapacity.Add(*capacity.Value)
+	if p.totalCapacity == nil {
+		p.totalCapacity = new(big.Rat)
+	}
+	p.totalCapacity.Add(p.totalCapacity, capRat)
 	// The allocation percentage uses the same positive, paired capacities as the overview.
-	if covered && used.Unknown == 0 && capacity.Value.Sign() > 0 {
-		p.used.Add(used.Sum)
-		p.pairedCapacity.Add(*capacity.Value)
+	if covered && used.Unknown == 0 && capRat.Sign() > 0 {
+		if p.used == nil {
+			p.used = new(big.Rat)
+		}
+		if p.pairedCapacity == nil {
+			p.pairedCapacity = new(big.Rat)
+		}
+		p.used.Add(p.used, used.RatValue())
+		p.pairedCapacity.Add(p.pairedCapacity, capRat)
 	}
 }
 
 // Legacy callers express compute in integer percentage points and memory in
 // MiB. A fractional or overflowing result cannot be represented in those fields.
-func wholeInt32(value resource.Quantity, multiply, divide int64) *int32 {
-	v := value.DeepCopy()
-	v.Mul(multiply)
-	if v.CmpInt64(math.MaxInt32*divide) > 0 {
+func wholeInt32Rat(value *big.Rat, multiply, divide int64) *int32 {
+	if value == nil || divide <= 0 || value.Sign() < 0 {
 		return nil
 	}
-	n := v.Value() / divide
-	if v.CmpInt64(n*divide) != 0 {
+	scaled := new(big.Rat).Mul(value, big.NewRat(multiply, divide))
+	if !scaled.IsInt() {
+		return nil
+	}
+	num := scaled.Num()
+	if !num.IsInt64() {
+		return nil
+	}
+	n := num.Int64()
+	if n < 0 || n > math.MaxInt32 {
 		return nil
 	}
 	return proto.Int32(int32(n))
@@ -220,24 +235,25 @@ func (p nodeAllocation) amounts(multiply, divide int64) (*int32, *int32) {
 	if !p.hasCapacity {
 		return nil, nil
 	}
-	total := wholeInt32(p.totalCapacity, multiply, divide)
-	if p.pairedCapacity.IsZero() {
+	total := wholeInt32Rat(p.totalCapacity, multiply, divide)
+	if p.pairedCapacity == nil || p.pairedCapacity.Sign() == 0 {
 		return nil, total
 	}
-	return wholeInt32(p.used, multiply, divide), total
+	return wholeInt32Rat(p.used, multiply, divide), total
 }
 
 func (p nodeAllocation) percent() *float64 {
-	if p.pairedCapacity.IsZero() {
+	if p.pairedCapacity == nil || p.pairedCapacity.Sign() <= 0 {
 		return nil
 	}
-	// Keep the two accumulated decimal quantities exact through division.
+	// Keep the two accumulated rational quantities exact through division.
 	// Converting them separately can push 92 GiB / 640 GiB below 14.375%.
-	var used, capacity big.Rat
-	used.SetString(p.used.AsDec().String())
-	capacity.SetString(p.pairedCapacity.AsDec().String())
-	used.Mul(&used, big.NewRat(100, 1))
-	percent, _ := used.Quo(&used, &capacity).Float64()
+	used := new(big.Rat)
+	if p.used != nil {
+		used.Set(p.used)
+	}
+	used.Mul(used, big.NewRat(100, 1))
+	percent, _ := used.Quo(used, p.pairedCapacity).Float64()
 	return &percent
 }
 

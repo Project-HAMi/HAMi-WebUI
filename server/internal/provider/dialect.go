@@ -57,19 +57,13 @@ func UnknownQuantity(unit, source, scope, reason string) resourceview.Quantity {
 	return resourceview.Quantity{Unit: unit, State: UnknownState(source, scope, reason)}
 }
 
-// ExactRatQuantity parses an exact non-repeating decimal representation of a rational share.
+// ExactRatQuantity constructs a known Quantity backed by the exact rational num/den
+// (preserving repeating fractions such as Ascend 910A 2/30 without decimal rejection).
 func ExactRatQuantity(num, den int64, unit, source, scope string) (resourceview.Quantity, bool) {
-	if den <= 0 {
+	if den <= 0 || num < 0 {
 		return resourceview.Quantity{}, false
 	}
-	ratio := new(big.Rat).SetFrac64(num, den)
-	decimal := ratio.FloatString(9)
-	exact, ok := new(big.Rat).SetString(decimal)
-	if !ok || exact.Cmp(ratio) != 0 {
-		return resourceview.Quantity{}, false
-	}
-	val := resource.MustParse(decimal)
-	return resourceview.Quantity{Value: &val, Unit: unit, State: KnownState(source, scope)}, true
+	return resourceview.NewRatQuantity(big.NewRat(num, den), unit, KnownState(source, scope)), true
 }
 
 // SetPercentCompute sets ComputeCapacityShare from devcore percentage when known and exact.

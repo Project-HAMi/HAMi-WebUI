@@ -78,9 +78,11 @@ func TestRequestsTreatMissingFiltersAsEmpty(t *testing.T) {
 }
 
 type emptyFiltersPodRepo struct {
-	biz.NodeHolderReader
-
 	containers []*biz.Container
+}
+
+func (r *emptyFiltersPodRepo) NodeHolders(_ context.Context, _, _ string) (biz.NodeHolders, error) {
+	return biz.NodeHolders{Reservations: map[string]biz.DeviceReservation{}}, nil
 }
 
 func (r *emptyFiltersPodRepo) ListAll(context.Context) ([]*biz.Container, error) {

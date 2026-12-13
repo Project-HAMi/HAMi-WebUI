@@ -56,12 +56,8 @@ func TestExactRationalCoreAggregationAvoidsPrematureRounding(t *testing.T) {
 	}
 	resTwo := AggregateDeviceReservations(twoVir03)
 	key := DeviceReservationKey{NodeUID: "n1", DeviceID: "NPU-0"}
-	if got := resTwo[key]; got.Slots != 2 || got.Cores != 25 || got.MemoryMiB != 16384 || got.CoreUnknown {
-		t.Fatalf("AggregateDeviceReservations(2x vir03) = %+v, want slots=2 cores=25 mem=16384 known", got)
-	}
-	_, ratsTwo := AggregateDeviceReservationsExact(twoVir03)
-	if ratsTwo[key] == nil || ratsTwo[key].Cmp(big.NewRat(25, 1)) != 0 {
-		t.Fatalf("AggregateDeviceReservationsExact(2x vir03) rat = %v, want 25/1", ratsTwo[key])
+	if got := resTwo[key]; got.Slots != 2 || got.Cores != 25 || got.MemoryMiB != 16384 || got.CoreUnknown || got.CoreRat == nil || got.CoreRat.Cmp(big.NewRat(25, 1)) != 0 {
+		t.Fatalf("AggregateDeviceReservations(2x vir03) = %+v, want slots=2 cores=25 rat=25/1 mem=16384 known", got)
 	}
 	if vgpu, core, mem, known := ContainersStatisticsInfo(twoVir03, "NPU-0"); vgpu != 2 || core != 25 || mem != 16384 || !known {
 		t.Fatalf("ContainersStatisticsInfo(2x vir03) = (%d, %d, %d, %v), want (2, 25, 16384, true)", vgpu, core, mem, known)

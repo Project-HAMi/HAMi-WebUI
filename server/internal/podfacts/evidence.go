@@ -2,6 +2,7 @@ package podfacts
 
 import (
 	"fmt"
+	"math/big"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -120,7 +121,7 @@ func cloneAllocation(record Allocation, source string) (Allocation, error) {
 	}
 	out.Quantities = map[string]Quantity{}
 	for key, quantity := range record.Quantities {
-		if key == "" || (quantity.Value != nil && (quantity.Unit == "" || quantity.Value.Sign() < 0)) || quantity.State == nil {
+		if key == "" || (quantity.Value != nil && (quantity.Unit == "" || quantity.Value.Sign() < 0)) || (quantity.Exact != nil && quantity.Exact.Sign() < 0) || quantity.State == nil {
 			return Allocation{}, fmt.Errorf("invalid_quantity_evidence")
 		}
 		if err := resourceview.ValidateField(quantity.Value != nil, quantity.State, false); err != nil {
@@ -130,6 +131,9 @@ func cloneAllocation(record Allocation, source string) (Allocation, error) {
 		if quantity.Value != nil {
 			value := quantity.Value.DeepCopy()
 			quantity.Value = &value
+		}
+		if quantity.Exact != nil {
+			quantity.Exact = new(big.Rat).Set(quantity.Exact)
 		}
 		out.Quantities[key] = quantity
 	}

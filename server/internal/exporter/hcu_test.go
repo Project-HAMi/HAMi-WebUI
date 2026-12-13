@@ -63,8 +63,8 @@ func TestHCUContainerTelemetryJoinsRegisteredSerialAndKeepsMissingUsageAbsent(t 
 		{name: "missing workload telemetry", annotationCores: 25, wantCores: 25, memoryMiB: 8192},
 		{name: "exclusive whole-card allocation", present: true, busy: 80, used: 2 * 1024 * 1024 * 1024, annotationCores: 100, wantCores: 100, memoryMiB: 65536, wantMemoryUtil: 3.1},
 		// The plugin neither creates a vHCU nor marks the card for this shape,
-		// so the exporter never labels it; only the allocation is reported.
-		{name: "zero-core full-memory allocation without attribution", annotationCores: 0, wantCores: 100, memoryMiB: 65536},
+		// so the exporter never labels it; raw zero cores are preserved honestly.
+		{name: "zero-core full-memory allocation without attribution", annotationCores: 0, wantCores: 0, memoryMiB: 65536},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "hcu-node", Annotations: map[string]string{
@@ -132,8 +132,12 @@ func TestHCUContainerTelemetryJoinsRegisteredSerialAndKeepsMissingUsageAbsent(t 
 					assertTrackedGaugeValue(t, generator, gauge, labels, want)
 				}
 			}
-			if len(querier.queries) != 2 || querier.queries[0] != computeQuery || querier.queries[1] != memoryQuery {
-				t.Fatalf("queries must use only exporter workload identities, without physical-card fallback queries: %v", querier.queries)
+			if tt.wantCores > 0 {
+				if len(querier.queries) != 2 || querier.queries[0] != computeQuery || querier.queries[1] != memoryQuery {
+					t.Fatalf("queries must use only exporter workload identities, without physical-card fallback queries: %v", querier.queries)
+				}
+			} else if len(querier.queries) != 1 || querier.queries[0] != memoryQuery {
+				t.Fatalf("zero-core queries must use only exporter workload memory identity: %v", querier.queries)
 			}
 		})
 	}

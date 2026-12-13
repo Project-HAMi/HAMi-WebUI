@@ -102,6 +102,74 @@ func matchesWorkloadStatus(status, filter string) bool {
 	return filter == "" || filter == "all" || filter == status
 }
 
+type containerDeviceProjection struct {
+	id        string
+	vendor    string
+	ambiguous bool
+}
+
+// containerDeviceIndex builds a single per-request read-only lookup over all
+// registered devices so listing containers stays O(N+D+A) instead of scanning
+// nodes and devices under a lock for every container allocation.
+type containerDeviceIndex struct {
+	byNodeAlias   map[biz.DeviceReservationKey]containerDeviceProjection
+	byAliasUnique map[string]containerDeviceProjection
+}
+
+func newContainerDeviceIndex(devices []*biz.DeviceInfo) *containerDeviceIndex {
+	if len(devices) == 0 {
+		return nil
+	}
+	idx := &containerDeviceIndex{
+		byNodeAlias:   make(map[biz.DeviceReservationKey]containerDeviceProjection, len(devices)),
+		byAliasUnique: make(map[string]containerDeviceProjection, len(devices)),
+	}
+	record := func(m map[biz.DeviceReservationKey]containerDeviceProjection, key biz.DeviceReservationKey, proj containerDeviceProjection) {
+		if existing, ok := m[key]; ok {
+			if existing.ambiguous || existing.id != proj.id || existing.vendor != proj.vendor {
+				m[key] = containerDeviceProjection{ambiguous: true}
+			}
+			return
+		}
+		m[key] = proj
+	}
+	for _, d := range devices {
+		if d == nil || d.AliasId == "" {
+			continue
+		}
+		proj := containerDeviceProjection{id: d.Id, vendor: d.Provider}
+		if d.NodeUid != "" {
+			record(idx.byNodeAlias, biz.DeviceReservationKey{NodeUID: d.NodeUid, DeviceID: d.AliasId}, proj)
+		}
+		if existing, ok := idx.byAliasUnique[d.AliasId]; ok {
+			if existing.ambiguous || existing.id != proj.id || existing.vendor != proj.vendor {
+				idx.byAliasUnique[d.AliasId] = containerDeviceProjection{ambiguous: true}
+			}
+		} else {
+			idx.byAliasUnique[d.AliasId] = proj
+		}
+	}
+	return idx
+}
+
+func (idx *containerDeviceIndex) resolve(nodeUID, alias, fallbackID, fallbackVendor string) (string, string) {
+	if idx == nil || alias == "" {
+		return fallbackID, fallbackVendor
+	}
+	if nodeUID != "" {
+		proj, ok := idx.byNodeAlias[biz.DeviceReservationKey{NodeUID: nodeUID, DeviceID: alias}]
+		if !ok || proj.ambiguous {
+			return fallbackID, fallbackVendor
+		}
+		return proj.id, proj.vendor
+	}
+	proj, ok := idx.byAliasUnique[alias]
+	if !ok || proj.ambiguous {
+		return fallbackID, fallbackVendor
+	}
+	return proj.id, proj.vendor
+}
+
 func (s *ContainerService) GetAllContainers(ctx context.Context, req *pb.GetAllContainersReq) (*pb.ContainersReply, error) {
 	filters := req.GetFilters()
 	if filters == nil {
@@ -109,6 +177,7 @@ func (s *ContainerService) GetAllContainers(ctx context.Context, req *pb.GetAllC
 	}
 	var containers []*biz.Container
 	var scopedAliases map[string]*biz.DeviceInfo
+	var deviceIndex *containerDeviceIndex
 	if req.UseNodeAllocation {
 		if filters.NodeName == "" || filters.NodeUid == "" {
 			return nil, kratoserrors.BadRequest("INVALID_ARGUMENT", "Node allocation requires nodeName and nodeUid")
@@ -133,6 +202,9 @@ func (s *ContainerService) GetAllContainers(ctx context.Context, req *pb.GetAllC
 		containers, err = s.pod.ListAllContainers(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if devices, devErr := s.node.ListAllDevices(ctx); devErr == nil {
+			deviceIndex = newContainerDeviceIndex(devices)
 		}
 	}
 	var res = &pb.ContainersReply{Items: []*pb.ContainerReply{}}
@@ -179,14 +251,12 @@ func (s *ContainerService) GetAllContainers(ctx context.Context, req *pb.GetAllC
 		var vendors []string
 		for _, containerDevice := range container.ContainerDevices {
 			deviceID, vendor := containerDevice.UUID, containerDevice.Vendor
-			var device *biz.DeviceInfo
 			if scopedAliases != nil {
-				device = scopedAliases[containerDevice.UUID]
+				if device := scopedAliases[containerDevice.UUID]; device != nil {
+					deviceID, vendor = device.Id, device.Provider
+				}
 			} else {
-				device, _ = s.node.FindDeviceByAliasId(containerDevice.UUID)
-			}
-			if device != nil {
-				deviceID, vendor = device.Id, device.Provider
+				deviceID, vendor = deviceIndex.resolve(container.NodeUID, containerDevice.UUID, deviceID, vendor)
 			}
 
 			if deviceID == "" {
@@ -272,14 +342,15 @@ func (s *ContainerService) GetContainer(ctx context.Context, req *pb.GetContaine
 	} else {
 		ctrReply.Images = uniqueNonEmpty([]string{container.Image})
 	}
+	var deviceIndex *containerDeviceIndex
+	if devices, devErr := s.node.ListAllDevices(ctx); devErr == nil {
+		deviceIndex = newContainerDeviceIndex(devices)
+	}
 	var selected biz.ContainerDevices
 	var vendors []string
 	allocatedCoresRat := new(big.Rat)
 	for _, containerDevice := range container.ContainerDevices {
-		deviceID, vendor := containerDevice.UUID, containerDevice.Vendor
-		if device, err := s.node.FindDeviceByAliasId(containerDevice.UUID); err == nil {
-			deviceID, vendor = device.Id, device.Provider
-		}
+		deviceID, vendor := deviceIndex.resolve(container.NodeUID, containerDevice.UUID, containerDevice.UUID, containerDevice.Vendor)
 		if req.DeviceId != "" && req.DeviceId != deviceID && req.DeviceId != containerDevice.UUID {
 			continue
 		}

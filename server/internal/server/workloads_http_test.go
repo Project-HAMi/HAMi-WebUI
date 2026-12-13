@@ -35,8 +35,29 @@ type workloadsHTTPPodRepo struct {
 	meta       map[string]biz.PodOwnerMeta
 }
 
-func (r *workloadsHTTPPodRepo) NodeHolders(_ context.Context, _, _ string) (biz.NodeHolders, error) {
-	return biz.NodeHolders{}, nil
+func (r *workloadsHTTPPodRepo) NodeHolders(_ context.Context, node, uid string) (biz.NodeHolders, error) {
+	var matched []*biz.Container
+	reservations := make(map[string]biz.DeviceReservation)
+	for _, c := range r.containers {
+		if c.NodeName == node && c.NodeUID == uid {
+			matched = append(matched, c)
+			for _, cd := range c.ContainerDevices {
+				if cd.UUID == "" {
+					continue
+				}
+				entry := reservations[cd.UUID]
+				entry.Slots++
+				entry.Cores += cd.Usedcores
+				entry.MemoryMiB += cd.Usedmem
+				if cd.CoreAllocationUnknown {
+					entry.CoreUnknown = true
+					entry.CoreUnknownCount++
+				}
+				reservations[cd.UUID] = entry
+			}
+		}
+	}
+	return biz.NodeHolders{Reservations: reservations, Containers: matched}, nil
 }
 func (r *workloadsHTTPPodRepo) ListAll(context.Context) ([]*biz.Container, error) {
 	return r.containers, nil
@@ -347,7 +368,7 @@ func TestWorkloadsHTTPEndToEndContract(t *testing.T) {
 		service.NewDeviceConfigService(devicecatalog.Static{Current: &devicecatalog.Snapshot{State: devicecatalog.StateLoaded}}),
 		service.NewOverviewService(snapSource),
 		service.NewTelemetryServiceWithReader(telemetry.NewHistoricalObservationReaderWithQuerier(goldenRangeQuerier{})),
-		service.NewAboutService(nil, nodeUC, goldenClusterRepo{}, logger),
+		service.NewAboutService(nil, snapSource, goldenClusterRepo{}, logger),
 	)
 
 	get := func(path string, wantCode int) []byte {

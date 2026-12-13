@@ -137,9 +137,32 @@ func TestContainerServicePreservesResourceLimits(t *testing.T) {
 }
 
 type containerTestPodRepo struct {
-	biz.NodeHolderReader
-
 	containers []*biz.Container
+}
+
+func (r *containerTestPodRepo) NodeHolders(_ context.Context, node, uid string) (biz.NodeHolders, error) {
+	var matched []*biz.Container
+	reservations := make(map[string]biz.DeviceReservation)
+	for _, c := range r.containers {
+		if c.NodeName == node && c.NodeUID == uid {
+			matched = append(matched, c)
+			for _, cd := range c.ContainerDevices {
+				if cd.UUID == "" {
+					continue
+				}
+				entry := reservations[cd.UUID]
+				entry.Slots++
+				entry.Cores += cd.Usedcores
+				entry.MemoryMiB += cd.Usedmem
+				if cd.CoreAllocationUnknown {
+					entry.CoreUnknown = true
+					entry.CoreUnknownCount++
+				}
+				reservations[cd.UUID] = entry
+			}
+		}
+	}
+	return biz.NodeHolders{Reservations: reservations, Containers: matched}, nil
 }
 
 func (r *containerTestPodRepo) ListAll(context.Context) ([]*biz.Container, error) {
@@ -166,4 +189,100 @@ func (r *containerTestNodeRepo) ListAllDevices(context.Context) ([]*biz.DeviceIn
 
 func (r *containerTestNodeRepo) FindDeviceByAliasId(aliasID string) (*biz.DeviceInfo, error) {
 	return &biz.DeviceInfo{Id: aliasID, AliasId: aliasID}, nil
+}
+
+type containerIndexedNodeRepo struct {
+	devices         []*biz.DeviceInfo
+	listDevicesErr  error
+	listCalls       int
+	findByAliasCall int
+}
+
+func (r *containerIndexedNodeRepo) ListAll(context.Context) ([]*biz.Node, error) { return nil, nil }
+func (r *containerIndexedNodeRepo) GetNode(context.Context, string) (*biz.Node, error) {
+	return nil, nil
+}
+func (r *containerIndexedNodeRepo) ListAllDevices(context.Context) ([]*biz.DeviceInfo, error) {
+	r.listCalls++
+	if r.listDevicesErr != nil {
+		return nil, r.listDevicesErr
+	}
+	return r.devices, nil
+}
+func (r *containerIndexedNodeRepo) FindDeviceByAliasId(string) (*biz.DeviceInfo, error) {
+	r.findByAliasCall++
+	return nil, context.Canceled
+}
+
+func TestContainerDeviceIndexScopesByNodeUIDAndAvoidsAmbiguousFallback(t *testing.T) {
+	nodeRepo := &containerIndexedNodeRepo{
+		devices: []*biz.DeviceInfo{
+			{Id: "GPU-node-a", AliasId: "shared-alias", NodeUid: "uid-a", Provider: biz.NvidiaGPUDevice},
+			{Id: "GPU-node-b", AliasId: "shared-alias", NodeUid: "uid-b", Provider: biz.NvidiaGPUDevice},
+			{Id: "DCU-unique", AliasId: "unique-alias", NodeUid: "uid-a", Provider: biz.HygonGPUDevice},
+		},
+	}
+	podRepo := &containerTestPodRepo{
+		containers: []*biz.Container{
+			{
+				Name: "c-uid-a", PodName: "p-a", PodUID: "pod-a", Namespace: "ns", NodeUID: "uid-a",
+				ContainerDevices: biz.ContainerDevices{{UUID: "shared-alias", Vendor: "raw-v", Usedmem: 1024, Usedcores: 10}},
+			},
+			{
+				Name: "c-stale-uid", PodName: "p-stale", PodUID: "pod-stale", Namespace: "ns", NodeUID: "uid-gone",
+				ContainerDevices: biz.ContainerDevices{{UUID: "shared-alias", Vendor: "raw-v", Usedmem: 1024, Usedcores: 10}},
+			},
+			{
+				Name: "c-no-uid-conflict", PodName: "p-conflict", PodUID: "pod-conflict", Namespace: "ns",
+				ContainerDevices: biz.ContainerDevices{{UUID: "shared-alias", Vendor: "raw-v", Usedmem: 1024, Usedcores: 10}},
+			},
+			{
+				Name: "c-no-uid-unique", PodName: "p-unique", PodUID: "pod-unique", Namespace: "ns",
+				ContainerDevices: biz.ContainerDevices{{UUID: "unique-alias", Vendor: "raw-v", Usedmem: 1024, Usedcores: 10}},
+			},
+		},
+	}
+	svc := NewContainerService(
+		biz.NewNodeUsecase(nodeRepo, log.DefaultLogger),
+		biz.NewPodUseCase(podRepo, log.DefaultLogger),
+	)
+
+	reply, err := svc.GetAllContainers(context.Background(), &pb.GetAllContainersReq{})
+	if err != nil {
+		t.Fatalf("GetAllContainers failed: %v", err)
+	}
+	if nodeRepo.listCalls != 1 || nodeRepo.findByAliasCall != 0 {
+		t.Fatalf("listCalls=%d findByAliasCall=%d, want 1 and 0", nodeRepo.listCalls, nodeRepo.findByAliasCall)
+	}
+	byName := map[string]*pb.ContainerReply{}
+	for _, item := range reply.Items {
+		byName[item.Name] = item
+	}
+	if got := byName["c-uid-a"]; len(got.DeviceIds) != 1 || got.DeviceIds[0] != "GPU-node-a" || got.Vendor != biz.NvidiaGPUDevice {
+		t.Fatalf("c-uid-a = %+v, want GPU-node-a / NVIDIA", got)
+	}
+	if got := byName["c-stale-uid"]; len(got.DeviceIds) != 1 || got.DeviceIds[0] != "shared-alias" || got.Vendor != "raw-v" {
+		t.Fatalf("c-stale-uid must not cross node generations: %+v", got)
+	}
+	if got := byName["c-no-uid-conflict"]; len(got.DeviceIds) != 1 || got.DeviceIds[0] != "shared-alias" || got.Vendor != "raw-v" {
+		t.Fatalf("c-no-uid-conflict must preserve raw identity on conflict: %+v", got)
+	}
+	if got := byName["c-no-uid-unique"]; len(got.DeviceIds) != 1 || got.DeviceIds[0] != "DCU-unique" || got.Vendor != biz.HygonGPUDevice {
+		t.Fatalf("c-no-uid-unique = %+v, want DCU-unique / DCU", got)
+	}
+
+	// DeviceId filter works identically on indexed resolution.
+	filtered, err := svc.GetAllContainers(context.Background(), &pb.GetAllContainersReq{
+		Filters: &pb.GetAllContainersReq_Filters{DeviceId: "GPU-node-a"},
+	})
+	if err != nil || len(filtered.Items) != 1 || filtered.Items[0].Name != "c-uid-a" {
+		t.Fatalf("filtered DeviceId=GPU-node-a = (%+v, %v), want [c-uid-a]", filtered.GetItems(), err)
+	}
+
+	// Device listing error falls back to raw UUID and vendor without failing the list.
+	nodeRepo.listDevicesErr = context.DeadlineExceeded
+	fallbackReply, err := svc.GetAllContainers(context.Background(), &pb.GetAllContainersReq{})
+	if err != nil || len(fallbackReply.Items) != 4 {
+		t.Fatalf("fallback GetAllContainers = (len=%d, err=%v), want 4 items", len(fallbackReply.GetItems()), err)
+	}
 }

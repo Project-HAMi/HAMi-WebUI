@@ -126,14 +126,22 @@ func TestDecodePodDevicesRejectsMalformedAllocations(t *testing.T) {
 	}
 }
 
-// Valid shapes keep decoding as before: a trailing separator, an optional fifth field and a zero core request.
+// Valid shapes keep decoding cleanly while preserving raw zero core reservations.
 func TestDecodeContainerDevicesKeepsValidShapes(t *testing.T) {
 	got, err := DecodeContainerDevices("GPU-1,NVIDIA,1024,0,2:GPU-2,NVIDIA,2048,30:", "1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(got) != 2 || got[0].UUID != "GPU-1" || got[0].Usedcores != 100 || got[1].Usedmem != 2048 || got[1].Usedcores != 30 || got[1].Priority != "1" {
+	if len(got) != 2 || got[0].UUID != "GPU-1" || got[0].Usedcores != 0 || got[1].Usedmem != 2048 || got[1].Usedcores != 30 || got[1].Priority != "1" {
 		t.Fatalf("devices = %+v", got)
+	}
+	dcu, err := DecodeDCUContainerDevices("DCU-0,DCU,4096,0", "", "node-a")
+	if err != nil || len(dcu) != 1 || dcu[0].Usedcores != 0 {
+		t.Fatalf("DecodeDCUContainerDevices zero cores = (%+v, %v)", dcu, err)
+	}
+	mx, err := DecodeMetaxContainerDevices("MX-0,Metax-SGPU,4096,0")
+	if err != nil || len(mx) != 1 || mx[0].Usedcores != 0 || mx[0].Priority != "" {
+		t.Fatalf("DecodeMetaxContainerDevices zero cores = (%+v, %v)", mx, err)
 	}
 }
 

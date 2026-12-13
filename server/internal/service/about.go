@@ -15,6 +15,7 @@ import (
 	"vgpu/internal/biz"
 	"vgpu/internal/buildinfo"
 	"vgpu/internal/data/prom"
+	"vgpu/internal/resourceview"
 
 	"github.com/go-kratos/kratos/v2/log"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
@@ -68,7 +69,7 @@ type globalUpCacheEntry struct {
 type AboutService struct {
 	snapshots     singleflight.Group
 	promClient    *prom.Client
-	nodeUsecase   *biz.NodeUsecase
+	source        resourceview.SnapshotSource
 	cluster       biz.ClusterRepo
 	log           *log.Helper
 	now           func() time.Time
@@ -76,13 +77,17 @@ type AboutService struct {
 	globalProbe   globalUpCacheEntry
 }
 
-func NewAboutService(promClient *prom.Client, nodeUsecase *biz.NodeUsecase, cluster biz.ClusterRepo, logger log.Logger) *AboutService {
+func NewAboutService(promClient *prom.Client, source *resourceview.ObservedSnapshotSource, cluster biz.ClusterRepo, logger log.Logger) *AboutService {
+	var snapSource resourceview.SnapshotSource
+	if source != nil {
+		snapSource = source
+	}
 	return &AboutService{
-		promClient:  promClient,
-		nodeUsecase: nodeUsecase,
-		cluster:     cluster,
-		log:         log.NewHelper(log.With(logger, "module", "service/about")),
-		now:         time.Now,
+		promClient: promClient,
+		source:     snapSource,
+		cluster:    cluster,
+		log:        log.NewHelper(log.With(logger, "module", "service/about")),
+		now:        time.Now,
 	}
 }
 
@@ -186,7 +191,15 @@ func (s *AboutService) readSnapshot(ctx context.Context, headerFP string, pinErr
 			backendInfo, promErr = s.promClient.BackendInfo(ctx)
 		}()
 	}
-	nodes, nodeErr := s.nodeUsecase.ListAllNodes(ctx)
+	var kubelets []*pb.KubeletVersion
+	var nodeErr error
+	if s.source != nil {
+		var snapshot resourceview.Snapshot
+		snapshot, nodeErr = s.source.Snapshot(ctx)
+		if nodeErr == nil {
+			kubelets = kubeletVersions(resourceview.GroupPhysicalDevices(snapshot).AcceleratorNodes)
+		}
+	}
 	wg.Wait()
 
 	if buildErr != nil {
@@ -233,7 +246,7 @@ func (s *AboutService) readSnapshot(ctx context.Context, headerFP string, pinErr
 	return &pb.AboutReply{
 		Webui:             &pb.WebUIBuild{Version: buildinfo.Version, Commit: buildinfo.Commit},
 		Hami:              hami,
-		Kubelets:          kubeletVersions(nodes),
+		Kubelets:          kubelets,
 		KubernetesVersion: serverVersion,
 		Prometheus: &pb.PrometheusStatus{
 			Reachable:          buildErr == nil || refreshErr == nil || promErr == nil || targetsSucceeded || scopeUpSucceeded,
@@ -483,11 +496,11 @@ func hamiSupport(version string) string {
 	return hamiUnsupported
 }
 
-func kubeletVersions(nodes []*biz.Node) []*pb.KubeletVersion {
+func kubeletVersions(nodes []resourceview.Node) []*pb.KubeletVersion {
 	counts := map[string]int32{}
 	for _, node := range nodes {
-		if node != nil && node.KubeletVersion != "" {
-			counts[node.KubeletVersion]++
+		if node.SystemInfo.KubeletVersion != "" {
+			counts[node.SystemInfo.KubeletVersion]++
 		}
 	}
 	versions := make([]*pb.KubeletVersion, 0, len(counts))

@@ -122,7 +122,7 @@ func (inventoryDialect) ExtractPodAllocations(ctx provider.PodAllocationContext)
 			if gpu.Mode == ModeHamiCore && modes[device.UUID] == ModeHamiCore {
 				record.AllocationMode = provider.FactString("soft")
 				record.States["allocationMode"] = provider.KnownState("hami_annotation_and_node_registration", "container")
-				unlimited := device.RecordedCores == 0
+				unlimited := device.Usedcores == 0
 				record.ComputeUnlimited = &unlimited
 				record.States["computeUnlimited"] = provider.KnownState("hami_annotation_and_node_registration", "container")
 				if unlimited {

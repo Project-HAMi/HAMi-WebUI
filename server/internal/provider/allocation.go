@@ -260,7 +260,7 @@ func DecodeStandardPodAllocation(ctx PodAllocationContext, spec StandardAllocati
 				States:      map[string]*viewv1.FieldState{},
 				Quantities: map[string]podfacts.Quantity{
 					"memory":  FactQuantity(int64(device.Usedmem)*1024*1024, "bytes"),
-					"compute": FactQuantity(int64(device.RecordedCores), "percent"),
+					"compute": FactQuantity(int64(device.Usedcores), "percent"),
 					"slots":   FactQuantity(1, "slots"),
 				},
 			}

@@ -51,6 +51,7 @@ const completeAllocation = (device, records) => {
 
   let memory = 0;
   let cores = 0;
+  let hasUnlimitedSoft = false;
   for (const record of records) {
     const allocatedMemory = readAllocationNumber(record.allocatedMem);
     const allocatedCores = readAllocationNumber(record.allocatedCores);
@@ -58,11 +59,12 @@ const completeAllocation = (device, records) => {
       || record.allocatedCoresKnown !== true
       || !modeShapes[device.mode].has(record.allocationShape)) return false;
     if (record.allocationShape === 'mig' && !validPlacement(record)) return false;
+    if (record.allocationShape === 'soft' && allocatedCores === 0) hasUnlimitedSoft = true;
     memory += allocatedMemory;
     cores += allocatedCores;
   }
   const deviceCores = readAllocationNumber(device.coreUsed);
-  return device.coreUsedKnown === true
+  return (device.coreUsedKnown === true || hasUnlimitedSoft)
     && readAllocationNumber(device.memoryUsed) === memory
     && deviceCores !== undefined
     && Math.abs(deviceCores - cores) <= coreRoundingTolerance(records.length);

@@ -33,9 +33,9 @@ const (
 )
 
 type ContainerDevice struct {
-	Idx       int
-	UUID      string
-	Type      string
+	Idx          int
+	UUID         string
+	Type         string
 	Usedmem      int32
 	Usedcores    int32
 	UsedCoresRat *big.Rat
@@ -49,6 +49,7 @@ type ContainerDevice struct {
 	Template    string
 	// Where a MIG device sits in the GPU's placement space; Size 0 when absent.
 	MigPlacement          MigPlacement
+	ComputeUnlimited      bool
 	CoreAllocationUnknown bool
 	CoreReason            string
 	Ascend                *AscendFacts

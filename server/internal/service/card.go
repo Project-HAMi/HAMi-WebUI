@@ -34,6 +34,104 @@ func NewCardService(node *biz.NodeUsecase, pod *biz.PodUseCase, source *resource
 	return &CardService{node: node, pod: pod, source: snapSource, obsReader: obsReader}
 }
 
+type cardNodeHoldersEntry struct {
+	holders    *biz.NodeHolders
+	unreadable map[string]bool
+}
+
+type cardReservationLookup struct {
+	pod      *biz.PodUseCase
+	devices  []*biz.DeviceInfo
+	scoped   *cardNodeHoldersEntry
+	byNode   map[string]*cardNodeHoldersEntry // nil value records a failed NodeHolders lookup
+	fallback map[biz.DeviceReservationKey]biz.DeviceReservation
+}
+
+func newCardReservationLookup(pod *biz.PodUseCase, devices []*biz.DeviceInfo) *cardReservationLookup {
+	return &cardReservationLookup{
+		pod:     pod,
+		devices: devices,
+		byNode:  make(map[string]*cardNodeHoldersEntry),
+	}
+}
+
+func (l *cardReservationLookup) loadFallback(ctx context.Context) (map[biz.DeviceReservationKey]biz.DeviceReservation, error) {
+	if l.fallback != nil {
+		return l.fallback, nil
+	}
+	containers, err := l.pod.ListAllContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	l.fallback = biz.AggregateDeviceReservations(containers)
+	return l.fallback, nil
+}
+
+func (l *cardReservationLookup) nodeEntry(ctx context.Context, nodeName, nodeUID string) *cardNodeHoldersEntry {
+	if entry, seen := l.byNode[nodeUID]; seen {
+		return entry
+	}
+	holders, err := l.pod.NodeHolders(ctx, nodeName, nodeUID)
+	if err != nil {
+		l.byNode[nodeUID] = nil
+		return nil
+	}
+	entry := &cardNodeHoldersEntry{
+		holders:    &holders,
+		unreadable: holders.UnreadableDeviceIDs(l.devices, nodeName, nodeUID),
+	}
+	l.byNode[nodeUID] = entry
+	return entry
+}
+
+func (l *cardReservationLookup) resolve(ctx context.Context, device *biz.DeviceInfo, explicitComplete bool) (biz.DeviceReservation, *bool, bool, error) {
+	var entry *cardNodeHoldersEntry
+	if l.scoped != nil {
+		entry = l.scoped
+	} else if device.NodeName != "" && device.NodeUid != "" {
+		entry = l.nodeEntry(ctx, device.NodeName, device.NodeUid)
+	}
+	if entry != nil {
+		res := entry.holders.Reservations[device.AliasId]
+		complete := !entry.holders.UncertainDeviceIDs[device.AliasId] && !entry.unreadable[device.Id]
+		var completePtr *bool
+		if explicitComplete || !complete {
+			completePtr = &complete
+		}
+		return res, completePtr, res.HasInit, nil
+	}
+	reservations, err := l.loadFallback(ctx)
+	if err != nil {
+		return biz.DeviceReservation{}, nil, false, err
+	}
+	res := reservations[biz.DeviceReservationKey{NodeUID: device.NodeUid, DeviceID: device.AliasId}]
+	var completePtr *bool
+	if device.NodeName != "" && device.NodeUid != "" {
+		incomplete := false
+		completePtr = &incomplete
+	}
+	return res, completePtr, false, nil
+}
+
+func applyCardReservation(gpu *pb.GPUReply, res biz.DeviceReservation, complete *bool, hasInit bool, includeUnknownCount bool) {
+	gpu.VgpuUsed = res.Slots
+	gpu.CoreUsed = res.Cores
+	gpu.MemoryUsed = res.MemoryMiB
+	coreKnown := !res.CoreUnknown
+	gpu.CoreUsedKnown = &coreKnown
+	if includeUnknownCount {
+		unknownCount := res.CoreUnknownCount
+		gpu.CoreUnknownCount = &unknownCount
+	}
+	if hasInit {
+		v := true
+		gpu.HasInitReservation = &v
+	}
+	if complete != nil {
+		gpu.NodeAllocationComplete = complete
+	}
+}
+
 func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*pb.GPUsReply, error) {
 	filters := req.GetFilters()
 	if filters == nil {
@@ -44,12 +142,7 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 		return nil, err
 	}
 
-	// Fetch the container list once. StatisticsByDeviceId re-lists all containers
-	// on every call, so calling it per device turned this into an O(devices)
-	// re-scan; at large scale (100+ cards) that alone was seconds of work.
-	var reservations map[biz.DeviceReservationKey]biz.DeviceReservation
-	var scoped *biz.NodeHolders
-	var unreadable map[string]bool
+	lookup := newCardReservationLookup(s.pod, deviceInfos)
 	if filters.NodeUid != "" {
 		if filters.NodeName == "" {
 			return nil, kratoserrors.BadRequest("INVALID_ARGUMENT", "Node allocation requires nodeName and nodeUid")
@@ -58,19 +151,14 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 		if err != nil {
 			return nil, err
 		}
-		unreadable = holders.UnreadableDeviceIDs(deviceInfos, filters.NodeName, filters.NodeUid)
-		scoped = &holders
-	} else {
-		containers, err := s.pod.ListAllContainers(ctx)
-		if err != nil {
-			return nil, err
+		lookup.scoped = &cardNodeHoldersEntry{
+			holders:    &holders,
+			unreadable: holders.UnreadableDeviceIDs(deviceInfos, filters.NodeName, filters.NodeUid),
 		}
-		reservations = biz.AggregateDeviceReservations(containers)
 	}
 
 	var res = &pb.GPUsReply{List: []*pb.GPUReply{}}
 	for _, device := range deviceInfos {
-		gpu := &pb.GPUReply{}
 		nodeName := strings.Trim(filters.NodeName, " ")
 		if nodeName != "" && nodeName != device.NodeName {
 			continue
@@ -83,44 +171,34 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 		if deviceUid != "" && deviceUid != device.Id {
 			continue
 		}
-		if filters.NodeUid != "" {
-			if filters.NodeUid != device.NodeUid || filters.NodeName != device.NodeName {
-				continue
-			}
-			complete := !scoped.UncertainDeviceIDs[device.AliasId] && !unreadable[device.Id]
-			gpu.NodeAllocationComplete = &complete
+		if filters.NodeUid != "" && (filters.NodeUid != device.NodeUid || filters.NodeName != device.NodeName) {
+			continue
 		}
-		gpu.Uuid = device.Id
-		gpu.NodeName = device.NodeName
-		gpu.Type = device.Type
-		gpu.VgpuTotal = device.Count
-		gpu.CoreTotal = biz.PhysicalCoreBaselinePerDevice
-		gpu.MemoryTotal = device.Devmem
-		gpu.NodeUid = device.NodeUid
-		gpu.Health = device.Health
-		gpu.Mode = device.Mode
-		gpu.Unconfigured = device.Unconfigured
-		gpu.Vendor = device.Provider
-		gpu.MigProfiles = migProfiles(device.MigProfiles)
+
+		gpu := &pb.GPUReply{
+			Uuid:         device.Id,
+			NodeName:     device.NodeName,
+			Type:         device.Type,
+			VgpuTotal:    device.Count,
+			CoreTotal:    device.EffectiveCoreTotal(),
+			MemoryTotal:  device.Devmem,
+			NodeUid:      device.NodeUid,
+			Health:       device.Health,
+			Mode:         device.Mode,
+			Unconfigured: device.Unconfigured,
+			Vendor:       device.Provider,
+			MigProfiles:  migProfiles(device.MigProfiles),
+		}
 		if device.RegistrationID != "" && device.RegistrationID != device.Id {
 			regID := device.RegistrationID
 			gpu.RegistrationId = &regID
 		}
 
-		var coreKnown bool
-		if scoped != nil {
-			reservation := scoped.Reservations[device.AliasId]
-			gpu.VgpuUsed, gpu.CoreUsed, gpu.MemoryUsed = reservation.Slots, reservation.Cores, reservation.MemoryMiB
-			coreKnown = !reservation.CoreUnknown
-			if reservation.HasInit {
-				gpu.HasInitReservation = &reservation.HasInit
-			}
-		} else {
-			reservation := reservations[biz.DeviceReservationKey{NodeUID: device.NodeUid, DeviceID: device.AliasId}]
-			gpu.VgpuUsed, gpu.CoreUsed, gpu.MemoryUsed = reservation.Slots, reservation.Cores, reservation.MemoryMiB
-			coreKnown = !reservation.CoreUnknown
+		reservation, complete, hasInit, err := lookup.resolve(ctx, device, filters.NodeUid != "")
+		if err != nil {
+			return nil, err
 		}
-		gpu.CoreUsedKnown = &coreKnown
+		applyCardReservation(gpu, reservation, complete, hasInit, false)
 
 		res.List = append(res.List, gpu)
 	}
@@ -162,79 +240,34 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 		return nil, kratoserrors.Conflict("AMBIGUOUS_DEVICE_ID", "Multiple devices match this id; specify node_uid")
 	}
 	device := matched[0]
-	var (
-		vGPU, core, memory, coreUnknownCount int32
-		coreKnown                            bool
-		nodeAllocationComplete               *bool
-		hasInitReservation                   *bool
-	)
-	if device.AliasId != "" {
-		if device.NodeName != "" && device.NodeUid != "" {
-			if holders, err := s.pod.NodeHolders(ctx, device.NodeName, device.NodeUid); err == nil {
-				res := holders.Reservations[device.AliasId]
-				vGPU, core, memory = res.Slots, res.Cores, res.MemoryMiB
-				coreUnknownCount = res.CoreUnknownCount
-				coreKnown = !res.CoreUnknown
-				unreadable := holders.UnreadableDeviceIDs(devices, device.NodeName, device.NodeUid)
-				complete := !holders.UncertainDeviceIDs[device.AliasId] && !unreadable[device.Id]
-				nodeAllocationComplete = &complete
-				if res.HasInit {
-					hasInit := res.HasInit
-					hasInitReservation = &hasInit
-				}
-			} else {
-				// Transient informer lag on another Pod must not fail device identity or telemetry;
-				// fall back to node-scoped ListAllContainers and mark allocations incomplete.
-				containers, listErr := s.pod.ListAllContainers(ctx)
-				if listErr != nil {
-					return nil, listErr
-				}
-				res := biz.AggregateDeviceReservations(containers)[biz.DeviceReservationKey{
-					NodeUID:  device.NodeUid,
-					DeviceID: device.AliasId,
-				}]
-				vGPU, core, memory = res.Slots, res.Cores, res.MemoryMiB
-				coreUnknownCount = res.CoreUnknownCount
-				coreKnown = !res.CoreUnknown
-				complete := false
-				nodeAllocationComplete = &complete
-			}
-		} else {
-			containers, err := s.pod.ListAllContainers(ctx)
-			if err != nil {
-				return nil, err
-			}
-			res := biz.AggregateDeviceReservations(containers)[biz.DeviceReservationKey{
-				NodeUID:  device.NodeUid,
-				DeviceID: device.AliasId,
-			}]
-			vGPU, core, memory = res.Slots, res.Cores, res.MemoryMiB
-			coreUnknownCount = res.CoreUnknownCount
-			coreKnown = !res.CoreUnknown
-		}
-	}
 	telemetryDeviceID, obs, hasObs := s.devicePhysicalSnapshot(ctx, device)
 	reply := &pb.GPUReply{
-		Uuid:                   device.Id,
-		NodeName:               device.NodeName,
-		Type:                   device.Type,
-		VgpuTotal:              device.Count,
-		CoreTotal:              biz.PhysicalCoreBaselinePerDevice,
-		MemoryTotal:            device.Devmem,
-		NodeUid:                device.NodeUid,
-		Health:                 device.Health,
-		Mode:                   device.Mode,
-		Unconfigured:           device.Unconfigured,
-		Vendor:                 device.Provider,
-		MigProfiles:            migProfiles(device.MigProfiles),
-		NodeAllocationComplete: nodeAllocationComplete,
-		HasInitReservation:     hasInitReservation,
-		VgpuUsed:               vGPU,
-		CoreUsed:               core,
-		CoreUsedKnown:          &coreKnown,
-		CoreUnknownCount:       &coreUnknownCount,
-		MemoryUsed:             memory,
-		TelemetryDeviceId:      telemetryDeviceID,
+		Uuid:              device.Id,
+		NodeName:          device.NodeName,
+		Type:              device.Type,
+		VgpuTotal:         device.Count,
+		CoreTotal:         device.EffectiveCoreTotal(),
+		MemoryTotal:       device.Devmem,
+		NodeUid:           device.NodeUid,
+		Health:            device.Health,
+		Mode:              device.Mode,
+		Unconfigured:      device.Unconfigured,
+		Vendor:            device.Provider,
+		MigProfiles:       migProfiles(device.MigProfiles),
+		TelemetryDeviceId: telemetryDeviceID,
+	}
+	if device.AliasId != "" {
+		lookup := newCardReservationLookup(s.pod, devices)
+		reservation, complete, hasInit, err := lookup.resolve(ctx, device, true)
+		if err != nil {
+			return nil, err
+		}
+		applyCardReservation(reply, reservation, complete, hasInit, true)
+	} else {
+		coreKnown := false
+		var zeroUnknown int32
+		reply.CoreUsedKnown = &coreKnown
+		reply.CoreUnknownCount = &zeroUnknown
 	}
 	if device.RegistrationID != "" && device.RegistrationID != device.Id {
 		regID := device.RegistrationID

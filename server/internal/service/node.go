@@ -40,18 +40,18 @@ func (s *NodeService) GetAllNodes(ctx context.Context, req *pb.GetAllNodesReq) (
 	}
 
 	// Fetch containers once (StatisticsByDeviceId used to re-list per device).
-	// Memory capacity already comes from DeviceInfo.Devmem, HAMi's registered
-	// schedulable value. Compute capacity is the deterministic physical baseline
-	// assembled from the same inventory below.
+	// Memory capacity comes from DeviceInfo.Devmem, and compute capacity uses
+	// each device's registered budget when present (falling back to the physical
+	// baseline for legacy records without a registered budget).
 	containers, err := s.pod.ListAllContainers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	reservations, coreRats := biz.AggregateDeviceReservationsExact(containers)
+	reservations := biz.AggregateDeviceReservations(containers)
 
 	var res = &pb.NodesReply{List: []*pb.NodeReply{}}
 	for _, node := range nodes {
-		nodeReply := s.buildNodeReply(node, reservations, coreRats)
+		nodeReply := s.buildNodeReply(node, reservations)
 
 		if !matchesNodeFilters(nodeReply, filters) {
 			continue
@@ -101,14 +101,14 @@ func (s *NodeService) GetNode(ctx context.Context, req *pb.GetNodeReq) (*pb.Node
 		return nil, err
 	}
 
-	reservations, coreRats := biz.AggregateDeviceReservationsExact(containers)
-	return s.buildNodeReply(node, reservations, coreRats), nil
+	reservations := biz.AggregateDeviceReservations(containers)
+	return s.buildNodeReply(node, reservations), nil
 }
 
 // buildNodeReply assembles a node reply from in-memory state only. The caller
 // passes pre-aggregated per-device reservations so per-device lookups stay O(1)
 // rather than rescanning all containers for every device.
-func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.DeviceReservationKey]biz.DeviceReservation, coreRats map[biz.DeviceReservationKey]*big.Rat) *pb.NodeReply {
+func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.DeviceReservationKey]biz.DeviceReservation) *pb.NodeReply {
 	coreUsedKnown := true
 	nodeReply := &pb.NodeReply{
 		Name:                    node.Name,
@@ -132,14 +132,14 @@ func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.Device
 		nodeReply.Type = append(nodeReply.Type, device.Type)
 		if !device.Unconfigured {
 			vgpuTotal += device.Count
-			coreTotal += biz.PhysicalCoreBaselinePerDevice
+			coreTotal += device.EffectiveCoreTotal()
 			memoryTotal += device.Devmem
 		}
 		key := biz.DeviceReservationKey{NodeUID: device.NodeUid, DeviceID: device.AliasId}
 		reservation := reservations[key]
 		vgpuUsed += reservation.Slots
-		if rat := coreRats[key]; rat != nil {
-			coreRat.Add(coreRat, rat)
+		if reservation.CoreRat != nil {
+			coreRat.Add(coreRat, reservation.CoreRat)
 		} else {
 			coreRat.Add(coreRat, big.NewRat(int64(reservation.Cores), 1))
 		}

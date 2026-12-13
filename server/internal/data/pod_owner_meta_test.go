@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
+	"github.com/go-kratos/kratos/v2/log"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -26,6 +26,7 @@ import (
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/podfacts"
 	"vgpu/internal/provider/ascend"
+	"vgpu/internal/resourceview"
 	"vgpu/internal/service"
 )
 
@@ -888,10 +889,10 @@ func TestAscendEnpuModeWithNativeSidecarKeepsMemoryAndMarksCoresUnknown(t *testi
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "ascend", Name: "enpu-sidecar", UID: "pod-enpu", ResourceVersion: "13",
 			Annotations: map[string]string{
-				"hami.io/vgpu-node":                   "npu-enpu-node",
-				ascend.VNPUModeAnnotation:             "enpu",
+				"hami.io/vgpu-node":                     "npu-enpu-node",
+				ascend.VNPUModeAnnotation:               "enpu",
 				"hami.io/Ascend910B2-devices-allocated": "NPU-0,Ascend910B2,8192,0:;NPU-0,Ascend910B2,8192,0:;",
-				"huawei.com/Ascend910B2":               `[{"UUID":"NPU-0","temp":"vir03_1c_8g","memory":8192},{"UUID":"NPU-0","temp":"vir03_1c_8g","memory":8192}]`,
+				"huawei.com/Ascend910B2":                `[{"UUID":"NPU-0","temp":"vir03_1c_8g","memory":8192},{"UUID":"NPU-0","temp":"vir03_1c_8g","memory":8192}]`,
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -1166,4 +1167,168 @@ func TestAddPodIgnoresStaleCatalogReplayAgainstNewerCachedRV(t *testing.T) {
 			t.Fatal("stale assigned replay reinserted withdrawn Pod into r.pods")
 		}
 	})
+}
+
+func TestNvidiaZeroCoreAppAndInitParityAndConcurrentNodeAllocation(t *testing.T) {
+	ctx := context.Background()
+	makeNode := func() (*corev1.Node, []*biz.DeviceInfo) {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "gpu-node",
+				UID:             "gpu-node-uid",
+				ResourceVersion: "1",
+				Annotations: map[string]string{
+					"hami.io/node-nvidia-register": `[{"id":"GPU-a","count":4,"devmem":16384,"devcore":100,"type":"NVIDIA-T4","mode":"hami-core","health":true}]`,
+				},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:   corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")},
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		devs := []*biz.DeviceInfo{{
+			Id: "GPU-a", AliasId: "GPU-a", NodeName: "gpu-node", NodeUid: "gpu-node-uid",
+			Provider: biz.NvidiaGPUDevice, Type: "NVIDIA-T4", Mode: "hami-core",
+			Count: 4, Devmem: 16384, Devcore: 100, Health: true,
+		}}
+		return node, devs
+	}
+
+	appPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "app-zero", Namespace: "ml", UID: "pod-app-zero", ResourceVersion: "1",
+			Annotations: map[string]string{
+				"hami.io/vgpu-node":              "gpu-node",
+				"hami.io/vgpu-devices-allocated": "GPU-a,NVIDIA,4096,0:;",
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "gpu-node",
+			Containers: []corev1.Container{{
+				Name: "worker",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	initPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "init-zero", Namespace: "ml", UID: "pod-init-zero", ResourceVersion: "1",
+			Annotations: map[string]string{
+				"hami.io/vgpu-node":              "gpu-node",
+				"hami.io/vgpu-devices-allocated": "GPU-a,NVIDIA,4096,0:;;",
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "gpu-node",
+			InitContainers: []corev1.Container{{
+				Name: "prepare",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+				},
+			}},
+			Containers: []corev1.Container{{Name: "worker"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name: "prepare", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			}},
+		},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		pod       *corev1.Pod
+		isInit    bool
+		expectCtr bool
+	}{
+		{name: "app_container", pod: appPod, isInit: false, expectCtr: true},
+		{name: "active_init_container", pod: initPod, isInit: true, expectCtr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, devs := makeNode()
+			parsed, err := devicecatalog.Parse([]byte("nvidia:\n  resourceCountName: nvidia.com/gpu\n  resourceMemoryName: nvidia.com/gpumem\n  resourceCoreName: nvidia.com/gpucores\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap := &devicecatalog.Snapshot{}
+			snap.LoadParsed(parsed)
+			cat := &mutableCatalog{current: snap}
+			repo, snapSrc := startResourceTestSource(t, newResourceTestClient(node, tc.pod), cat, map[string]string{"NVIDIA": ""})
+			awaitContinuity(t, func() bool {
+				if !repo.data.continuity.nodes.snapshot().ready || !repo.data.continuity.pods.snapshot().ready {
+					return false
+				}
+				repo.mutex.RLock()
+				defer repo.mutex.RUnlock()
+				_, factOK := repo.facts.Get(tc.pod.UID)
+				return factOK && repo.pods[tc.pod.UID] != nil
+			})
+
+			logger := log.NewStdLogger(io.Discard)
+			nodeUC := biz.NewNodeUsecase(&nodeRepo{nodes: map[k8stypes.UID]*biz.Node{
+				node.UID: {Name: node.Name, Uid: string(node.UID), Devices: devs},
+			}}, logger)
+			podUC := biz.NewPodUseCase(repo, logger)
+			observed := resourceview.WithObservations(snapSrc, nil)
+			cardSvc := service.NewCardService(nodeUC, podUC, observed)
+			nodeSvc := service.NewNodeService(nodeUC, podUC, observed)
+			ctrSvc := service.NewContainerService(nodeUC, podUC)
+
+			// Exercise concurrent NodeHolders / Ledger.NodeAllocation reads under -race.
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 20 {
+						if _, err := repo.NodeHolders(ctx, node.Name, string(node.UID)); err != nil {
+							t.Errorf("concurrent NodeHolders: %v", err)
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+
+			list, err := cardSvc.GetAllGPUs(ctx, &pb.GetAllGpusReq{})
+			if err != nil || len(list.List) != 1 {
+				t.Fatalf("GetAllGPUs = (%+v, %v), want 1 card", list, err)
+			}
+			card := list.List[0]
+			if card.MemoryUsed != 4096 || card.CoreUsed != 0 || card.GetCoreUsedKnown() || card.GetHasInitReservation() != tc.isInit {
+				t.Fatalf("card list = %+v, want mem=4096 coreUsed=0 coreUsedKnown=false hasInit=%v", card, tc.isInit)
+			}
+
+			detail, err := cardSvc.GetGPU(ctx, &pb.GetGpuReq{Uid: "GPU-a"})
+			if err != nil {
+				t.Fatalf("GetGPU: %v", err)
+			}
+			if detail.MemoryUsed != 4096 || detail.CoreUsed != 0 || detail.GetCoreUsedKnown() || detail.GetCoreUnknownCount() != 1 {
+				t.Fatalf("card detail = %+v, want mem=4096 coreUsed=0 coreUsedKnown=false coreUnknownCount=1", detail)
+			}
+
+			nodeReply, err := nodeSvc.GetNode(ctx, &pb.GetNodeReq{Uid: string(node.UID), UseResourceInventory: true})
+			if err != nil {
+				t.Fatalf("GetNode: %v", err)
+			}
+			if nodeReply.GetMemoryUsed() != 4096 || nodeReply.CoreUsed != nil {
+				t.Fatalf("node detail = %+v, want mem=4096 coreUsed=nil", nodeReply)
+			}
+
+			if tc.expectCtr {
+				ctrs, err := ctrSvc.GetAllContainers(ctx, &pb.GetAllContainersReq{})
+				if err != nil || len(ctrs.Items) != 1 {
+					t.Fatalf("GetAllContainers = (%+v, %v), want 1 container", ctrs, err)
+				}
+				if got := ctrs.Items[0]; got.AllocatedCores != 0 || !got.GetAllocatedCoresKnown() || got.AllocationShape != biz.SplitShapeSoft {
+					t.Fatalf("container = %+v, want allocatedCores=0 known=true shape=soft", got)
+				}
+			}
+		})
+	}
 }

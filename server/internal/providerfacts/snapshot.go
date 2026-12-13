@@ -175,25 +175,15 @@ func acceleratorResource(name string, catalog *devicecatalog.Snapshot, dialects 
 func percentShare(q resourceview.Quantity) resourceview.Quantity {
 	q = q.DeepCopy()
 	q.Unit = "share"
-	if q.Value == nil {
+	if q.Value == nil && q.Exact == nil {
 		return q
 	}
-	original, ok := new(big.Rat).SetString(q.Value.AsDec().String())
+	original, ok := q.Rat()
 	if !ok {
 		return absent("share", "allocation", "device", "unverified")
 	}
 	ratio := new(big.Rat).Quo(original, big.NewRat(100, 1))
-	decimal := ratio.FloatString(9)
-	exact, _ := new(big.Rat).SetString(decimal)
-	if exact == nil || exact.Cmp(ratio) != 0 {
-		return absent("share", "allocation", "device", "unverified")
-	}
-	value, err := resource.ParseQuantity(decimal)
-	if err != nil {
-		return absent("share", "allocation", "device", "unverified")
-	}
-	q.Value = &value
-	return q
+	return resourceview.NewRatQuantity(ratio, "share", q.State)
 }
 func allocationQuantity(values map[string]podfacts.Quantity, key, unit string) resourceview.Quantity {
 	if value, ok := values[key]; ok {

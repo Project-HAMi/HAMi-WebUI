@@ -123,10 +123,21 @@ test('missing values and unknown shapes retain their records without inventing z
 });
 
 test('known zero compute remains unlimited, while confirmed empty allocations remain empty', () => {
-  const [unlimited] = build([device({ coreUsed: 0 })], [container({ devices: [allocation({ allocatedCores: 0 })] })]);
+  const [unlimited] = build([device({ coreUsed: 0, coreUsedKnown: false })], [container({ devices: [allocation({ allocatedCores: 0 })] })]);
   assert.equal(unlimited.allocationStatus, 'complete');
   assert.equal(unlimited.split.unlimited, 1);
   assert.equal(unlimited.containerCount, 1);
+
+  const [mixedUnlimited] = build(
+    [device({ vgpuUsed: 2, memoryUsed: 8192, coreUsed: 20, coreUsedKnown: false })],
+    [
+      container({ podUid: 'pod-a', devices: [allocation({ allocatedCores: 20 })] }),
+      container({ podUid: 'pod-b', devices: [allocation({ allocatedCores: 0 })] }),
+    ],
+  );
+  assert.equal(mixedUnlimited.allocationStatus, 'complete');
+  assert.equal(mixedUnlimited.split.unlimited, 1);
+  assert.equal(mixedUnlimited.containerCount, 2);
 
   const [empty] = build([device({ vgpuUsed: 0, memoryUsed: 0, coreUsed: 0 })], []);
   assert.equal(empty.allocationStatus, 'complete');

@@ -91,10 +91,17 @@ func TestNVIDIARegistrationCapacityIsSeparateFromPhysicalAndTelemetry(t *testing
 			t.Fatal("missing/invalid scalar lost identity or became zero")
 		}
 	}
+	// Omitted JSON health means false (HAMi DeviceInfo.Health uses omitempty),
+	// while omitted numeric capacities remain unknown and explicit null health stays unknown.
 	node.Annotations[nvidia.RegisterAnnos] = `[{"id":"GPU-a","type":"T4"}]`
 	row := build(node, testCatalog(), podfacts.Inventory{}).Devices[0]
-	if row.Healthy != nil || row.MemoryCapacityBytes.Value != nil || row.ComputeCapacityShare.Value != nil || row.States["health"].State != resourceview.Unknown {
-		t.Fatal("omitted false/zero became known")
+	if row.Healthy == nil || *row.Healthy || row.States["health"].State != resourceview.Known || row.MemoryCapacityBytes.Value != nil || row.ComputeCapacityShare.Value != nil {
+		t.Fatalf("omitted JSON health should decode as unhealthy while numeric fields stay unknown: %+v", row)
+	}
+	node.Annotations[nvidia.RegisterAnnos] = `[{"id":"GPU-a","type":"T4","health":null}]`
+	row = build(node, testCatalog(), podfacts.Inventory{}).Devices[0]
+	if row.Healthy != nil || row.States["health"].State != resourceview.Unknown {
+		t.Fatalf("explicit null health must remain unknown: %+v", row)
 	}
 	node.Annotations[nvidia.RegisterAnnos] = `[{"id":"GPU-a","type":"T4","count":0,"devmem":0,"devcore":0,"health":false}]`
 	row = build(node, testCatalog(), podfacts.Inventory{}).Devices[0]

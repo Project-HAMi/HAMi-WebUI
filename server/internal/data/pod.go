@@ -354,6 +354,9 @@ func bizPodDevices(gpus nvidia.Allocations, devices util.PodDevices) biz.PodDevi
 					allocated.ShapeReason = gpu.Reason
 					allocated.Template = gpu.Profile
 					allocated.MigPlacement = biz.MigPlacement{Start: gpu.Start, Size: gpu.Size}
+					allocated.ComputeUnlimited = gpu.Mode == nvidia.ModeHamiCore &&
+						gpus.RegisteredMode(device.UUID) == nvidia.ModeHamiCore &&
+						device.Usedcores == 0
 				}
 				converted[i][j] = allocated
 			}
@@ -811,7 +814,7 @@ func (r *podRepo) NodeHolders(_ context.Context, name, uid string) (biz.NodeHold
 				total := result.Reservations[d.UUID]
 				total.Slots++
 				total.MemoryMiB += d.Usedmem
-				if d.CoreAllocationUnknown {
+				if d.CoreAllocationUnknown || d.ComputeUnlimited {
 					total.CoreUnknown = true
 					total.CoreUnknownCount++
 				}
@@ -899,11 +902,11 @@ func addInitReservationsExact(h *biz.NodeHolders, coreRats map[string]*big.Rat, 
 		total.HasInit = true
 		total.Slots += int32(slots.Value.Value())
 		total.MemoryMiB += int32(memory.Value.Value() / (1 << 20))
-		if cores.Value == nil || cores.Unit != "percent" {
+		if (cores.Value == nil && cores.Exact == nil) || cores.Unit != "percent" {
 			total.CoreUnknown = true
 			total.CoreUnknownCount++
 		} else {
-			rat, ok := new(big.Rat).SetString(cores.Value.AsDec().String())
+			rat, ok := cores.Rat()
 			if !ok {
 				rat = big.NewRat(int64(math.Round(cores.Value.AsApproximateFloat64())), 1)
 			}

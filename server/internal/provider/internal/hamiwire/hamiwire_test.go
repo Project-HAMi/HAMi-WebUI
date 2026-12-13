@@ -19,14 +19,18 @@ func TestDecodeRegistrations7And9FieldsAndJSON(t *testing.T) {
 		t.Fatalf("unexpected 9-field record: %+v", recs9[0])
 	}
 
-	// JSON with omitempty-absent fields still keeps the record without fabricating unknown scalars.
-	jsonRecs, err := DecodeRegistrations(`[{"id":"dev-json","type":"ModelZ","count":4,"devmem":0}]`)
-	if err != nil || len(jsonRecs) != 1 {
-		t.Fatalf("JSON = (%+v, %v), want 1 record", jsonRecs, err)
+	// JSON with omitempty-absent health decodes health=false (Go omitempty bool),
+	// while omitted numeric fields stay unknown and explicit null/non-bool health stays unknown.
+	jsonRecs, err := DecodeRegistrations(`[{"id":"dev-json","type":"ModelZ","count":4,"devmem":0},{"id":"dev-null-health","type":"ModelZ","health":null},{"id":"dev-bad-health","type":"ModelZ","health":"yes"}]`)
+	if err != nil || len(jsonRecs) != 3 {
+		t.Fatalf("JSON = (%+v, %v), want 3 records", jsonRecs, err)
 	}
 	r := jsonRecs[0]
-	if r.Known["devcore"] || r.Known["health"] || !r.Known["count"] || !r.Known["devmem"] || r.Devmem != 0 {
+	if r.Known["devcore"] || !r.Known["health"] || r.Health || !r.Known["count"] || !r.Known["devmem"] || r.Devmem != 0 {
 		t.Fatalf("unexpected JSON field presence: %+v", r)
+	}
+	if jsonRecs[1].Known["health"] || jsonRecs[2].Known["health"] {
+		t.Fatalf("explicit null/invalid health must remain unknown: %+v", jsonRecs[1:])
 	}
 }
 
