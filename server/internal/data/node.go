@@ -38,6 +38,8 @@ type nodeRepo struct {
 	log             *log.Helper
 	mutex           sync.RWMutex
 	providers       []nodeProvider
+	hasHeaderFP     bool
+	lastHeaderFP    string
 }
 
 type nodeProvider struct {
@@ -145,12 +147,17 @@ func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
 	}
 	refreshCtx := baseCtx
 	if r.data != nil && r.data.promCl != nil {
-		pinnedCtx, _, pinErr := r.data.promCl.PinHeaders(baseCtx)
+		pinnedCtx, fp, pinErr := r.data.promCl.PinHeaders(baseCtx)
 		if pinErr != nil {
 			r.log.Warnw("msg", "skipping Prometheus enrichment for legacy node refresh: unable to pin routing headers", "err", pinErr)
 			cancel()
 		} else {
 			refreshCtx = pinnedCtx
+			if r.hasHeaderFP && r.lastHeaderFP != fp {
+				prevNodes = nil
+			}
+			r.hasHeaderFP = true
+			r.lastHeaderFP = fp
 		}
 	}
 
@@ -186,23 +193,41 @@ func (r *nodeRepo) refreshLocalNodes(stopCh <-chan struct{}) {
 				r.log.Warnf("list devices info error: %s", err)
 				if errors.Is(err, util.ErrTelemetryUnavailable) {
 					if prev := prevNodes[node.UID]; prev != nil {
+						var prevForProvider []*biz.DeviceInfo
 						for _, d := range prev.Devices {
 							if d.Provider == p.GetProvider() {
-								n[node.UID].Devices = append(n[node.UID].Devices, d)
+								prevForProvider = append(prevForProvider, d)
 							}
+						}
+						canReuse := len(prevForProvider) > 0
+						if canReuse {
+							if validator, ok := p.Provider.(provider.PreviousDevicesValidator); ok {
+								canReuse = validator.CanReusePreviousDevices(node, bizDevicesToUtil(prevForProvider))
+							}
+						}
+						if canReuse {
+							n[node.UID].Devices = append(n[node.UID].Devices, prevForProvider...)
 						}
 					}
 				}
 				continue
 			}
 			for _, device := range devices {
+				devmem := device.Devmem
+				if device.MemoryUnavailable {
+					prevMem := findPrevDeviceMemory(prevNodes[node.UID], p.GetProvider(), device)
+					if prevMem <= 0 {
+						continue
+					}
+					devmem = prevMem
+				}
 				n[node.UID].Devices = append(n[node.UID].Devices, &biz.DeviceInfo{
 					Index:          int(device.Index),
 					Id:             device.ID,
 					AliasId:        device.AliasId,
 					RegistrationID: device.RegistrationID,
 					Count:          device.Count,
-					Devmem:         device.Devmem,
+					Devmem:         devmem,
 					Devcore:        device.Devcore,
 					Type:           device.Type,
 					Numa:           device.Numa,
@@ -391,6 +416,38 @@ func (r *nodeRepo) ListAllDevices(context.Context) ([]*biz.DeviceInfo, error) {
 		deviceList = append(deviceList, node.Devices...)
 	}
 	return deviceList, nil
+}
+
+func bizDevicesToUtil(devices []*biz.DeviceInfo) []*util.DeviceInfo {
+	out := make([]*util.DeviceInfo, 0, len(devices))
+	for _, d := range devices {
+		out = append(out, &util.DeviceInfo{
+			ID:      d.Id,
+			AliasId: d.AliasId,
+			Index:   uint(d.Index),
+			Count:   d.Count,
+			Devmem:  d.Devmem,
+			Mode:    d.Mode,
+		})
+	}
+	return out
+}
+
+func findPrevDeviceMemory(prev *biz.Node, providerName string, device *util.DeviceInfo) int32 {
+	if prev == nil || device == nil {
+		return 0
+	}
+	for _, d := range prev.Devices {
+		if d.Provider == providerName &&
+			d.Id == device.ID &&
+			d.AliasId == device.AliasId &&
+			d.Mode == device.Mode &&
+			d.Count == device.Count &&
+			d.Devmem > 0 {
+			return d.Devmem
+		}
+	}
+	return 0
 }
 
 func (r *nodeRepo) FindDeviceByAliasId(aliasId string) (*biz.DeviceInfo, error) {

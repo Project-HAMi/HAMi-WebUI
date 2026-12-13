@@ -91,20 +91,39 @@ func (m *Metax) FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*
 	}
 	var deviceInfos []*util.DeviceInfo
 	for uuid, deviceLabels := range labelsByUUID {
-		deviceInfos = append(deviceInfos, &util.DeviceInfo{
+		memKB, err := m.getDeviceMemoryFromPrometheus(ctx, node, uuid)
+		info := &util.DeviceInfo{
 			ID:      uuid,
 			AliasId: node.Name + "-metax-" + fmt.Sprint(deviceLabels.deviceId),
 			Index:   deviceLabels.deviceId,
-			Count:   1,                                                       // if sgpu is disabled, vgpu is gpu
-			Devmem:  m.getDeviceMemoryFromPrometheus(ctx, node, uuid) / 1024, // KB -> MB
+			Count:   1, // if sgpu is disabled, vgpu is gpu
 			Devcore: 100,
 			Type:    deviceLabels.modelName,
 			Health:  deviceLabels.status == DeviceAvaliable,
 			Driver:  deviceLabels.driver,
-		})
+		}
+		if err != nil {
+			info.MemoryUnavailable = true
+		} else {
+			info.Devmem = memKB / 1024 // KB -> MB
+		}
+		deviceInfos = append(deviceInfos, info)
 	}
 
 	return deviceInfos, nil
+}
+
+func (m *Metax) CanReusePreviousDevices(node *corev1.Node, prev []*util.DeviceInfo) bool {
+	deviceCnt, _ := node.Status.Capacity.Name(corev1.ResourceName(MeteaxDevice), resource.DecimalSI).AsInt64()
+	if deviceCnt <= 0 || len(prev) == 0 {
+		return false
+	}
+	for _, d := range prev {
+		if d.Count != 1 || d.AliasId != node.Name+"-metax-"+fmt.Sprint(d.Index) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Metax) convertSDevice2Device(sDeviceList []sDeviceInfo, labelsByUUID map[string]*deviceLabels) []*util.DeviceInfo {
@@ -144,34 +163,36 @@ func (m *Metax) convertSDevice2Device(sDeviceList []sDeviceInfo, labelsByUUID ma
 	return deviceInfos
 }
 
-func (m *Metax) getDeviceMemoryFromPrometheus(ctx context.Context, node *corev1.Node, deviceUUID string) int32 {
-	var totalMem int32
-	if m.prom == nil || ctx.Err() != nil {
-		return totalMem
+func (m *Metax) getDeviceMemoryFromPrometheus(ctx context.Context, node *corev1.Node, deviceUUID string) (int32, error) {
+	if m.prom == nil {
+		return 0, fmt.Errorf("%w: prometheus client is nil", util.ErrTelemetryUnavailable)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
 	}
 
 	expr := prom.Series("mx_memory_total", prom.Eq("Hostname", node.Name), prom.Eq("uuid", deviceUUID), prom.Eq("type", "vram"))
 	res, err := m.prom.Instant(ctx, expr, time.Now())
 	if err != nil {
 		m.log.Warnf("Failed to query mx_memory_total for node %s device %s: %v", node.Name, deviceUUID, err)
-		return totalMem
+		return 0, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
 	}
 	if res.Incomplete() {
 		m.log.Warnf("Incomplete mx_memory_total response for node %s device %s", node.Name, deviceUUID)
-		return totalMem
+		return 0, fmt.Errorf("%w: incomplete prometheus response", util.ErrTelemetryUnavailable)
 	}
 
 	resVec, ok := res.Value.(model.Vector)
 	if !ok {
 		m.log.Warnf("Unexpect result type: %v", res.Value)
-		return totalMem
+		return 0, fmt.Errorf("%w: unexpected prometheus result type %T", util.ErrTelemetryUnavailable, res.Value)
 	}
 
 	if len(resVec) > 0 {
-		totalMem = int32(resVec[0].Value)
+		return int32(resVec[0].Value), nil
 	}
 
-	return totalMem
+	return 0, nil
 }
 
 func (m *Metax) getDeviceLabelsFromPrometheus(ctx context.Context, node *corev1.Node) (map[string]*deviceLabels, error) {

@@ -415,7 +415,8 @@ func (s *MetricsGenerator) pinCycleHeaders(ctx context.Context) (context.Context
 		return ctx, "", err
 	}
 	s.observationsMu.Lock()
-	if s.hasHeaderFP && s.lastHeaderFP != fp {
+	routeChanged := s.hasHeaderFP && s.lastHeaderFP != fp
+	if routeChanged {
 		s.observations = nil
 		s.deviceExtras = nil
 		s.supplementalObservations = nil
@@ -423,6 +424,9 @@ func (s *MetricsGenerator) pinCycleHeaders(ctx context.Context) (context.Context
 	s.hasHeaderFP = true
 	s.lastHeaderFP = fp
 	s.observationsMu.Unlock()
+	if routeChanged {
+		s.clearCommittedCells()
+	}
 	return pinnedCtx, fp, nil
 }
 
@@ -757,7 +761,7 @@ func supplementalBytesQuantity(bytes int64, at time.Time) resourceview.Quantity 
 }
 
 type migSourceKey struct {
-	job, instance string
+	cluster, job, instance string
 }
 
 type migMemoryAcc struct {
@@ -849,7 +853,7 @@ func sumMigInstanceMemory(samples model.Vector, uuid string) (int64, *int64, boo
 		if id == "" || m["GPU_CI_ID"] != "" || string(m["UUID"]) != uuid {
 			continue
 		}
-		src := migSourceKey{job: string(m["job"]), instance: string(m["instance"])}
+		src := migSourceKey{cluster: string(m["cluster"]), job: string(m["job"]), instance: string(m["instance"])}
 		if hasSource && src != source {
 			return 0, nil, false
 		}

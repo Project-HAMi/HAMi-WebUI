@@ -84,7 +84,7 @@ func loadLiteralExternalLabelMatchers(source config.Source) (map[string]string, 
 		config.WithSource(source),
 		config.WithResolver(func(map[string]any) error { return nil }),
 	)
-	defer raw.Close()
+	defer func() { _ = raw.Close() }()
 	if err := raw.Load(); err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net"
 	"regexp"
@@ -218,7 +219,11 @@ func (s *AboutService) readSnapshot(ctx context.Context, headerFP string, pinErr
 	if status := s.evaluateScopeStatus(ctx, now, hasScope, headerFP, scopedUpRes, scopedUpErr, buildRes, buildErr, refreshRes, refreshErr, refreshedTime); status != "" {
 		scopeStatus = proto.String(status)
 	}
-	hami := hamiVersions(buildRes.Value, buildErr, components.HAMi)
+	hamiBuildErr := buildErr
+	if hamiBuildErr == nil && buildRes.Incomplete() {
+		hamiBuildErr = errors.New("incomplete HAMi build info response")
+	}
+	hami := hamiVersions(buildRes.Value, hamiBuildErr, components.HAMi)
 	var backendKind *string
 	if backendInfo.Kind != "" {
 		backendKind = proto.String(backendInfo.Kind)

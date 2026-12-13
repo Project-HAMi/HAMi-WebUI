@@ -936,3 +936,46 @@ func TestHistoricalTrendsRejectsPartialResponsesWithoutCaching(t *testing.T) {
 		})
 	}
 }
+
+type cancelOnPinQuerier struct {
+	fakeRangeQuerier
+	cancel context.CancelFunc
+}
+
+func (q *cancelOnPinQuerier) PinHeaders(ctx context.Context) (context.Context, string, error) {
+	if q.cancel != nil {
+		q.cancel()
+	}
+	return ctx, "fp-same", nil
+}
+
+func TestTrendsHonorsContextCancellationAfterPinHeaders(t *testing.T) {
+	baseNow := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	req := &obsv1.TrendsRequest{
+		Scope: "cluster",
+		Start: baseNow.Add(-10 * time.Minute).Format(time.RFC3339),
+		End:   baseNow.Format(time.RFC3339),
+		Step:  "60s",
+	}
+	q := &cancelOnPinQuerier{
+		fakeRangeQuerier: fakeRangeQuerier{
+			fn: func(_ context.Context, _ string, _ promv1.Range) (model.Value, error) {
+				return model.Matrix{}, nil
+			},
+		},
+	}
+	reader := NewHistoricalObservationReaderWithQuerier(q)
+	reader.now = func() time.Time { return baseNow }
+
+	// Populate the cache with an active context first.
+	if _, err := reader.Trends(context.Background(), req); err != nil {
+		t.Fatalf("warm Trends() failed: %v", err)
+	}
+
+	// Cancel during PinHeaders: must return context.Canceled instead of serving cached reply.
+	ctx, cancel := context.WithCancel(context.Background())
+	q.cancel = cancel
+	if reply, err := reader.Trends(ctx, req); !errors.Is(err, context.Canceled) || reply != nil {
+		t.Fatalf("Trends(canceled in PinHeaders) = (%v, %v), want (nil, context.Canceled)", reply, err)
+	}
+}

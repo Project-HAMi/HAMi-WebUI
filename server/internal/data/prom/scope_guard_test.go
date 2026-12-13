@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"io/fs"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -38,7 +39,11 @@ func TestOnlyPromPackageImportsPrometheusAPIClient(t *testing.T) {
 			return err
 		}
 		for _, imp := range file.Imports {
-			pkg := strings.Trim(imp.Path.Value, `"`)
+			pkg, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Errorf("%s has invalid import literal %s: %v", rel, imp.Path.Value, err)
+				continue
+			}
 			if pkg == "github.com/prometheus/client_golang/api" {
 				t.Errorf("%s imports %q directly; route Prometheus queries through internal/data/prom.Client", rel, pkg)
 			}

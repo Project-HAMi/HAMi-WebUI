@@ -27,4 +27,13 @@ func TestExtractVectorLeavesDetectsBareAndBracedLeaves(t *testing.T) {
 			t.Fatalf("leaves = %#v, want [\"\"]", leaves)
 		}
 	})
+
+	t.Run("prefixed label name does not satisfy exact matcher check", func(t *testing.T) {
+		if selectorHasMatcher(`{env="prod",exported_k8s_cluster="sh-01"}`, `k8s_cluster="sh-01"`) {
+			t.Fatal("selectorHasMatcher matched prefixed label exported_k8s_cluster")
+		}
+		if !selectorHasMatcher(`{env="prod",k8s_cluster="sh-01"}`, `k8s_cluster="sh-01"`) {
+			t.Fatal("selectorHasMatcher missed exact matcher k8s_cluster")
+		}
+	})
 }

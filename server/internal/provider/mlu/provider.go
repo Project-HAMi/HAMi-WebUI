@@ -43,41 +43,47 @@ type DeviceMeta struct {
 }
 
 func (c *Cambricon) GetDevicesFromPrometheus(node *corev1.Node) map[string]*util.DeviceInfo {
-	return c.getDevicesFromPrometheusContext(context.Background(), node)
+	devices, _ := c.getDevicesFromPrometheusContext(context.Background(), node)
+	return devices
 }
 
-func (c *Cambricon) getDevicesFromPrometheusContext(ctx context.Context, node *corev1.Node) map[string]*util.DeviceInfo {
+func (c *Cambricon) getDevicesFromPrometheusContext(ctx context.Context, node *corev1.Node) (map[string]*util.DeviceInfo, error) {
 	device := make(map[string]*util.DeviceInfo)
-	if c.prom == nil || ctx.Err() != nil {
-		return device
+	if c.prom == nil {
+		return device, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
 	}
 	expr := prom.Series("mlu_health", prom.Eq("node", node.Name))
 	res, err := c.prom.Instant(ctx, expr, time.Now())
 	if err != nil {
 		c.log.Warnf("query mlu_health for node %s failed: %v", node.Name, err)
-	} else if res.Incomplete() {
+		return nil, fmt.Errorf("%w: %v", util.ErrTelemetryUnavailable, err)
+	}
+	if res.Incomplete() {
 		c.log.Warnf("query mlu_health for node %s returned incomplete response", node.Name)
-	} else {
-		ds, ok := res.Value.(model.Vector)
-		if !ok {
-			c.log.Warnf("vectorValue: %v, failed", res.Value)
-		} else {
-			for _, d := range ds {
-				id := d.Metric["mlu"]
-				health := false
-				if d.Value.Equal(1) {
-					health = true
-				}
-				device[string(id)] = &util.DeviceInfo{
-					ID:     string(d.Metric["uuid"]),
-					Type:   string(d.Metric["model"]),
-					Driver: string(d.Metric["driver"]),
-					Health: health,
-				}
-			}
+		return nil, fmt.Errorf("%w: incomplete prometheus response", util.ErrTelemetryUnavailable)
+	}
+	ds, ok := res.Value.(model.Vector)
+	if !ok {
+		c.log.Warnf("vectorValue: %v, failed", res.Value)
+		return nil, fmt.Errorf("%w: unexpected prometheus result type %T", util.ErrTelemetryUnavailable, res.Value)
+	}
+	for _, d := range ds {
+		id := d.Metric["mlu"]
+		health := false
+		if d.Value.Equal(1) {
+			health = true
+		}
+		device[string(id)] = &util.DeviceInfo{
+			ID:     string(d.Metric["uuid"]),
+			Type:   string(d.Metric["model"]),
+			Driver: string(d.Metric["driver"]),
+			Health: health,
 		}
 	}
-	return device
+	return device, nil
 }
 
 type smluResources struct {
@@ -128,7 +134,13 @@ func (c *Cambricon) FetchDevicesContext(ctx context.Context, node *corev1.Node) 
 		return nil, err
 	}
 	cards, memoryTotal := capacity.cards, capacity.memoryTotal
-	tmpDevice := c.getDevicesFromPrometheusContext(ctx, node)
+	if cards <= 0 || memoryTotal <= 0 {
+		return nodedevices, nil
+	}
+	tmpDevice, err := c.getDevicesFromPrometheusContext(ctx, node)
+	if err != nil {
+		return nil, err
+	}
 	for int64(i)*100 < cards {
 		index := fmt.Sprintf("%d", i)
 		if _, ok := tmpDevice[index]; !ok {
@@ -150,4 +162,30 @@ func (c *Cambricon) FetchDevicesContext(ctx context.Context, node *corev1.Node) 
 		i++
 	}
 	return nodedevices, nil
+}
+
+func (c *Cambricon) CanReusePreviousDevices(node *corev1.Node, prev []*util.DeviceInfo) bool {
+	capacity, err := smluCapacity(node)
+	if err != nil || capacity.cards <= 0 || capacity.memoryTotal <= 0 || len(prev) == 0 {
+		return false
+	}
+	wantCount := int((capacity.cards + 99) / 100)
+	if len(prev) != wantCount {
+		return false
+	}
+	wantMem := int32(capacity.memoryTotal * CambriconMemoryFactor * 100 / capacity.cards)
+	seen := make(map[uint]struct{}, len(prev))
+	for _, d := range prev {
+		if d.Devmem != wantMem || int64(d.Index)*100 >= capacity.cards {
+			return false
+		}
+		if d.AliasId != node.Name+"-cambricon-mlu-"+fmt.Sprint(d.Index) {
+			return false
+		}
+		if _, dup := seen[d.Index]; dup {
+			return false
+		}
+		seen[d.Index] = struct{}{}
+	}
+	return true
 }

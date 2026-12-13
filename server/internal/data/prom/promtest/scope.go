@@ -128,11 +128,46 @@ func AssertEveryLeafScoped(t *testing.T, label, query string, minLeaves int, req
 			t.Fatalf("%s: leaf[%d] is a bare unscoped selector in:\n%s", label, i, query)
 		}
 		for _, want := range required {
-			if !strings.Contains(sel, want) {
+			if !selectorHasMatcher(sel, want) {
 				t.Fatalf("%s: leaf[%d] %s missing %s in:\n%s", label, i, sel, want, query)
 			}
 		}
 	}
+}
+
+func selectorHasMatcher(sel, want string) bool {
+	if len(sel) < 2 || sel[0] != '{' || sel[len(sel)-1] != '}' {
+		return false
+	}
+	inner := sel[1 : len(sel)-1]
+	want = strings.TrimSpace(want)
+	start := 0
+	inQuote := byte(0)
+	for i := 0; i <= len(inner); i++ {
+		if i < len(inner) {
+			c := inner[i]
+			if inQuote != 0 {
+				if c == '\\' && inQuote == '"' && i+1 < len(inner) {
+					i++
+				} else if c == inQuote {
+					inQuote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' || c == '`' {
+				inQuote = c
+				continue
+			}
+			if c != ',' {
+				continue
+			}
+		}
+		if strings.TrimSpace(inner[start:i]) == want {
+			return true
+		}
+		start = i + 1
+	}
+	return false
 }
 
 func skipSpaces(s string, i int) int {

@@ -3,6 +3,7 @@ package exporter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/model"
 
 	viewv1 "vgpu/api/observability/v1"
 	"vgpu/internal/biz"
@@ -451,5 +453,125 @@ func TestExporterPinsHeadersPerCycleAndPurgesStaleStateOnRotation(t *testing.T) 
 
 	if v, ok := gen.DeviceObservations()[devID].UtilizationRatio.KnownValue(); !ok || v != 0.75 {
 		t.Fatalf("cycle 4 util = (%v, %v), want (0.75, true)", v, ok)
+	}
+}
+
+func TestRoutingChangePurgesCommittedCellsBeforeFatalRefreshFailure(t *testing.T) {
+	dir := t.TempDir()
+	headerFile := filepath.Join(dir, "org")
+	if err := os.WriteFile(headerFile, []byte("tenant-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	curNow := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data":   map[string]any{"resultType": "vector", "result": []any{}},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+		Headers: map[string]string{"X-Scope-OrgID": headerFile},
+	}, log.NewStdLogger(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo := &toggleErrorNodeRepo{
+		devices: []*biz.DeviceInfo{{
+			Id: "GPU-purge-0", AliasId: "GPU-purge-0", Devmem: 24576, Devcore: 100, Count: 4,
+			Type: "L4", NodeName: "worker-purge", NodeUid: "uid-purge", Provider: biz.NvidiaGPUDevice,
+		}},
+	}
+	gen := &MetricsGenerator{
+		promClient:  client,
+		nodeUsecase: biz.NewNodeUsecase(repo, log.NewStdLogger(io.Discard)),
+		podUsecase:  biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
+		interval:    30 * time.Second,
+		timeout:     5 * time.Second,
+		now:         func() time.Time { return curNow },
+		log:         log.NewHelper(log.NewStdLogger(io.Discard)),
+	}
+	resetRefreshSelfMetrics(t)
+	t.Cleanup(func() { deleteTrackedTestCells(gen) })
+
+	// Cycle 1 commits tenant-a cells into the Prometheus registry.
+	gen.runOnce(context.Background())
+	gen.cellMu.Lock()
+	committedBefore := len(gen.prev)
+	gen.cellMu.Unlock()
+	if committedBefore == 0 {
+		t.Fatal("expected committed legacy cells after cycle 1")
+	}
+
+	// Cycle 2 rotates routing to tenant-b and fails fatally before commit.
+	// Tenant-a committed cells must be purged rather than retained by the expiry window.
+	if err := os.WriteFile(headerFile, []byte("tenant-b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo.err = errors.New("inventory unavailable")
+	curNow = curNow.Add(30 * time.Second)
+	gen.runOnce(context.Background())
+
+	gen.cellMu.Lock()
+	committedAfter := len(gen.prev)
+	gen.cellMu.Unlock()
+	if committedAfter != 0 {
+		t.Fatalf("committed cells after tenant rotation fatal failure = %d, want 0", committedAfter)
+	}
+}
+
+type toggleErrorNodeRepo struct {
+	fakeNodeRepo
+	devices []*biz.DeviceInfo
+	err     error
+}
+
+func (r *toggleErrorNodeRepo) ListAllDevices(context.Context) ([]*biz.DeviceInfo, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.devices, nil
+}
+
+func TestExtractMIGMemoryRejectsMismatchedClusterProducers(t *testing.T) {
+	at := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
+	vec := model.Vector{
+		{
+			Metric: model.Metric{
+				"__name__": "DCGM_FI_DEV_FB_USED",
+				"UUID":     "GPU-mig-0",
+				"GPU_I_ID": "1",
+				"job":      "dcgm",
+				"instance": "10.0.0.1:9400",
+				"cluster":  "cluster-a",
+			},
+			Value:     1024,
+			Timestamp: model.TimeFromUnix(at.Unix()),
+		},
+		{
+			Metric: model.Metric{
+				"__name__": "DCGM_FI_DEV_FB_FREE",
+				"UUID":     "GPU-mig-0",
+				"GPU_I_ID": "1",
+				"job":      "dcgm",
+				"instance": "10.0.0.1:9400",
+				"cluster":  "cluster-b",
+			},
+			Value:     4096,
+			Timestamp: model.TimeFromUnix(at.Unix()),
+		},
+	}
+	if _, _, ok := sumMigInstanceMemory(vec, "GPU-mig-0"); ok {
+		t.Fatal("sumMigInstanceMemory combined USED and FREE from distinct cluster producers")
+	}
+
+	vec[1].Metric["cluster"] = "cluster-a"
+	used, total, ok := sumMigInstanceMemory(vec, "GPU-mig-0")
+	if !ok || total == nil || used != 1024*1024*1024 || *total != 5120*1024*1024 {
+		t.Fatalf("same-cluster sumMigInstanceMemory = (%d, %v, %v), want (1GiB, 5GiB, true)", used, total, ok)
 	}
 }

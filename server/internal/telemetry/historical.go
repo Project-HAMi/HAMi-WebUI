@@ -185,6 +185,9 @@ func (r *HistoricalObservationReader) trends(
 	reqCtx := ctx
 	if pinner, ok := r.querier.(headerPinner); ok {
 		pinnedCtx, fp, fpErr := pinner.PinHeaders(ctx)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if fpErr != nil {
 			return r.unavailableReply(parsed, "prom_unavailable"), nil
 		}

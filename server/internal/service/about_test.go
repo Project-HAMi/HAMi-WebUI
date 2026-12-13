@@ -949,4 +949,63 @@ func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) 
 			t.Fatalf("global probe hits = %d, want 3 (incomplete responses must not cache)", globalHits.Load())
 		}
 	})
+
+	t.Run("incomplete build info marks HAMi version unavailable without hiding components or reachability", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			result string
+		}{
+			{name: "empty partial vector", result: `[]`},
+			{name: "non-empty partial vector", result: `[{"metric":{"version":"v2.11.1","revision":"abc123","job":"hami-scheduler","instance":"10.0.0.1:31993"},"value":[1700000000,"1"]}]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.URL.Path == "/api/v1/status/buildinfo" {
+						_, _ = io.WriteString(w, `{"status":"success","data":{"version":"3.14.0","revision":"r","branch":"main","buildUser":"u","buildDate":"d","goVersion":"go1.26"}}`)
+						return
+					}
+					q := r.FormValue("query")
+					if strings.Contains(q, "hami_build_info") {
+						_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":`+tc.result+`}}`)
+						return
+					}
+					if strings.Contains(q, "count(up") {
+						_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"4"]}]}}`)
+						return
+					}
+					_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+				}))
+				t.Cleanup(server.Close)
+
+				client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+					ExternalLabelMatchers: map[string]string{"env": "prod", "k8s_cluster": "east"},
+				}, log.NewStdLogger(io.Discard))
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc := NewAboutService(
+					client,
+					biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger),
+					&aboutTestCluster{components: []*biz.HAMiComponent{
+						{Name: "hami-scheduler", Namespace: "hami-system", Pods: 1, Ready: 1},
+					}},
+					log.NewStdLogger(io.Discard),
+				)
+				reply := getAbout(t, svc)
+				if reply.GetHami().GetState() != hamiStateUnavailable {
+					t.Fatalf("Hami.State = %q, want %q", reply.GetHami().GetState(), hamiStateUnavailable)
+				}
+				if len(reply.GetHami().GetComponents()) != 1 {
+					t.Fatalf("Hami.Components = %d, want 1", len(reply.GetHami().GetComponents()))
+				}
+				if !reply.GetPrometheus().GetReachable() {
+					t.Fatal("Prometheus.Reachable = false, want true")
+				}
+				if got := reply.GetPrometheus().GetScopeStatus(); got != aboutScopeMatched {
+					t.Fatalf("ScopeStatus = %q, want %q", got, aboutScopeMatched)
+				}
+			})
+		}
+	})
 }

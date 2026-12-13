@@ -205,11 +205,10 @@ func samePathPrefix(origin, target *url.URL) bool {
 }
 
 func normalizedPathPrefix(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "/" {
+	if raw == "" || raw == "/" {
 		return ""
 	}
-	cleaned := path.Clean("/" + trimmed)
+	cleaned := path.Clean("/" + raw)
 	cleaned = strings.TrimSuffix(cleaned, "/")
 	if cleaned == "" || cleaned == "/" {
 		return ""

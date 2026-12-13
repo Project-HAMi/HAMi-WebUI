@@ -51,6 +51,14 @@ func (s Scope) IsZero() bool {
 	return len(s.matchers) == 0
 }
 
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isASCIIDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
 func isValidLabelName(name string) bool {
 	if name == "" {
 		return false
@@ -58,11 +66,11 @@ func isValidLabelName(name string) bool {
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		if i == 0 {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+			if !isASCIILetter(c) && c != '_' {
 				return false
 			}
 		} else {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			if !isASCIILetter(c) && !isASCIIDigit(c) && c != '_' {
 				return false
 			}
 		}
@@ -81,11 +89,11 @@ func isValidMetricName(name string) bool {
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		if i == 0 {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':') {
+			if !isASCIILetter(c) && c != '_' && c != ':' {
 				return false
 			}
 		} else {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':') {
+			if !isASCIILetter(c) && !isASCIIDigit(c) && c != '_' && c != ':' {
 				return false
 			}
 		}

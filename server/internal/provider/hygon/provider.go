@@ -137,6 +137,11 @@ func (h *Hygon) FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*
 		}
 
 		devDetailID := idParts[1]
+		if len(idParts) == 2 && idParts[0] == "DCU" {
+			if minor, err := strconv.Atoi(devDetailID); err == nil && minor >= 0 {
+				nodedevice.AliasId = fmt.Sprintf("%s-dcu-%d", node.Name, minor)
+			}
+		}
 		devInfo, exists := devDetail[devDetailID]
 		if !exists {
 			h.log.Warnf("Device ID %s not found in devDetail", devDetailID)

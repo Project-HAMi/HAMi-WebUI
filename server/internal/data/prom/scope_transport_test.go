@@ -449,14 +449,28 @@ func TestMTLSOnlyEnablesCredentialOriginGuard(t *testing.T) {
 	}))
 	t.Cleanup(other.Close)
 
+	var primaryHits atomic.Int32
 	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		primaryHits.Add(1)
 		http.Redirect(w, req, other.URL+"/api/v1/query", http.StatusTemporaryRedirect)
 	}))
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tlsSrv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caPEM) {
+		t.Fatal("failed to parse test CA certificate")
+	}
+	tlsSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	}
 	tlsSrv.StartTLS()
 	t.Cleanup(tlsSrv.Close)
 
@@ -472,6 +486,9 @@ func TestMTLSOnlyEnablesCredentialOriginGuard(t *testing.T) {
 	}
 	if _, err := client.Instant(context.Background(), Series("up"), time.Unix(1700000000, 0)); err == nil {
 		t.Fatal("mTLS cross-origin redirect unexpectedly succeeded")
+	}
+	if primaryHits.Load() != 1 {
+		t.Fatalf("primary mTLS handler hits = %d, want 1", primaryHits.Load())
 	}
 	if redirectedHits.Load() != 0 {
 		t.Fatalf("mTLS client followed cross-origin redirect %d times", redirectedHits.Load())
@@ -599,5 +616,26 @@ func TestClientDetectsIsPartialAndSeparatesInfosFromWarnings(t *testing.T) {
 				t.Fatalf("Range partial=%v incomplete=%v, want partial=%v incomplete=%v", rangeRes.Partial, rangeRes.Incomplete(), tc.wantPartial, tc.wantIncomplete)
 			}
 		})
+	}
+}
+
+func TestCredentialPathPrefixPreservesEncodedTrailingSpace(t *testing.T) {
+	base, err := url.Parse("https://prom.example.com/tenant%20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queryURL, err := url.Parse("https://prom.example.com/tenant%20/api/v1/query")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherURL, err := url.Parse("https://prom.example.com/tenant/api/v1/query")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameOriginAndPrefix(base, queryURL) {
+		t.Fatal("sameOriginAndPrefix rejected child path under /tenant%20")
+	}
+	if sameOriginAndPrefix(base, otherURL) {
+		t.Fatal("sameOriginAndPrefix matched /tenant against /tenant%20")
 	}
 }
