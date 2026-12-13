@@ -633,4 +633,28 @@ test('card facet option encoding separates identical device IDs across nodes whi
     resolveGroupDeviceNodeUid({ nodes: [{ name: 'node-b', uid: 'uid-b' }] }, { deviceId: 'NPU-0', nodeName: '', rawCards: onlyNodeBRegistered }),
     'uid-b',
   );
+  assert.equal(
+    resolveGroupDeviceNodeUid({ nodes: [{ name: 'node-b', uid: '' }] }, { deviceId: 'NPU-0', nodeName: '', rawCards: onlyNodeBRegistered }),
+    '',
+  );
+  // If a multi-node workload has another node with an unconfirmed/empty UID (e.g. after node recreate),
+  // a legacy bare deviceId URL must keep cross-node scope rather than auto-scoping to the remaining UID.
+  const multiNodeWithEmptyUid = {
+    nodes: [
+      { name: 'node-a', uid: 'uid-a' },
+      { name: 'node-b', uid: '' },
+    ],
+  };
+  assert.equal(
+    resolveGroupDeviceNodeUid(multiNodeWithEmptyUid, { deviceId: 'NPU-0', nodeName: '', rawCards: onlyNodeBRegistered }),
+    '',
+  );
+  assert.equal(
+    resolveGroupDeviceNodeUid(multiNodeWithEmptyUid, { deviceId: 'NPU-0', nodeName: 'node-a', rawCards: onlyNodeBRegistered }),
+    'uid-a',
+  );
+  assert.equal(
+    resolveGroupDeviceNodeUid(multiNodeWithEmptyUid, { deviceId: 'NPU-0', nodeName: 'node-b', rawCards: onlyNodeBRegistered }),
+    'uid-b',
+  );
 });
