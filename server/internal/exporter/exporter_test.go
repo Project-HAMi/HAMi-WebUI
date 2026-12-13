@@ -271,13 +271,13 @@ func TestDeviceUsageMetricsDistinguishMissingFromIdle(t *testing.T) {
 		{
 			name: "memory",
 			query: func(generator *MetricsGenerator) (float32, error) {
-				return generator.deviceMemUsed(context.Background(), biz.CambriconGPUDevice, "MLU-1")
+				return generator.deviceMemUsed(context.Background(), biz.HygonGPUDevice, "DCU-1")
 			},
 		},
 		{
 			name: "compute",
 			query: func(generator *MetricsGenerator) (float32, error) {
-				return generator.deviceCoreUtil(context.Background(), biz.CambriconGPUDevice, "MLU-1")
+				return generator.deviceCoreUtil(context.Background(), biz.HygonGPUDevice, "DCU-1")
 			},
 		},
 	}
@@ -307,13 +307,13 @@ func TestDeviceUsageMetricsRejectNonFiniteSamples(t *testing.T) {
 		read func(*MetricsGenerator) (float32, error)
 	}{
 		{name: "memory used", read: func(generator *MetricsGenerator) (float32, error) {
-			return generator.deviceMemUsed(context.Background(), biz.CambriconGPUDevice, "MLU-1")
+			return generator.deviceMemUsed(context.Background(), biz.HygonGPUDevice, "DCU-1")
 		}},
 		{name: "memory total", read: func(generator *MetricsGenerator) (float32, error) {
-			return generator.deviceMemTotal(context.Background(), biz.CambriconGPUDevice, "MLU-1")
+			return generator.deviceMemTotal(context.Background(), biz.HygonGPUDevice, "DCU-1")
 		}},
 		{name: "compute", read: func(generator *MetricsGenerator) (float32, error) {
-			return generator.deviceCoreUtil(context.Background(), biz.CambriconGPUDevice, "MLU-1")
+			return generator.deviceCoreUtil(context.Background(), biz.HygonGPUDevice, "DCU-1")
 		}},
 	}
 	values := []struct {
@@ -554,15 +554,33 @@ func TestMLUAdditionalInfoUsesPhysicalPowerSeries(t *testing.T) {
 
 func TestDeviceMemoryQueriesConvertVendorUnitsToMiB(t *testing.T) {
 	generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: 1024 * 1024 * 1024}}}}}}
-	used, err := generator.deviceMemUsed(context.Background(), biz.CambriconGPUDevice, "device-1")
+	used, err := generator.deviceMemUsed(context.Background(), biz.HygonGPUDevice, "device-1")
 	if err != nil || used != 1024 {
 		t.Fatalf("deviceMemUsed() = (%v, %v), want (1024, nil)", used, err)
 	}
 
 	generator.promQuerier = &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: 1024 * 1024 * 1024}}}}}
-	total, err := generator.deviceMemTotal(context.Background(), biz.CambriconGPUDevice, "device-1")
+	total, err := generator.deviceMemTotal(context.Background(), biz.HygonGPUDevice, "device-1")
 	if err != nil || total != 1024 {
 		t.Fatalf("deviceMemTotal() = (%v, %v), want (1024, nil)", total, err)
+	}
+
+	for _, provider := range []string{biz.CambriconGPUDevice, biz.MetaxGPUDevice} {
+		if _, err := generator.deviceMemUsed(context.Background(), provider, "device-1"); !errors.Is(err, errTelemetryUnsupported) {
+			t.Fatalf("deviceMemUsed(%s) err = %v, want errTelemetryUnsupported", provider, err)
+		}
+		if _, err := generator.deviceMemTotal(context.Background(), provider, "device-1"); !errors.Is(err, errTelemetryUnsupported) {
+			t.Fatalf("deviceMemTotal(%s) err = %v, want errTelemetryUnsupported", provider, err)
+		}
+	}
+	if legacyPhysicalQueryAllowed(&biz.DeviceInfo{Provider: biz.CambriconGPUDevice, NodeName: "n", Id: "MLU-HW-0"}) {
+		t.Fatal("legacyPhysicalQueryAllowed(MLU) = true, want false")
+	}
+	if legacyPhysicalQueryAllowed(&biz.DeviceInfo{Provider: biz.MetaxGPUDevice, NodeName: "n", Id: "GPU-MX-0", AliasId: "n-metax-0"}) {
+		t.Fatal("legacyPhysicalQueryAllowed(Metax) = true, want false")
+	}
+	if !legacyPhysicalQueryAllowed(&biz.DeviceInfo{Provider: biz.HygonGPUDevice, NodeName: "n", Id: "serial-0", AliasId: "n-dcu-0"}) {
+		t.Fatal("legacyPhysicalQueryAllowed(legacy numeric DCU) = false, want true")
 	}
 }
 
@@ -1068,134 +1086,6 @@ func deleteTrackedTestCells(generator *MetricsGenerator) {
 	}
 }
 
-func TestMetaxMultiDeviceUtilizationUsesEachDeviceAllocation(t *testing.T) {
-	const (
-		podName    = "metax-pod"
-		container  = "worker"
-		namespace  = "research"
-		podUID     = "pod-uid"
-		nodeName   = "metax-node"
-		deviceType = "C500"
-	)
-	devices := []struct {
-		uuid      string
-		allocated int32
-		wantUtil  float64
-	}{
-		{uuid: "MX-0", allocated: 20, wantUtil: 50},
-		{uuid: "MX-1", allocated: 40, wantUtil: 25},
-	}
-
-	containerDevices := make(biz.ContainerDevices, 0, len(devices))
-	memoryResponse := &testInstantResponse{}
-	responses := []*testInstantResponse{memoryResponse}
-	for _, device := range devices {
-		containerDevices = append(containerDevices, biz.ContainerDevice{
-			UUID: device.uuid, Type: metax.MetaxGPUDevice, Usedmem: 1024, Usedcores: device.allocated,
-		})
-		memoryResponse.Data = append(memoryResponse.Data, &testSample{
-			Metric: map[string]string{"uuid": device.uuid, "modelName": deviceType, "Hostname": nodeName},
-			Value:  128,
-		})
-		responses = append(responses, instantValue(10), instantValue(50))
-	}
-
-	containers := []*biz.Container{{
-		Name: container, PodName: podName, PodUID: podUID, Namespace: namespace,
-		ContainerDevices: containerDevices,
-	}}
-	generator := &MetricsGenerator{
-		promQuerier: &fakeInstantQuerier{responses: responses},
-		log:         log.NewHelper(log.NewStdLogger(io.Discard)),
-	}
-	t.Cleanup(func() { deleteTrackedTestCells(generator) })
-
-	if err := generator.generateMetricsForMetaxGPU(context.Background(), containers, nil); err != nil {
-		t.Fatalf("generateMetricsForMetaxGPU() error = %v", err)
-	}
-	for _, device := range devices {
-		labels := []string{nodeName, metax.MetaxGPUDevice, deviceType, device.uuid, podName, container, namespace}
-		assertTrackedGaugeValue(t, generator, HamiContainerCoreUtil, labels, device.wantUtil)
-	}
-}
-
-func TestMetaxMetricsPairOnlyMetaxAllocations(t *testing.T) {
-	const (
-		podName    = "mixed-pod"
-		container  = "worker"
-		namespace  = "research"
-		podUID     = "pod-uid"
-		nodeName   = "mixed-node"
-		deviceType = "C500"
-	)
-	metaxDevice := func(uuid string, cores, memory int32) biz.ContainerDevice {
-		return biz.ContainerDevice{UUID: uuid, Type: metax.MetaxGPUDevice, Usedcores: cores, Usedmem: memory}
-	}
-	other := func(deviceType string) biz.ContainerDevice {
-		return biz.ContainerDevice{UUID: deviceType + "-0", Type: deviceType, Usedcores: 70, Usedmem: 8192}
-	}
-	type allocation struct{ cores, memory float64 }
-	tests := []struct {
-		name    string
-		devices biz.ContainerDevices
-		want    []allocation
-	}{
-		{name: "MetaX only", devices: biz.ContainerDevices{metaxDevice("MX-0", 20, 1024)}, want: []allocation{{20, 1024}}},
-		{name: "MetaX ahead of NVIDIA", devices: biz.ContainerDevices{metaxDevice("MX-0", 20, 1024), other("NVIDIA")}, want: []allocation{{20, 1024}}},
-		{name: "Ascend ahead of MetaX", devices: biz.ContainerDevices{other("Ascend910B3"), metaxDevice("MX-0", 20, 1024)}, want: []allocation{{20, 1024}}},
-		{name: "DCU ahead of MetaX", devices: biz.ContainerDevices{other("DCU"), metaxDevice("MX-0", 20, 1024)}, want: []allocation{{20, 1024}}},
-		{name: "HCU ahead of MetaX", devices: biz.ContainerDevices{other("HCU-K100_AI"), metaxDevice("MX-0", 20, 1024)}, want: []allocation{{20, 1024}}},
-		{name: "MLU ahead of MetaX", devices: biz.ContainerDevices{other("MLU"), metaxDevice("MX-0", 20, 1024)}, want: []allocation{{20, 1024}}},
-		{
-			name:    "MetaX interleaved with other vendors",
-			devices: biz.ContainerDevices{other("Ascend910B3"), metaxDevice("MX-0", 20, 1024), other("HCU-K100_AI"), metaxDevice("MX-1", 40, 4096)},
-			want:    []allocation{{20, 1024}, {40, 4096}},
-		},
-	}
-	telemetryUUIDs := []string{"MX-T0", "MX-T1", "MX-T2"}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// One sample more than MetaX allocations, which another vendor's allocation must not fill.
-			memoryResponse := &testInstantResponse{}
-			for _, uuid := range telemetryUUIDs[:len(tt.want)+1] {
-				memoryResponse.Data = append(memoryResponse.Data, &testSample{
-					Metric: map[string]string{"uuid": uuid, "modelName": deviceType, "Hostname": nodeName},
-					Value:  128,
-				})
-			}
-			generator := &MetricsGenerator{
-				promQuerier: &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
-					if strings.HasPrefix(req.GetQuery(), "mx_memory_used") {
-						return memoryResponse, nil
-					}
-					return instantValue(10), nil
-				}},
-				log: log.NewHelper(log.NewStdLogger(io.Discard)),
-			}
-			t.Cleanup(func() { deleteTrackedTestCells(generator) })
-			containers := []*biz.Container{{
-				Name: container, PodName: podName, PodUID: podUID, Namespace: namespace,
-				ContainerDevices: tt.devices,
-			}}
-
-			if err := generator.generateMetricsForMetaxGPU(context.Background(), containers, nil); err != nil {
-				t.Fatalf("generateMetricsForMetaxGPU() error = %v", err)
-			}
-			for i, sample := range memoryResponse.Data {
-				labels := []string{nodeName, metax.MetaxGPUDevice, deviceType, sample.Metric["uuid"], podName, container, namespace, container + ":" + podUID}
-				if i == len(tt.want) {
-					assertGaugeTracked(t, generator, HamiContainerVcoreAllocated, labels, false)
-					continue
-				}
-				assertTrackedGaugeValue(t, generator, HamiContainerVgpuAllocated, labels, 1)
-				assertTrackedGaugeValue(t, generator, HamiContainerVcoreAllocated, labels, tt.want[i].cores)
-				assertTrackedGaugeValue(t, generator, HamiContainerVmemoryAllocated, labels, tt.want[i].memory)
-			}
-		})
-	}
-}
-
 func TestNvidiaContainerCoreMetrics(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1389,67 +1279,6 @@ func TestContainerCoreMetricsKeepsLegacyProviderConversions(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestMetaxNativeContainerCoreMetricsUsesCardSaturationFallback(t *testing.T) {
-	t.Run("queries legacy card utilization when unobserved", func(t *testing.T) {
-		generator := &MetricsGenerator{
-			promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{
-				{Data: []*testSample{{Metric: map[string]string{"uuid": "MX-0", "modelName": "C500", "Hostname": "metax-node"}, Value: 128}}},
-				instantValue(10),
-				instantValue(98),
-			}},
-			log: log.NewHelper(log.NewStdLogger(io.Discard)),
-		}
-		t.Cleanup(func() { deleteTrackedTestCells(generator) })
-		containers := []*biz.Container{{
-			Name: "worker", PodName: "metax-pod", PodUID: "pod-uid", Namespace: "research",
-			ContainerDevices: biz.ContainerDevices{{UUID: "MX-0", Type: metax.MetaxGPUDevice, Usedmem: 1024, Usedcores: 50}},
-		}}
-		if err := generator.generateMetricsForMetaxGPU(context.Background(), containers, nil); err != nil {
-			t.Fatalf("generateMetricsForMetaxGPU() error = %v", err)
-		}
-		labels := []string{"metax-node", metax.MetaxGPUDevice, "C500", "MX-0", "metax-pod", "worker", "research"}
-		assertTrackedGaugeValue(t, generator, HamiContainerCoreUsed, labels, 49)
-		assertTrackedGaugeValue(t, generator, HamiContainerCoreUtil, labels, 98)
-	})
-
-	t.Run("prefers existing observation without re-querying mx_gpu_usage", func(t *testing.T) {
-		querier := &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
-			q := req.GetQuery()
-			switch {
-			case strings.HasPrefix(q, "mx_memory_used"):
-				return &testInstantResponse{Data: []*testSample{{Metric: map[string]string{"uuid": "MX-0", "modelName": "C500", "Hostname": "metax-node"}, Value: 128}}}, nil
-			case strings.Contains(q, `exported_pod="metax-pod"`):
-				return instantValue(20), nil
-			default:
-				t.Fatalf("unexpected query when observation already exists: %s", q)
-				return nil, nil
-			}
-		}}
-		generator := &MetricsGenerator{
-			promQuerier: querier,
-			log:         log.NewHelper(log.NewStdLogger(io.Discard)),
-		}
-		t.Cleanup(func() { deleteTrackedTestCells(generator) })
-		cardUtil := float64(98)
-		seedTestObservation(generator, time.Now(), biz.MetaxGPUDevice, "metax-node", "MX-0", nil, nil, &cardUtil)
-		oldID := resourceview.DeviceIdentity{Provider: biz.MetaxGPUDevice, Node: "metax-node", DeviceID: "MX-0"}
-		newID := oldID
-		newID.NodeUID = "metax-node-uid"
-		generator.observations[newID] = generator.observations[oldID]
-		delete(generator.observations, oldID)
-		containers := []*biz.Container{{
-			Name: "worker", PodName: "metax-pod", PodUID: "pod-uid", NodeUID: "metax-node-uid", Namespace: "research",
-			ContainerDevices: biz.ContainerDevices{{UUID: "MX-0", Type: metax.MetaxGPUDevice, Usedmem: 1024, Usedcores: 50}},
-		}}
-		if err := generator.generateMetricsForMetaxGPU(context.Background(), containers, generator.DeviceObservations()); err != nil {
-			t.Fatalf("generateMetricsForMetaxGPU() error = %v", err)
-		}
-		labels := []string{"metax-node", metax.MetaxGPUDevice, "C500", "MX-0", "metax-pod", "worker", "research"}
-		assertTrackedGaugeValue(t, generator, HamiContainerCoreUsed, labels, 49)
-		assertTrackedGaugeValue(t, generator, HamiContainerCoreUtil, labels, 98)
-	})
 }
 
 func TestGenerateContainerMetricsPreservesMissingAndIdleUsage(t *testing.T) {
@@ -1812,13 +1641,13 @@ func TestSumMigInstanceMemoryAndDeviceSupplementalObservations(t *testing.T) {
 
 func TestLegacyVendorMetricsSurviveSecondRefreshWithSupplementalSensorsAndHCUKey(t *testing.T) {
 	now := time.Unix(1760000000, 0).UTC()
-	mluDev := &biz.DeviceInfo{
-		Id:       "MLU-0",
-		AliasId:  "MLU-0",
+	dcuDev := &biz.DeviceInfo{
+		Id:       "DCU-0",
+		AliasId:  "node-1-dcu-0",
 		NodeName: "node-1",
 		NodeUid:  "node-uid-1",
-		Provider: biz.CambriconGPUDevice,
-		Type:     "MLU370",
+		Provider: biz.HygonGPUDevice,
+		Type:     "DCU",
 		Devmem:   24576,
 	}
 	hcuDev := &biz.DeviceInfo{
@@ -1831,20 +1660,20 @@ func TestLegacyVendorMetricsSurviveSecondRefreshWithSupplementalSensorsAndHCUKey
 		Devmem:   32768,
 	}
 	gen := &MetricsGenerator{
-		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{mluDev, hcuDev}}, log.NewStdLogger(io.Discard)),
+		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{dcuDev, hcuDev}}, log.NewStdLogger(io.Discard)),
 		promQuerier: &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
 			q := req.GetQuery()
 			switch {
-			case strings.Contains(q, "mlu_memory_used"):
+			case strings.Contains(q, "dcu_usedmemory_bytes"):
 				return instantValue(4096 * bytesPerMiB), nil
-			case strings.Contains(q, "mlu_memory_total"):
+			case strings.Contains(q, "dcu_memorycap_bytes"):
 				return instantValue(24576 * bytesPerMiB), nil
-			case strings.Contains(q, "mlu_utilization"):
+			case strings.Contains(q, "dcu_utilizationrate"):
 				return instantValue(37), nil
-			case strings.Contains(q, "mlu_temperature"):
+			case strings.Contains(q, "dcu_temp"):
 				return instantValue(49), nil
-			case strings.Contains(q, "mlu_power_usage"):
-				return instantValue(95), nil
+			case strings.Contains(q, "dcu_power_usage"):
+				return &testInstantResponse{Data: []*testSample{{Metric: map[string]string{"minor_number": "0"}, Value: 95}}}, nil
 			case strings.Contains(q, "hcu_temp{"):
 				return instantValue(58), nil
 			case strings.Contains(q, "hcu_power_usage"):
@@ -1863,10 +1692,10 @@ func TestLegacyVendorMetricsSurviveSecondRefreshWithSupplementalSensorsAndHCUKey
 			t.Fatalf("cycle %d GenerateDeviceMetrics() error = %v", cycle, err)
 		}
 	}
-	mluLabels := []string{"node-1", biz.CambriconGPUDevice, "MLU370", "MLU-0", "", ""}
-	assertTrackedGaugeValue(t, gen, HamiMemoryUsed, mluLabels, 4096)
-	assertTrackedGaugeValue(t, gen, HamiMemorySize, mluLabels, 24576)
-	assertTrackedGaugeValue(t, gen, HamiCoreUtil, mluLabels, 37)
+	dcuLabels := []string{"node-1", biz.HygonGPUDevice, "DCU", "DCU-0", "", "dcu-0"}
+	assertTrackedGaugeValue(t, gen, HamiMemoryUsed, dcuLabels, 4096)
+	assertTrackedGaugeValue(t, gen, HamiMemorySize, dcuLabels, 24576)
+	assertTrackedGaugeValue(t, gen, HamiCoreUtil, dcuLabels, 37)
 
 	hcuObs, ok := gen.DeviceObservations()[resourceview.DeviceIdentity{
 		Provider: biz.HygonHCUDevice,
@@ -1884,20 +1713,20 @@ func TestLegacyVendorMetricsSurviveSecondRefreshWithSupplementalSensorsAndHCUKey
 		t.Fatalf("HCU power = (%v, %v), want (160, true)", v, ok)
 	}
 
-	mluObs, ok := gen.DeviceObservations()[resourceview.DeviceIdentity{
-		Provider: biz.CambriconGPUDevice,
+	dcuObs, ok := gen.DeviceObservations()[resourceview.DeviceIdentity{
+		Provider: biz.HygonGPUDevice,
 		Node:     "node-1",
 		NodeUID:  "node-uid-1",
-		DeviceID: "MLU-0",
+		DeviceID: "DCU-0",
 	}]
 	if !ok {
-		t.Fatal("missing MLU supplemental physical observations")
+		t.Fatal("missing DCU supplemental physical observations")
 	}
-	if v, ok := mluObs.UtilizationRatio.KnownValue(); !ok || v != 0.37 {
-		t.Fatalf("MLU UtilizationRatio = (%v, %v), want (0.37, true)", v, ok)
+	if v, ok := dcuObs.UtilizationRatio.KnownValue(); !ok || v != 0.37 {
+		t.Fatalf("DCU UtilizationRatio = (%v, %v), want (0.37, true)", v, ok)
 	}
-	if mluObs.MemoryUsedBytes.Value == nil || mluObs.MemoryUsedBytes.Value.Value() != 4096*bytesPerMiB {
-		t.Fatalf("MLU MemoryUsedBytes = %+v, want 4GiB", mluObs.MemoryUsedBytes.Value)
+	if dcuObs.MemoryUsedBytes.Value == nil || dcuObs.MemoryUsedBytes.Value.Value() != 4096*bytesPerMiB {
+		t.Fatalf("DCU MemoryUsedBytes = %+v, want 4GiB", dcuObs.MemoryUsedBytes.Value)
 	}
 }
 

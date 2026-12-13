@@ -1,24 +1,19 @@
 package mlu
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/go-kratos/kratos/v2/log"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"vgpu/internal/data/prom"
+
+	"vgpu/internal/devicecatalog"
 	"vgpu/internal/provider/util"
 )
 
-// Fixtures follow HAMi v2.10.0 pkg/device/cambricon with the plugin's min-dsmlu-unit=256:
+// Fixtures follow HAMi v2.11.0 pkg/device/cambricon with the plugin's min-dsmlu-unit=256:
 // a card publishes 100 vcore and cardMiB/256 vmemory, and PatchAnnotations writes Usedmem/256.
 func hamiNode(name string, cards, cardMiB int64) *corev1.Node {
 	return smluNode(name, "cambricon.com/mlu", cards, cardMiB)
@@ -26,7 +21,7 @@ func hamiNode(name string, cards, cardMiB int64) *corev1.Node {
 
 func smluNode(name, resourceName string, cards, cardMiB int64) *corev1.Node {
 	return &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: "mlu-node-uid"},
 		Status: corev1.NodeStatus{Capacity: corev1.ResourceList{
 			corev1.ResourceName(resourceName + ".smlu.vcore"):   *resource.NewQuantity(cards*100, resource.DecimalSI),
 			corev1.ResourceName(resourceName + ".smlu.vmemory"): *resource.NewQuantity(cards*cardMiB/256, resource.DecimalSI),
@@ -43,19 +38,21 @@ func TestCambriconCapacityFollowsPluginResourceNames(t *testing.T) {
 		return node
 	}
 	for _, tc := range []struct {
-		name string
-		node *corev1.Node
-		want int
+		name    string
+		node    *corev1.Node
+		catalog *devicecatalog.Snapshot
+		want    int
+		wantErr bool
 	}{
 		{name: "plugin default", node: smluNode(nodeName, "cambricon.com/mlu", 2, 24576), want: 2},
 		{name: "device type on MLU370", node: smluNode(nodeName, "cambricon.com/mlu370", 2, 24576), want: 2},
 		{name: "device type on MLU590", node: smluNode(nodeName, "cambricon.com/mlu590", 2, 24576), want: 2},
 		{name: "device type on MLU270-X5K", node: smluNode(nodeName, "cambricon.com/mlu270-x5k", 2, 24576), want: 2},
 		{
-			name: "other resources are not capacity",
+			name: "matching real-mlu-counts and unrelated keys are accepted",
 			node: withCapacity(smluNode(nodeName, "cambricon.com/mlu", 2, 24576), corev1.ResourceList{
-				"cambricon.com/mlu":             *resource.NewQuantity(8, resource.DecimalSI),
-				"cambricon.com/real-mlu-counts": *resource.NewQuantity(8, resource.DecimalSI),
+				"cambricon.com/mlu":             *resource.NewQuantity(2, resource.DecimalSI),
+				"cambricon.com/real-mlu-counts": *resource.NewQuantity(2, resource.DecimalSI),
 				"example.com/mlu.smlu.vcore":    *resource.NewQuantity(800, resource.DecimalSI),
 				"example.com/mlu.smlu.vmemory":  *resource.NewQuantity(768, resource.DecimalSI),
 			}),
@@ -70,69 +67,105 @@ func TestCambriconCapacityFollowsPluginResourceNames(t *testing.T) {
 			want: 2,
 		},
 		{
-			name: "rename with only the new vcore registered",
+			name: "configured catalog selects exact custom domain keys",
+			node: smluNode(nodeName, "example.com/custom-mlu", 2, 24576),
+			catalog: &devicecatalog.Snapshot{
+				State: devicecatalog.StateLoaded,
+				Cambricon: &devicecatalog.CambriconConfig{
+					ResourceCountName:  "example.com/vmlu",
+					ResourceCoreName:   "example.com/custom-mlu.smlu.vcore",
+					ResourceMemoryName: "example.com/custom-mlu.smlu.vmemory",
+				},
+			},
+			want: 2,
+		},
+		{
+			name: "configured catalog selects active pair during rename",
+			node: withCapacity(smluNode(nodeName, "cambricon.com/mlu", 2, 24576), corev1.ResourceList{
+				"cambricon.com/mlu370.smlu.vcore": *resource.NewQuantity(200, resource.DecimalSI),
+			}),
+			catalog: &devicecatalog.Snapshot{
+				State: devicecatalog.StateLoaded,
+				Cambricon: &devicecatalog.CambriconConfig{
+					ResourceCountName:  "cambricon.com/vmlu",
+					ResourceCoreName:   "cambricon.com/mlu.smlu.vcore",
+					ResourceMemoryName: "cambricon.com/mlu.smlu.vmemory",
+				},
+			},
+			want: 2,
+		},
+		{
+			name: "real-mlu-counts conflict rejected",
+			node: withCapacity(smluNode(nodeName, "cambricon.com/mlu", 2, 24576), corev1.ResourceList{
+				"cambricon.com/real-mlu-counts": *resource.NewQuantity(8, resource.DecimalSI),
+			}),
+			wantErr: true,
+		},
+		{
+			name: "vcore remainder 150 rejected",
+			node: &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: nodeName, UID: "mlu-node-uid"},
+				Status: corev1.NodeStatus{Capacity: corev1.ResourceList{
+					"cambricon.com/mlu.smlu.vcore":   *resource.NewQuantity(150, resource.DecimalSI),
+					"cambricon.com/mlu.smlu.vmemory": *resource.NewQuantity(96, resource.DecimalSI),
+				}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "unconfigured rename with half-registered second pair rejected",
 			node: withCapacity(smluNode(nodeName, "cambricon.com/mlu370", 2, 24576), corev1.ResourceList{
 				"cambricon.com/mlu.smlu.vcore": *resource.NewQuantity(200, resource.DecimalSI),
 			}),
-			want: 2,
+			wantErr: true,
 		},
 		{
-			name: "rename with the old vcore already cleared",
-			node: withCapacity(smluNode(nodeName, "cambricon.com/mlu", 2, 24576), corev1.ResourceList{
-				"cambricon.com/mlu370.smlu.vcore":   *resource.NewQuantity(0, resource.DecimalSI),
-				"cambricon.com/mlu370.smlu.vmemory": *resource.NewQuantity(192, resource.DecimalSI),
-			}),
-			want: 2,
-		},
-		{
-			name: "rename with both names complete",
+			name: "unconfigured rename with two equal complete pairs rejected",
 			node: withCapacity(smluNode(nodeName, "cambricon.com/mlu", 2, 24576), corev1.ResourceList{
 				"cambricon.com/mlu370.smlu.vcore":   *resource.NewQuantity(200, resource.DecimalSI),
 				"cambricon.com/mlu370.smlu.vmemory": *resource.NewQuantity(192, resource.DecimalSI),
 			}),
-			want: 2,
+			wantErr: true,
+		},
+		{
+			name: "plain whole-card cambricon resource does not apply SMLU formula",
+			node: &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: nodeName, UID: "mlu-node-uid"},
+				Status: corev1.NodeStatus{Capacity: corev1.ResourceList{
+					"cambricon.com/mlu": *resource.NewQuantity(4, resource.DecimalSI),
+				}},
+			},
+			want: 0,
 		},
 		{name: "no sMLU resources", node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provider := NewCambricon(healthyCards(t, nodeName, 2), log.NewHelper(log.DefaultLogger), "")
+			var src devicecatalog.Source
+			if tc.catalog != nil {
+				src = devicecatalog.Static{Current: tc.catalog}
+			}
+			provider := NewCambricon("", src)
 			devices, err := provider.FetchDevices(tc.node)
+			if tc.wantErr {
+				if err == nil || len(devices) != 0 {
+					t.Fatalf("FetchDevices() = (%d devices, %v), want error", len(devices), err)
+				}
+				return
+			}
 			if err != nil || len(devices) != tc.want {
 				t.Fatalf("FetchDevices() = (%d devices, %v), want %d", len(devices), err, tc.want)
 			}
-			for _, device := range devices {
-				if device.Devmem != 24576 {
-					t.Fatalf("card %d memory = %d MiB, want 24576", device.Index, device.Devmem)
+			for i, device := range devices {
+				wantID := fmt.Sprintf("%s-cambricon-mlu-%d", nodeName, i)
+				if device.ID != wantID || device.AliasId != wantID {
+					t.Fatalf("card %d ID/AliasId = (%q, %q), want %q", i, device.ID, device.AliasId, wantID)
+				}
+				if device.Count != 100 || device.Devcore != 100 || device.Devmem != 24576 {
+					t.Fatalf("card %d capacity = (count=%d, core=%d, mem=%d), want (100, 100, 24576)", device.Index, device.Count, device.Devcore, device.Devmem)
 				}
 			}
 		})
 	}
-}
-
-func healthyCards(t *testing.T, node string, cards int) *prom.Client {
-	t.Helper()
-	results := make([]string, 0, cards)
-	for i := 0; i < cards; i++ {
-		results = append(results, fmt.Sprintf(`{"metric":{"mlu":"%d","uuid":"MLU-%d","model":"MLU370-X8","driver":"5.10"},"value":[1,"1"]}`, i, i))
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
-			t.Error(err)
-		}
-		if got, want := r.Form.Get("query"), fmt.Sprintf(`mlu_health{node="%s"}`, node); got != want {
-			t.Errorf("query = %q, want %q", got, want)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if _, err := fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[%s]}}`, strings.Join(results, ",")); err != nil {
-			t.Errorf("write Prometheus response: %v", err)
-		}
-	}))
-	t.Cleanup(server.Close)
-	client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{}, log.DefaultLogger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return client
 }
 
 func TestCambriconConflictingCapacityIsNotGuessed(t *testing.T) {
@@ -141,7 +174,7 @@ func TestCambriconConflictingCapacityIsNotGuessed(t *testing.T) {
 	node.Status.Capacity["cambricon.com/mlu370.smlu.vcore"] = *resource.NewQuantity(100, resource.DecimalSI)
 	node.Status.Capacity["cambricon.com/mlu370.smlu.vmemory"] = *resource.NewQuantity(96, resource.DecimalSI)
 
-	provider := NewCambricon(healthyCards(t, nodeName, 2), log.NewHelper(log.DefaultLogger), "")
+	provider := NewCambricon("", nil)
 	devices, err := provider.FetchDevices(node)
 	if err == nil || devices != nil {
 		t.Fatalf("FetchDevices() = (%d devices, %v), want a conflict error", len(devices), err)
@@ -159,14 +192,14 @@ func TestCambriconAllocationAndCardMemoryShareHAMiUnit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const nodeName = "mlu-node"
-			provider := NewCambricon(healthyCards(t, nodeName, tc.cards), log.NewHelper(log.DefaultLogger), "")
+			provider := NewCambricon("", nil)
 			devices, err := provider.FetchDevices(hamiNode(nodeName, int64(tc.cards), int64(tc.cardMiB)))
 			if err != nil || len(devices) != tc.cards {
 				t.Fatalf("FetchDevices() = (%d devices, %v), want %d", len(devices), err, tc.cards)
 			}
 			for _, d := range devices {
-				if d.Devmem != int32(tc.cardMiB) {
-					t.Fatalf("card %d memory = %d MiB, want %d", d.Index, d.Devmem, tc.cardMiB)
+				if d.Devmem != int32(tc.cardMiB) || d.Count != 100 {
+					t.Fatalf("card %d = (mem=%d, count=%d), want (%d, 100)", d.Index, d.Devmem, d.Count, tc.cardMiB)
 				}
 			}
 
@@ -198,38 +231,5 @@ func TestCambriconAllocationAndCardMemoryShareHAMiUnit(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCambriconIncompleteAndCanceledTelemetryDistinguishesCapacity(t *testing.T) {
-	const nodeName = "mlu-node"
-	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[]}}`)
-	}))
-	t.Cleanup(partialSrv.Close)
-
-	client, err := prom.NewClient(partialSrv.URL, time.Second, prom.HTTPConfig{}, log.DefaultLogger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider := NewCambricon(client, log.NewHelper(log.DefaultLogger), "")
-
-	// Positive capacity with incomplete telemetry returns ErrTelemetryUnavailable.
-	if devs, err := provider.FetchDevicesContext(context.Background(), hamiNode(nodeName, 2, 24576)); !errors.Is(err, util.ErrTelemetryUnavailable) || len(devs) != 0 {
-		t.Fatalf("FetchDevicesContext(partial, capacity>0) = (%+v, %v), want ErrTelemetryUnavailable", devs, err)
-	}
-
-	// Positive capacity with canceled context returns ErrTelemetryUnavailable.
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if devs, err := provider.FetchDevicesContext(canceledCtx, hamiNode(nodeName, 2, 24576)); !errors.Is(err, util.ErrTelemetryUnavailable) || len(devs) != 0 {
-		t.Fatalf("FetchDevicesContext(canceled, capacity>0) = (%+v, %v), want ErrTelemetryUnavailable", devs, err)
-	}
-
-	// Revoked capacity (0 cards) returns empty slice with nil error even if ctx is canceled.
-	emptyNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
-	if devs, err := provider.FetchDevicesContext(canceledCtx, emptyNode); err != nil || len(devs) != 0 {
-		t.Fatalf("FetchDevicesContext(canceled, capacity=0) = (%+v, %v), want ([], nil)", devs, err)
 	}
 }

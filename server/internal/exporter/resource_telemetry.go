@@ -355,7 +355,6 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	if err != nil {
 		s.observationsMu.Lock()
 		s.resourceSnapshot = nil
-		s.physicalGroups = nil
 		s.observations = nil
 		s.deviceExtras = nil
 		s.observationsMu.Unlock()
@@ -498,6 +497,21 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 			} else if failErr != nil && old.PowerWatts.State != nil {
 				obs.PowerWatts = observationQuantity(provider.TelemetryReading{Err: failErr}, 1, "watts", source, old.PowerWatts, at)
 			}
+			if r.Health.Provided() {
+				obs.Healthy, obs.HealthState = observationHealth(r.Health, source, old.Healthy, old.HealthState, at)
+			} else if failErr != nil && old.HealthState != nil {
+				obs.Healthy, obs.HealthState = observationHealth(provider.TelemetryReading{Err: failErr}, source, old.Healthy, old.HealthState, at)
+			}
+			if r.ObservedModel != "" && !r.ObservedMetaAt.IsZero() {
+				obs.ObservedModel, obs.ModelState = observationText(r.ObservedModel, source, r.ObservedMetaAt)
+			} else if failErr != nil && old.ModelState != nil {
+				obs.ObservedModel, obs.ModelState = staleObservationText(old.ObservedModel, old.ModelState, failErr, source, at)
+			}
+			if r.ObservedUUID != "" && !r.ObservedMetaAt.IsZero() {
+				obs.ObservedUUID, obs.UUIDState = observationText(r.ObservedUUID, source, r.ObservedMetaAt)
+			} else if failErr != nil && old.UUIDState != nil {
+				obs.ObservedUUID, obs.UUIDState = staleObservationText(old.ObservedUUID, old.UUIDState, failErr, source, at)
+			}
 			observations[id] = obs
 			extras := deviceTelemetryExtras{
 				memoryTemp:    scalarReading(r.MemoryTemperature),
@@ -511,9 +525,7 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 			}
 		}
 	}
-	groups := resourceview.GroupPhysicalDevices(snapshot).Groups
 	s.observationsMu.Lock()
-	s.physicalGroups = groups
 	s.resourceSnapshot = &snapshot
 	s.observations = observations
 	s.deviceExtras = deviceExtras

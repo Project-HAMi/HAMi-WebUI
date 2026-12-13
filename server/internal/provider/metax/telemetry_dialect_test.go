@@ -83,3 +83,95 @@ func TestMetaXRegistrationModeAndExporterModel(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeMetaXTelemetryResolvesSlotAndEnforcesSingleDieContract(t *testing.T) {
+	at := time.Unix(1760000000, 0).UTC()
+	nativeDialect := NewNativeTelemetryDialect()
+	sgpuDialect := NewTelemetryDialect()
+	nativeCard := resourceview.Device{
+		Identity:         resourceview.DeviceIdentity{Provider: metaxProviderName, Node: "mx-node", NodeUID: "uid-mx", DeviceID: "mx-node-metax-0"},
+		Kind:             "physical",
+		AllocationSource: MetaxGPUDevice,
+	}
+	if key, ok := nativeDialect.BatchKey(nativeCard); !ok || key != "mx-node" {
+		t.Fatalf("native BatchKey = (%q, %t), want (mx-node, true)", key, ok)
+	}
+	if _, ok := sgpuDialect.BatchKey(nativeCard); ok {
+		t.Fatal("sGPU dialect must not batch capacity-backed native MetaX slot")
+	}
+
+	targets := map[provider.TelemetryTarget]provider.TelemetryTargetEvidence{
+		{Job: "mx", Instance: "10.0.0.5:8081"}: {TargetLabels: map[string]string{"Hostname": "mx-node"}},
+	}
+	mk := func(name, slot, uuid, model, die, memType string, val float64) provider.TelemetrySample {
+		l := map[string]string{
+			"__name__":       name,
+			"job":            "mx",
+			"instance":       "10.0.0.5:8081",
+			"Hostname":       "mx-node",
+			"deviceId":       slot,
+			"uuid":           uuid,
+			"modelName":      model,
+			"die_id":         die,
+			"driver_version": "2.27",
+		}
+		if memType != "" {
+			l["type"] = memType
+		}
+		return provider.TelemetrySample{Labels: l, Value: val, SampleAt: at}
+	}
+
+	// 1. Verified C500 single-die board resolves UUID, model, health, utilization, and VRAM.
+	c500 := provider.TelemetryRawFamilies{
+		metaxState:       {mk(metaxState, "0", "GPU-MX-0", "MXC500", "0", "", 1)},
+		metaxUtilization: {mk(metaxUtilization, "0", "GPU-MX-0", "MXC500", "0", "", 42)},
+		metaxUsed:        {mk(metaxUsed, "0", "GPU-MX-0", "MXC500", "0", "vram", 4*1024*1024)},
+		metaxTotal:       {mk(metaxTotal, "0", "GPU-MX-0", "MXC500", "0", "vram", 64*1024*1024)},
+	}
+	r := nativeDialect.ReadDevice(nativeCard, c500, at, nil, targets)
+	if r.Util.Err != nil || r.Util.Selection.Value != 42 || r.Used.Err != nil || r.Total.Err != nil {
+		t.Fatalf("native C500 telemetry failed: %+v", r)
+	}
+	if r.Health.Err != nil || r.Health.Selection.Value != 1 || r.ObservedUUID != "GPU-MX-0" || r.ObservedModel != "MXC500" || r.DriverVersion != "2.27" {
+		t.Fatalf("native C500 metadata/health = %+v", r)
+	}
+
+	// 2. Unhealthy C500 (mx_gpu_state=0) reports health=0 and metadata without bogus util/memory.
+	unhealthy := provider.TelemetryRawFamilies{
+		metaxState: {mk(metaxState, "0", "GPU-MX-0", "MXC500", "0", "", 0)},
+	}
+	ru := nativeDialect.ReadDevice(nativeCard, unhealthy, at, nil, targets)
+	if ru.Health.Err != nil || ru.Health.Selection.Value != 0 || ru.ObservedUUID != "GPU-MX-0" || ru.ObservedModel != "MXC500" {
+		t.Fatalf("unhealthy native C500 = %+v", ru)
+	}
+	if !errors.Is(ru.Util.Err, provider.ErrTelemetryMissing) {
+		t.Fatalf("unhealthy C500 util = %+v, want ErrTelemetryMissing", ru.Util)
+	}
+
+	// 3. Multi-die non-C500 board never promotes single-die util/memory/health to whole-card.
+	multiDie := provider.TelemetryRawFamilies{
+		metaxState: {
+			mk(metaxState, "0", "GPU-MX600-0", "MXC600", "0", "", 1),
+			mk(metaxState, "0", "GPU-MX600-0", "MXC600", "1", "", 1),
+		},
+		metaxUtilization: {mk(metaxUtilization, "0", "GPU-MX600-0", "MXC600", "0", "", 88)},
+	}
+	rm := nativeDialect.ReadDevice(nativeCard, multiDie, at, nil, targets)
+	if !errors.Is(rm.Util.Err, provider.ErrTelemetryMissing) || rm.Health.Provided() {
+		t.Fatalf("multi-die non-C500 leaked whole-card util or health: %+v", rm)
+	}
+	if rm.ObservedModel != "MXC600" || rm.ObservedUUID != "GPU-MX600-0" {
+		t.Fatalf("multi-die non-C500 should retain verified model/UUID: %+v", rm)
+	}
+
+	// 4. Cross-slot duplicate UUID on the same node is rejected as ambiguous.
+	dupSlot := provider.TelemetryRawFamilies{
+		metaxState: {
+			mk(metaxState, "0", "GPU-DUP", "MXC500", "0", "", 1),
+			mk(metaxState, "1", "GPU-DUP", "MXC500", "0", "", 1),
+		},
+	}
+	if rd := nativeDialect.ReadDevice(nativeCard, dupSlot, at, nil, targets); !errors.Is(rd.Util.Err, provider.ErrTelemetryAmbiguous) || rd.ObservedUUID != "" {
+		t.Fatalf("duplicate cross-slot UUID accepted: %+v", rd)
+	}
+}

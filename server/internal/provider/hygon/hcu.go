@@ -60,8 +60,8 @@ func (h *HCU) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 	}
 	valid := make([]*util.DeviceInfo, 0, len(devices))
 	for _, device := range devices {
-		// As for DCU, the registered hami-core is a format default.
-		device.Mode = ""
+		// Replace the registration format default with Hygon's native sharing mode.
+		device.Mode = ModeNativeSharing
 		// The plugin prefixes the physical serial with <PREFIX>- in both Node and
 		// Pod annotations. hcu-exporter exposes that same serial as device_id;
 		// canonical allocation joins use HCU-<serial> while preserving the raw

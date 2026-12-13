@@ -1,6 +1,6 @@
 import { getSplitIcon, getSplitModeKey } from '../../components/split-mode.mjs';
 import { buildNodeDetailLocation } from '../nodes/detail-location.mjs';
-import { isUnreservedSoftSplit } from './allocation-display.mjs';
+import { isUnreservedSoftSplit, resolveAllocatedMemoryMiB } from './allocation-display.mjs';
 import { formatSchedulingDuration, getSchedulingSummary } from './scheduling-display.mjs';
 import {
   buildResourcePillData,
@@ -482,7 +482,7 @@ export const buildContainerResourceDisplay = (row, pod, isBarePod, t) => {
     const computeUnlimited = compute === 0
       && devices.length > 0
       && devices.every((d) => isUnreservedSoftSplit(d));
-    const memoryMiB = row.allocatedMem != null ? Number(row.allocatedMem) : null;
+    const memoryMiB = resolveAllocatedMemoryMiB(row);
     if (cardCount !== null || compute !== null || computeUnlimited || memoryMiB !== null) {
       return {
         kind: 'pill',

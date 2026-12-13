@@ -178,7 +178,6 @@ func TestMetricsContractGoldens(t *testing.T) {
 		log:              log.NewHelper(logger),
 		now:              func() time.Time { return at },
 		resourceSnapshot: &snapshot,
-		physicalGroups:   resourceview.GroupPhysicalDevices(snapshot).Groups,
 		observations: resourceview.DeviceObservations{
 			nvidiaID:    {UtilizationRatio: utilQty, MemoryUsedBytes: usedQty, MemoryPhysicalBytes: totalQty, TemperatureCelsius: tempQty, PowerWatts: powerQty},
 			cambriconID: {UtilizationRatio: mluUtil, MemoryUsedBytes: mluUsed, MemoryPhysicalBytes: mluTotal},
@@ -256,6 +255,7 @@ func TestMetricsContractGoldens(t *testing.T) {
 		"hami_webui_device_compute_allocated_ratio", "hami_webui_device_memory_allocated_bytes",
 		"hami_webui_device_compute_unknown_occupancies", "hami_webui_device_utilization_ratio",
 		"hami_webui_device_memory_used_bytes", "hami_webui_device_memory_physical_bytes",
+		"hami_webui_device_temperature_celsius", "hami_webui_device_power_watts",
 		"hami_webui_metrics_refresh_success", "hami_webui_metrics_refresh_duration_seconds",
 		"hami_webui_metrics_refresh_last_success_timestamp_seconds",
 		"hami_webui_prom_queries_total", "hami_webui_prom_circuit_breaker_opens_total",

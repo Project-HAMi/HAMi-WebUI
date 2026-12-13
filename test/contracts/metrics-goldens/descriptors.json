@@ -463,6 +463,22 @@
     ]
   },
   {
+    "name": "hami_webui_device_power_watts",
+    "type": "gauge",
+    "labels": [
+      "device_id",
+      "device_kind",
+      "device_uuid",
+      "model",
+      "node",
+      "node_uid",
+      "parent_device_id",
+      "provider",
+      "source",
+      "vendor"
+    ]
+  },
+  {
     "name": "hami_webui_device_slots_allocated",
     "type": "gauge",
     "labels": [
@@ -489,6 +505,22 @@
       "node_uid",
       "parent_device_id",
       "provider",
+      "vendor"
+    ]
+  },
+  {
+    "name": "hami_webui_device_temperature_celsius",
+    "type": "gauge",
+    "labels": [
+      "device_id",
+      "device_kind",
+      "device_uuid",
+      "model",
+      "node",
+      "node_uid",
+      "parent_device_id",
+      "provider",
+      "source",
       "vendor"
     ]
   },

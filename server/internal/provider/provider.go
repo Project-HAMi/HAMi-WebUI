@@ -20,10 +20,3 @@ type Provider interface {
 type ContextProvider interface {
 	FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*util.DeviceInfo, error)
 }
-
-// PreviousDevicesValidator is optionally implemented by providers returning
-// util.ErrTelemetryUnavailable so node refresh only reuses prior devices when
-// they still match the node's current Kubernetes registration and capacity.
-type PreviousDevicesValidator interface {
-	CanReusePreviousDevices(node *corev1.Node, prev []*util.DeviceInfo) bool
-}

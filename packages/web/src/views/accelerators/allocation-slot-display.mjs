@@ -5,10 +5,23 @@ const readSlotCount = (value) => {
   return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 };
 
+const hasVerifiedSlotQuota = (device) => {
+  if (!device) return false;
+  if (['NVIDIA', 'Ascend'].includes(device.vendor)) {
+    return device.mode === 'hami-core';
+  }
+  if (['HCU', 'DCU', 'Hygon'].includes(device.vendor)) {
+    return device.mode === 'native-sharing' || !device.mode;
+  }
+  if (['Metax', 'Metax-SGPU'].includes(device.vendor)) {
+    return device.mode === 'sgpu';
+  }
+  return false;
+};
+
 export const getAllocationSlotDisplay = (device = {}) => {
-  // Partition profiles are not equal-sized shares; only show a verified sharing quota.
-  if (!device || !['NVIDIA', 'Ascend'].includes(device.vendor)
-    || device.mode !== 'hami-core'
+  // Partition profiles and whole-card/sentinel caps are not equal-sized sharing quotas.
+  if (!hasVerifiedSlotQuota(device)
     || device.unconfigured
     || device.nodeAllocationComplete === false) return undefined;
 

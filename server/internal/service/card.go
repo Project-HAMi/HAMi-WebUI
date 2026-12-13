@@ -141,6 +141,8 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 	if err != nil {
 		return nil, err
 	}
+	snapshot, inv := s.loadOptionalSnapshot(ctx)
+	obsMeta := observedDeviceMetaByKey(snapshot, inv)
 
 	lookup := newCardReservationLookup(s.pod, deviceInfos)
 	if filters.NodeUid != "" {
@@ -159,12 +161,21 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 
 	var res = &pb.GPUsReply{List: []*pb.GPUReply{}}
 	for _, device := range deviceInfos {
+		meta := obsMeta.lookup(device)
+		resolvedType := device.Type
+		if resolvedType == "" && meta.model != "" {
+			resolvedType = meta.model
+		}
+		resolvedHealth := device.Health
+		if meta.healthy != nil {
+			resolvedHealth = *meta.healthy
+		}
 		nodeName := strings.Trim(filters.NodeName, " ")
 		if nodeName != "" && nodeName != device.NodeName {
 			continue
 		}
 		deviceType := strings.Trim(filters.Type, " ")
-		if deviceType != "" && deviceType != device.Type {
+		if deviceType != "" && deviceType != resolvedType {
 			continue
 		}
 		deviceUid := strings.Trim(filters.Uid, " ")
@@ -178,12 +189,12 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 		gpu := &pb.GPUReply{
 			Uuid:         device.Id,
 			NodeName:     device.NodeName,
-			Type:         device.Type,
+			Type:         resolvedType,
 			VgpuTotal:    device.Count,
 			CoreTotal:    device.EffectiveCoreTotal(),
 			MemoryTotal:  device.Devmem,
 			NodeUid:      device.NodeUid,
-			Health:       device.Health,
+			Health:       resolvedHealth,
 			Mode:         device.Mode,
 			Unconfigured: device.Unconfigured,
 			Vendor:       device.Provider,
@@ -197,6 +208,10 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 		reservation, complete, hasInit, err := lookup.resolve(ctx, device, filters.NodeUid != "")
 		if err != nil {
 			return nil, err
+		}
+		if meta.allocationIncomplete {
+			incomplete := false
+			complete = &incomplete
 		}
 		applyCardReservation(gpu, reservation, complete, hasInit, false)
 
@@ -223,16 +238,8 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 	if err != nil {
 		return nil, err
 	}
-	var matched []*biz.DeviceInfo
-	for _, device := range devices {
-		if device.Id != deviceID {
-			continue
-		}
-		if nodeUID != "" && device.NodeUid != nodeUID {
-			continue
-		}
-		matched = append(matched, device)
-	}
+	snapshot, inv := s.loadOptionalSnapshot(ctx)
+	matched := matchDevicesByIdentifier(devices, inv, deviceID, nodeUID)
 	if len(matched) == 0 {
 		return nil, kratoserrors.NotFound("RESOURCE_GPU_NOT_FOUND", "Accelerator device was not found")
 	}
@@ -240,21 +247,29 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 		return nil, kratoserrors.Conflict("AMBIGUOUS_DEVICE_ID", "Multiple devices match this id; specify node_uid")
 	}
 	device := matched[0]
-	telemetryDeviceID, obs, hasObs := s.devicePhysicalSnapshot(ctx, device)
+	phys := s.devicePhysicalSnapshot(snapshot, inv, device)
+	resolvedType := device.Type
+	if resolvedType == "" && phys.model != "" {
+		resolvedType = phys.model
+	}
+	resolvedHealth := device.Health
+	if phys.healthy != nil {
+		resolvedHealth = *phys.healthy
+	}
 	reply := &pb.GPUReply{
 		Uuid:              device.Id,
 		NodeName:          device.NodeName,
-		Type:              device.Type,
+		Type:              resolvedType,
 		VgpuTotal:         device.Count,
 		CoreTotal:         device.EffectiveCoreTotal(),
 		MemoryTotal:       device.Devmem,
 		NodeUid:           device.NodeUid,
-		Health:            device.Health,
+		Health:            resolvedHealth,
 		Mode:              device.Mode,
 		Unconfigured:      device.Unconfigured,
 		Vendor:            device.Provider,
 		MigProfiles:       migProfiles(device.MigProfiles),
-		TelemetryDeviceId: telemetryDeviceID,
+		TelemetryDeviceId: phys.telemetryDeviceID,
 	}
 	if device.AliasId != "" {
 		lookup := newCardReservationLookup(s.pod, devices)
@@ -269,11 +284,16 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 		reply.CoreUsedKnown = &coreKnown
 		reply.CoreUnknownCount = &zeroUnknown
 	}
+	if phys.allocationIncomplete {
+		complete := false
+		reply.NodeAllocationComplete = &complete
+	}
 	if device.RegistrationID != "" && device.RegistrationID != device.Id {
 		regID := device.RegistrationID
 		reply.RegistrationId = &regID
 	}
-	if hasObs {
+	if phys.found {
+		obs := phys.obs
 		if util, ok := obs.UtilizationRatio.KnownValue(); ok {
 			reply.UtilizationRatio = &util
 		}
@@ -301,54 +321,246 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 	return reply, nil
 }
 
-func (s *CardService) devicePhysicalSnapshot(ctx context.Context, device *biz.DeviceInfo) (string, resourceview.DeviceObservation, bool) {
-	if s == nil || device == nil {
-		return "", resourceview.DeviceObservation{}, false
+func (s *CardService) loadOptionalSnapshot(ctx context.Context) (*resourceview.Snapshot, *resourceview.PhysicalInventory) {
+	if s == nil || s.source == nil {
+		return nil, nil
 	}
-	if s.source != nil {
-		snapshot, err := s.source.Snapshot(ctx)
-		if err == nil {
-			inv := resourceview.GroupPhysicalDevices(snapshot)
-			for _, group := range inv.Groups {
-				if string(group.NodeUID) != device.NodeUid || len(group.Members) == 0 {
-					continue
+	snap, err := s.source.Snapshot(ctx)
+	if err != nil {
+		return nil, nil
+	}
+	grouped := resourceview.GroupPhysicalDevices(snap)
+	return &snap, &grouped
+}
+
+func canonicalObservationProvider(providerName string) string {
+	if providerName == metax.MetaxSGPUDevice {
+		return biz.MetaxGPUDevice
+	}
+	return providerName
+}
+
+type observedDeviceMeta struct {
+	model                string
+	healthy              *bool
+	allocationIncomplete bool
+}
+
+type observedDeviceMetaIndex map[resourceview.DeviceIdentity]observedDeviceMeta
+
+type devicePhysicalSnapshotResult struct {
+	telemetryDeviceID    string
+	obs                  resourceview.DeviceObservation
+	model                string
+	healthy              *bool
+	allocationIncomplete bool
+	found                bool
+}
+
+func memberMatchesDevice(member resourceview.Device, device *biz.DeviceInfo) bool {
+	if device == nil || member.Identity.Node != device.NodeName {
+		return false
+	}
+	if member.Identity.Provider != canonicalObservationProvider(device.Provider) {
+		return false
+	}
+	if device.NodeUid != "" && string(member.Identity.NodeUID) != device.NodeUid {
+		return false
+	}
+	return member.Identity.DeviceID == device.Id ||
+		(device.AliasId != "" && (member.Identity.DeviceID == device.AliasId || slices.Contains(member.BindingAliases, device.AliasId)))
+}
+
+// groupAllocationIncomplete reports whether multiple scheduling authorities share
+// this board (merged multi-member group) or an unmerged sibling registration on
+// the same hardware domain leaves this board's reservations incomplete.
+func groupAllocationIncomplete(snapshot *resourceview.Snapshot, inv *resourceview.PhysicalInventory, group resourceview.PhysicalGroup) bool {
+	if len(group.Members) > 1 {
+		return true
+	}
+	if snapshot == nil || inv == nil || len(group.Members) == 0 || !inv.UnresolvedOnNode[group.NodeUID] {
+		return false
+	}
+	primary := group.Members[0]
+	domain := primary.Physical.Domain
+	if domain == "" {
+		return false
+	}
+	for _, d := range snapshot.Devices {
+		if d.Identity.NodeUID == group.NodeUID && d.Physical.Domain == domain && d.Identity != primary.Identity {
+			return true
+		}
+	}
+	return false
+}
+
+func observedDeviceMetaByKey(snapshot *resourceview.Snapshot, inv *resourceview.PhysicalInventory) observedDeviceMetaIndex {
+	if inv == nil || len(inv.Groups) == 0 {
+		return nil
+	}
+	index := make(observedDeviceMetaIndex, len(inv.Groups))
+	for _, group := range inv.Groups {
+		model, _ := group.Model()
+		healthy, _ := group.Health()
+		meta := observedDeviceMeta{
+			model:                model,
+			healthy:              healthy,
+			allocationIncomplete: groupAllocationIncomplete(snapshot, inv, group),
+		}
+		for _, member := range group.Members {
+			index[member.Identity] = meta
+		}
+	}
+	return index
+}
+
+func (idx observedDeviceMetaIndex) lookup(device *biz.DeviceInfo) observedDeviceMeta {
+	if len(idx) == 0 || device == nil || device.NodeUid == "" {
+		return observedDeviceMeta{}
+	}
+	providerName := canonicalObservationProvider(device.Provider)
+	uid := types.UID(device.NodeUid)
+	for _, candidateID := range []string{device.Id, device.AliasId} {
+		if candidateID == "" {
+			continue
+		}
+		if meta, ok := idx[resourceview.DeviceIdentity{
+			Provider: providerName,
+			Node:     device.NodeName,
+			NodeUID:  uid,
+			DeviceID: candidateID,
+		}]; ok {
+			return meta
+		}
+	}
+	return observedDeviceMeta{}
+}
+
+func matchDevicesByIdentifier(devices []*biz.DeviceInfo, inv *resourceview.PhysicalInventory, deviceID, nodeUID string) []*biz.DeviceInfo {
+	var matched []*biz.DeviceInfo
+	for _, device := range devices {
+		if device.Id != deviceID {
+			continue
+		}
+		if nodeUID != "" && device.NodeUid != nodeUID {
+			continue
+		}
+		matched = append(matched, device)
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	// Accept full stable resourceview.DeviceID ("provider/node/registrationID").
+	parsedParts, parseErr := resourceview.ParseDeviceID(deviceID)
+	hasParsedID := parseErr == nil
+	if hasParsedID {
+		for _, device := range devices {
+			if nodeUID != "" && device.NodeUid != nodeUID {
+				continue
+			}
+			if device.Provider != parsedParts[0] || device.NodeName != parsedParts[1] {
+				continue
+			}
+			if device.Id == parsedParts[2] || device.AliasId == parsedParts[2] || device.RegistrationID == parsedParts[2] {
+				matched = append(matched, device)
+			}
+		}
+		if len(matched) > 0 {
+			return matched
+		}
+	}
+	// Accept registration/alias IDs when they differ from device.Id.
+	for _, device := range devices {
+		if nodeUID != "" && device.NodeUid != nodeUID {
+			continue
+		}
+		if device.AliasId == deviceID || (device.RegistrationID != "" && device.RegistrationID == deviceID) {
+			matched = append(matched, device)
+		}
+	}
+	if len(matched) > 0 || inv == nil {
+		return matched
+	}
+	// Accept verified observed hardware UUID aliases and merged PhysicalGroup member IDs
+	// (e.g. a native MetaX slot link merged with an sGPU board by proven hardware UUID).
+	seen := map[*biz.DeviceInfo]bool{}
+	for _, group := range inv.Groups {
+		if nodeUID != "" && string(group.NodeUID) != nodeUID {
+			continue
+		}
+		groupMatches := group.UUID == deviceID
+		if !groupMatches {
+			for _, member := range group.Members {
+				if member.Identity.DeviceID == deviceID ||
+					(hasParsedID && member.Identity.Provider == parsedParts[0] && member.Identity.Node == parsedParts[1] && member.Identity.DeviceID == parsedParts[2]) ||
+					(member.UUID != nil && *member.UUID == deviceID && member.States["uuid"].GetState() == resourceview.Known) {
+					groupMatches = true
+					break
 				}
-				for _, member := range group.Members {
-					if member.Identity.Node != device.NodeName || member.Identity.Provider != device.Provider {
-						continue
-					}
-					if member.Identity.DeviceID == device.Id || (device.AliasId != "" && (member.Identity.DeviceID == device.AliasId || slices.Contains(member.BindingAliases, device.AliasId))) {
-						first := group.Members[0].Identity
-						telemetryID, err := resourceview.DeviceID(first.Provider, first.Node, first.DeviceID)
-						if err != nil {
-							telemetryID = ""
-						}
-						obs := group.Observation(func(d resourceview.Device) resourceview.DeviceObservation {
-							return resourceview.DeviceObservation{
-								UtilizationRatio:    d.UtilizationRatio,
-								MemoryUsedBytes:     d.MemoryUsedBytes,
-								MemoryPhysicalBytes: d.MemoryPhysicalBytes,
-								TemperatureCelsius:  d.TemperatureCelsius,
-								PowerWatts:          d.PowerWatts,
-								MigMemoryUsedBytes:  d.MigMemoryUsedBytes,
-								MigMemoryTotalBytes: d.MigMemoryTotalBytes,
-							}
-						})
-						return telemetryID, obs, true
-					}
+			}
+		}
+		if !groupMatches {
+			continue
+		}
+		for _, member := range group.Members {
+			for _, device := range devices {
+				if !seen[device] && memberMatchesDevice(member, device) {
+					seen[device] = true
+					matched = append(matched, device)
 				}
 			}
 		}
 	}
-	// Devices omitted from PhysicalInventory (e.g. Cambricon SMLU or native MetaX)
-	// still publish identity-scoped telemetry into ObservationReader.
+	return matched
+}
+
+func (s *CardService) devicePhysicalSnapshot(snapshot *resourceview.Snapshot, inv *resourceview.PhysicalInventory, device *biz.DeviceInfo) devicePhysicalSnapshotResult {
+	if s == nil || device == nil {
+		return devicePhysicalSnapshotResult{}
+	}
+	if inv != nil {
+		for _, group := range inv.Groups {
+			if string(group.NodeUID) != device.NodeUid || len(group.Members) == 0 {
+				continue
+			}
+			for _, member := range group.Members {
+				if !memberMatchesDevice(member, device) {
+					continue
+				}
+				first := group.Members[0].Identity
+				telemetryID, err := resourceview.DeviceID(first.Provider, first.Node, first.DeviceID)
+				if err != nil {
+					telemetryID = ""
+				}
+				obs := group.Observation(func(d resourceview.Device) resourceview.DeviceObservation {
+					return resourceview.DeviceObservation{
+						UtilizationRatio:    d.UtilizationRatio,
+						MemoryUsedBytes:     d.MemoryUsedBytes,
+						MemoryPhysicalBytes: d.MemoryPhysicalBytes,
+						TemperatureCelsius:  d.TemperatureCelsius,
+						PowerWatts:          d.PowerWatts,
+						MigMemoryUsedBytes:  d.MigMemoryUsedBytes,
+						MigMemoryTotalBytes: d.MigMemoryTotalBytes,
+					}
+				})
+				model, _ := group.Model()
+				healthy, _ := group.Health()
+				return devicePhysicalSnapshotResult{
+					telemetryDeviceID:    telemetryID,
+					obs:                  obs,
+					model:                model,
+					healthy:              healthy,
+					allocationIncomplete: groupAllocationIncomplete(snapshot, inv, group),
+					found:                true,
+				}
+			}
+		}
+	}
+	// Devices omitted from PhysicalInventory still publish identity-scoped telemetry into ObservationReader.
 	if s.obsReader != nil && device.NodeUid != "" {
 		observations := s.obsReader.DeviceObservations()
 		if len(observations) > 0 {
-			providerName := device.Provider
-			if providerName == metax.MetaxSGPUDevice {
-				providerName = biz.MetaxGPUDevice
-			}
+			providerName := canonicalObservationProvider(device.Provider)
 			uid := types.UID(device.NodeUid)
 			for _, candidateID := range []string{device.Id, device.AliasId} {
 				if candidateID == "" {
@@ -360,12 +572,25 @@ func (s *CardService) devicePhysicalSnapshot(ctx context.Context, device *biz.De
 					NodeUID:  uid,
 					DeviceID: candidateID,
 				}]; ok {
-					return "", obs, true
+					var obsModel string
+					if obs.ModelState.GetState() == resourceview.Known {
+						obsModel = obs.ObservedModel
+					}
+					var obsHealth *bool
+					if obs.HealthState.GetState() == resourceview.Known {
+						obsHealth = obs.Healthy
+					}
+					return devicePhysicalSnapshotResult{
+						obs:     obs,
+						model:   obsModel,
+						healthy: obsHealth,
+						found:   true,
+					}
 				}
 			}
 		}
 	}
-	return "", resourceview.DeviceObservation{}, false
+	return devicePhysicalSnapshotResult{}
 }
 
 func migProfiles(profiles []biz.MigProfile) []*pb.MigProfile {

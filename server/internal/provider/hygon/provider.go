@@ -124,9 +124,9 @@ func (h *Hygon) FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*
 	nonSlotIDs := nonSlotDCUDeviceIDs(node, !hcuSelected)
 	devDetail := h.getDevicesFromPrometheusContext(ctx, node)
 	for _, nodedevice := range nodedevices {
-		// The registration format carries hami-core, but vDCU is Hygon's own
-		// sharing and HAMi's scheduler never reads the mode.
-		nodedevice.Mode = ""
+		// The registration format carries a default mode value, whereas Hygon
+		// cards share via the vendor's native sharing plugin rather than HAMi-core.
+		nodedevice.Mode = ModeNativeSharing
 		if nonSlotIDs[nodedevice.ID] {
 			continue
 		}

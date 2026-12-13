@@ -12,6 +12,7 @@ import {
   getCoresUnknownReasonKey,
   getShapeUnknownReasonKey,
   isUnreservedSoftSplit,
+  resolveAllocatedMemoryMiB,
   resolveContainerDeviceModels,
   resolveContainerMemoryDisplay,
   resolveContainerSplitDeviceIds,
@@ -188,6 +189,37 @@ test('container memory display preserves per-card values when uniform and shows 
     value: '--',
     labelKey: 'task.singleCardMemory',
   });
+
+  // Whole-card allocations with unmeasured/placeholder memory show "--", not "0 GiB".
+  assert.deepEqual(resolveContainerMemoryDisplay({
+    allocationShape: 'whole',
+    allocatedDevices: 1,
+    allocatedMem: 0,
+    devices: [{ id: 'mx-node-metax-0', allocationShape: 'whole', allocatedMem: 0 }],
+  }), {
+    value: '--',
+    labelKey: 'task.singleCardMemory',
+  });
+});
+
+test('resolveAllocatedMemoryMiB treats zero whole-card memory as unknown while preserving soft-split zero and mixed sums', () => {
+  assert.equal(resolveAllocatedMemoryMiB({ allocationShape: 'whole', allocatedMem: 0 }), null);
+  assert.equal(resolveAllocatedMemoryMiB({ allocationShape: 'whole', allocatedMem: undefined }), null);
+  assert.equal(resolveAllocatedMemoryMiB({ allocationShape: 'whole', allocatedMem: 40960 }), 40960);
+  assert.equal(resolveAllocatedMemoryMiB({ allocationShape: 'soft', allocatedMem: 0 }), 0);
+  assert.equal(resolveAllocatedMemoryMiB({
+    allocationShape: '',
+    allocatedMem: 0,
+    devices: [{ id: 'mx-node-metax-0', allocationShape: 'whole', allocatedMem: 0 }],
+  }), null);
+  assert.equal(resolveAllocatedMemoryMiB({
+    allocationShape: 'soft',
+    allocatedMem: 4096,
+    devices: [
+      { id: 'mx-node-metax-0', allocationShape: 'whole', allocatedMem: 0 },
+      { id: 'gpu-0', allocationShape: 'soft', allocatedMem: 4096 },
+    ],
+  }), 4096);
 });
 
 test('container device models prefer per-device types before inventory arrives and enrich node-scoped matches', () => {

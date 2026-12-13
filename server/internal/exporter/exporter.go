@@ -17,6 +17,7 @@ import (
 	"vgpu/internal/data/prom"
 	"vgpu/internal/provider"
 	"vgpu/internal/provider/metax"
+	"vgpu/internal/provider/mlu"
 	"vgpu/internal/provider/registry"
 	providerutil "vgpu/internal/provider/util"
 	"vgpu/internal/resourceview"
@@ -130,7 +131,6 @@ type MetricsGenerator struct {
 	hasHeaderFP              bool
 	lastHeaderFP             string
 	resourceSnapshot         *resourceview.Snapshot
-	physicalGroups           []resourceview.PhysicalGroup
 	observations             resourceview.DeviceObservations
 	deviceExtras             map[resourceview.DeviceIdentity]deviceTelemetryExtras
 	supplementalObservations resourceview.DeviceObservations
@@ -221,22 +221,29 @@ func isLegacyNumericDCU(nodeName, deviceID, aliasID string) bool {
 	return ok && minor != "" && strings.Trim(minor, "0123456789") == ""
 }
 
-func legacyPhysicalQueryAllowed(device *biz.DeviceInfo) bool {
-	if device.Id == "" {
+func isSyntheticSlotID(device *biz.DeviceInfo) bool {
+	if device == nil || device.NodeName == "" || device.Id == "" {
 		return false
 	}
 	switch device.Provider {
 	case biz.CambriconGPUDevice:
-		return true
+		_, ok := resourceview.ParseSlotIndex(device.NodeName, mlu.SlotMarker, device.Id)
+		return ok
 	case biz.MetaxGPUDevice:
-		// Native MetaX (metax-tech.com/gpu) has no sGPU node annotation; its AliasId is "<node>-metax-<index>".
-		return device.AliasId != "" && device.AliasId != device.Id
-	case biz.HygonGPUDevice:
-		// Legacy numeric DCU registrations (DCU-N) resolve Id via dcu_temp and AliasId to "<node>-dcu-<N>".
-		return isLegacyNumericDCU(device.NodeName, device.Id, device.AliasId)
+		_, ok := resourceview.ParseSlotIndex(device.NodeName, metax.SlotMarker, device.Id)
+		return ok
 	default:
 		return false
 	}
+}
+
+func legacyPhysicalQueryAllowed(device *biz.DeviceInfo) bool {
+	if device == nil || device.Id == "" {
+		return false
+	}
+	// Only legacy numeric DCU registrations (DCU-N) still rely on per-device physical queries;
+	// MLU and MetaX now flow exclusively through their schema-2 telemetry dialects.
+	return device.Provider == biz.HygonGPUDevice && isLegacyNumericDCU(device.NodeName, device.Id, device.AliasId)
 }
 
 func (s *MetricsGenerator) clockNow() time.Time {
@@ -556,13 +563,20 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 			now = s.clockNow()
 		}
 		provider := device.Provider
+		rawObs, hasRawObs := lookupRawDeviceObservation(observations, provider, device.NodeName, device.NodeUid, device.Id, device.AliasId)
+		sensorQueryID := device.Id
+		if hasRawObs && rawObs.UUIDState.GetState() == resourceview.Known && rawObs.ObservedUUID != "" {
+			sensorQueryID = rawObs.ObservedUUID
+		} else if isSyntheticSlotID(device) {
+			sensorQueryID = ""
+		}
 		var driver, deviceNo = "", ""
 		extras, hasExtras := lookupDeviceExtras(deviceExtras, provider, device.NodeName, device.NodeUid, device.Id, device.AliasId)
 		if hasExtras {
 			driver = extras.driverVersion
 			deviceNo = extras.deviceNo
-		} else if device.Id != "" && provider != biz.NvidiaGPUDevice {
-			if deviceAdditional, err := s.queryDeviceAdditional(ctx, device.NodeName, provider, device.Id); err == nil && deviceAdditional != nil {
+		} else if sensorQueryID != "" && provider != biz.NvidiaGPUDevice {
+			if deviceAdditional, err := s.queryDeviceAdditional(ctx, device.NodeName, provider, sensorQueryID); err == nil && deviceAdditional != nil {
 				driver = deviceAdditional.DriverVersion
 				deviceNo = deviceAdditional.DeviceNo
 			}
@@ -571,7 +585,9 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 		// HAMi does not schedule unconfigured devices, so they add no schedulable capacity.
 		if !device.Unconfigured {
 			s.set(HamiVgpuCount, float64(device.Count), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-			s.set(HamiVmemorySize, float64(device.Devmem), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+			if device.Devmem > 0 {
+				s.set(HamiVmemorySize, float64(device.Devmem), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+			}
 			s.set(HamiVcoreSize, float64(device.Devcore), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
 			s.set(HamiVCoreScaling, float64(device.Devcore)/100, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
 			s.set(HamiCoreSize, float64(biz.PhysicalCoreBaselinePerDevice), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
@@ -624,7 +640,7 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 		}
 		if hasMemSize && deviceMemSize > 0 {
 			s.set(HamiMemorySize, float64(deviceMemSize), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-			if !device.Unconfigured {
+			if !device.Unconfigured && device.Devmem > 0 {
 				s.set(HamiVMemoryScaling, roundToOneDecimal(float64(float32(device.Devmem)/deviceMemSize)), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
 			}
 			if hasMemUsed {
@@ -641,7 +657,7 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 			continue
 		}
 		if provider == biz.NvidiaGPUDevice {
-			if rawObs, ok := lookupRawDeviceObservation(observations, provider, device.NodeName, device.NodeUid, device.Id, device.AliasId); ok {
+			if hasRawObs {
 				if v, known := rawObs.TemperatureCelsius.KnownValue(); known {
 					s.set(HamiDeviceTemperature, v, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
 				}
@@ -661,27 +677,43 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 				}
 			}
 		} else {
-			gpuTemperature, err := s.gpuTemperature(ctx, device.NodeName, provider, device.Id)
-			if err == nil {
-				s.set(HamiDeviceTemperature, float64(gpuTemperature), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-				if q, ok := supplementalFloatQuantity(float64(gpuTemperature), "celsius", now); ok {
-					obsEntry.TemperatureCelsius = q
+			if hasRawObs && rawObs.TemperatureCelsius.State != nil {
+				if v, known := rawObs.TemperatureCelsius.KnownValue(); known {
+					s.set(HamiDeviceTemperature, v, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				}
+			} else if sensorQueryID != "" {
+				gpuTemperature, err := s.gpuTemperature(ctx, device.NodeName, provider, sensorQueryID)
+				if err == nil {
+					s.set(HamiDeviceTemperature, float64(gpuTemperature), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+					if q, ok := supplementalFloatQuantity(float64(gpuTemperature), "celsius", now); ok {
+						obsEntry.TemperatureCelsius = q
+					}
 				}
 			}
-			memoryTemperature, err := s.memoryTemperature(ctx, device.NodeName, provider, device.Id)
-			if err == nil {
-				s.set(HamiDeviceMemoryTemperature, float64(memoryTemperature), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-			}
-			gpuPower, err := s.gpuPower(ctx, device.NodeName, provider, device.Id)
-			if err == nil {
-				s.set(HamiDevicePower, float64(gpuPower), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
-				if q, ok := supplementalFloatQuantity(float64(gpuPower), "watts", now); ok {
-					obsEntry.PowerWatts = q
+			if sensorQueryID != "" {
+				memoryTemperature, err := s.memoryTemperature(ctx, device.NodeName, provider, sensorQueryID)
+				if err == nil {
+					s.set(HamiDeviceMemoryTemperature, float64(memoryTemperature), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
 				}
 			}
-			fanSpeed, err := s.fanSpeed(ctx, provider, device.Id)
-			if err == nil && provider == biz.CambriconGPUDevice {
-				s.set(HamiDeviceFanSpeedR, float64(fanSpeed), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+			if hasRawObs && rawObs.PowerWatts.State != nil {
+				if v, known := rawObs.PowerWatts.KnownValue(); known {
+					s.set(HamiDevicePower, v, device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				}
+			} else if sensorQueryID != "" {
+				gpuPower, err := s.gpuPower(ctx, device.NodeName, provider, sensorQueryID)
+				if err == nil {
+					s.set(HamiDevicePower, float64(gpuPower), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+					if q, ok := supplementalFloatQuantity(float64(gpuPower), "watts", now); ok {
+						obsEntry.PowerWatts = q
+					}
+				}
+			}
+			if sensorQueryID != "" {
+				fanSpeed, err := s.fanSpeed(ctx, provider, sensorQueryID)
+				if err == nil && provider == biz.CambriconGPUDevice {
+					s.set(HamiDeviceFanSpeedR, float64(fanSpeed), device.NodeName, provider, device.Type, device.Id, driver, deviceNo)
+				}
 			}
 		}
 		if provider == biz.NvidiaGPUDevice && device.Mode == "mig" && (!hasMemUsed || !hasMemSize) {
@@ -915,105 +947,6 @@ func sumMigInstanceMemory(samples model.Vector, uuid string) (int64, *int64, boo
 	return used, nil, true
 }
 
-func (s *MetricsGenerator) generateMetricsForMetaxGPU(ctx context.Context, containers []*biz.Container, observations resourceview.DeviceObservations) error {
-	for _, c := range containers {
-		if err := ctx.Err(); err != nil {
-			return s.recordFatalError(err)
-		}
-		// MetaX allocation UUIDs cannot currently be correlated with telemetry UUIDs,
-		// so this path pairs the two lists by index and emits telemetry identities.
-		// A mixed container also lists other vendors' devices, which must not take a MetaX index.
-		var core []int32
-		var memory []int32
-		for _, cd := range c.ContainerDevices {
-			if cd.Type != metax.MetaxGPUDevice {
-				continue
-			}
-			core = append(core, cd.Usedcores)
-			memory = append(memory, cd.Usedmem)
-		}
-		if len(core) == 0 {
-			continue
-		}
-
-		expr := prom.Series(
-			"mx_memory_used",
-			prom.Eq("exported_namespace", c.Namespace),
-			prom.Eq("exported_pod", c.PodName),
-			prom.Eq("exported_container", c.Name),
-			prom.Eq("type", "vram"),
-		)
-
-		rows, err := s.queryInstant(ctx, expr)
-		if err != nil {
-			if ctx.Err() != nil {
-				return s.currentRefreshError()
-			}
-			continue
-		}
-		reportLen := min(len(rows), len(core))
-		for i := range reportLen {
-			if err := ctx.Err(); err != nil {
-				return s.recordFatalError(err)
-			}
-			sample := rows[i]
-			if sample == nil {
-				continue
-			}
-			deviceUUID := string(sample.Metric["uuid"])
-			deviceType := string(sample.Metric["modelName"])
-			nodeName := string(sample.Metric["Hostname"])
-
-			podUIDLabel := fmt.Sprintf("%s:%s", c.Name, c.PodUID)
-			s.set(HamiContainerVgpuAllocated, float64(1), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace, podUIDLabel)
-			s.set(HamiContainerVmemoryAllocated, float64(memory[i]), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace, podUIDLabel)
-			s.set(HamiContainerVcoreAllocated, float64(core[i]), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace, podUIDLabel)
-
-			taskMemoryUsed := float32(sample.Value) // KB
-			if !math.IsNaN(float64(taskMemoryUsed)) && !math.IsInf(float64(taskMemoryUsed), 0) {
-				s.set(HamiContainerMemoryUsed, float64(taskMemoryUsed/1024), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace)
-				if memory[i] > 0 {
-					s.set(HamiContainerMemoryUtil, roundToOneDecimal(100*float64(taskMemoryUsed/1024)/float64(memory[i])), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace)
-				}
-			}
-
-			taskCoreUsed, err := s.taskCoreUsed(ctx, metax.MetaxGPUDevice, c.Namespace, c.PodName, c.Name, c.PodUID, deviceUUID, nodeName)
-			if err == nil {
-				used := float64(taskCoreUsed)
-				util := math.NaN()
-				if core[i] > 0 {
-					util = roundToOneDecimal(100 * float64(taskCoreUsed) / float64(core[i]))
-				}
-				var cardCoreUtil float32
-				cardErr := errNoMetricData
-				if obs, observed := lookupDeviceObservation(observations, biz.MetaxGPUDevice, nodeName, c.NodeUID, deviceUUID, ""); observed {
-					if ratio, known := obs.UtilizationRatio.KnownValue(); known {
-						cardCoreUtil, cardErr = float32(ratio*100), nil
-					}
-				} else if deviceUUID != "" {
-					cardCoreUtil, cardErr = s.deviceCoreUtil(ctx, metax.MetaxGPUDevice, deviceUUID)
-				}
-				if cardErr == nil && used != 0 && cardCoreUtil > 95 {
-					used = float64(cardCoreUtil) / 100 * float64(core[i])
-					util = float64(cardCoreUtil)
-				} else if ctx.Err() != nil {
-					return s.currentRefreshError()
-				}
-				s.set(HamiContainerCoreUsed, used, nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace)
-				if !math.IsNaN(util) && !math.IsInf(util, 0) {
-					s.set(HamiContainerCoreUtil, util, nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace)
-				}
-			} else if ctx.Err() != nil {
-				return s.currentRefreshError()
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return s.recordFatalError(err)
-	}
-	return s.currentRefreshError()
-}
-
 // GenerateContainerMetrics refreshes workload-level allocation and usage metrics.
 func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 	var pinErr error
@@ -1031,9 +964,6 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 	}
 
 	observations := s.DeviceObservations()
-	if err := s.generateMetricsForMetaxGPU(ctx, containers, observations); isFatalRefreshFailure(err) {
-		return err
-	}
 	for _, device := range deviceInfos {
 		if err := ctx.Err(); err != nil {
 			return s.recordFatalError(err)
@@ -1173,56 +1103,25 @@ func (s *MetricsGenerator) queryRequiredInstantVal(ctx context.Context, expr pro
 }
 
 func (s *MetricsGenerator) deviceMemUsed(ctx context.Context, provider, deviceUUID string) (float32, error) {
-	var expr prom.Expr
-	switch provider {
-	case biz.CambriconGPUDevice:
-		expr = prom.Avg(prom.Series("mlu_memory_used", prom.Eq("uuid", deviceUUID)))
-	case biz.HygonGPUDevice:
-		expr = prom.Avg(prom.Series("dcu_usedmemory_bytes", prom.Eq("device_id", deviceUUID)))
-	case biz.MetaxGPUDevice:
-		// mxExporter attaches exported_* labels onto physical card series while a Pod holds the card.
-		expr = prom.Avg(prom.Series("mx_memory_used", prom.Eq("uuid", deviceUUID), prom.Eq("type", "vram")))
-	default:
+	if provider != biz.HygonGPUDevice {
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	val, err := s.queryRequiredInstantVal(ctx, expr)
+	val, err := s.queryRequiredInstantVal(ctx, prom.Avg(prom.Series("dcu_usedmemory_bytes", prom.Eq("device_id", deviceUUID))))
 	if err != nil {
 		return val, err
 	}
-	switch provider {
-	case biz.CambriconGPUDevice, biz.HygonGPUDevice:
-		return val / bytesPerMiB, nil
-	case biz.MetaxGPUDevice:
-		return val / bytesPerKiB, nil
-	default:
-		return val, nil
-	}
+	return val / bytesPerMiB, nil
 }
 
 func (s *MetricsGenerator) deviceMemTotal(ctx context.Context, provider, deviceUUID string) (float32, error) {
-	var expr prom.Expr
-	switch provider {
-	case biz.CambriconGPUDevice:
-		expr = prom.Avg(prom.Series("mlu_memory_total", prom.Eq("uuid", deviceUUID)))
-	case biz.HygonGPUDevice:
-		expr = prom.Avg(prom.Series("dcu_memorycap_bytes", prom.Eq("device_id", deviceUUID)))
-	case biz.MetaxGPUDevice:
-		expr = prom.Avg(prom.Series("mx_memory_total", prom.Eq("uuid", deviceUUID), prom.Eq("type", "vram")))
-	default:
+	if provider != biz.HygonGPUDevice {
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	val, err := s.queryRequiredInstantVal(ctx, expr)
+	val, err := s.queryRequiredInstantVal(ctx, prom.Avg(prom.Series("dcu_memorycap_bytes", prom.Eq("device_id", deviceUUID))))
 	if err != nil {
 		return val, err
 	}
-	switch provider {
-	case biz.CambriconGPUDevice, biz.HygonGPUDevice:
-		return val / bytesPerMiB, nil
-	case biz.MetaxGPUDevice:
-		return val / bytesPerKiB, nil
-	default:
-		return val, nil
-	}
+	return val / bytesPerMiB, nil
 }
 
 func (s *MetricsGenerator) deviceCoreUtil(ctx context.Context, provider, deviceUUID string) (float32, error) {
@@ -1454,6 +1353,13 @@ func ascendDeviceMatchers(nodeName, deviceUUID string) []prom.Matcher {
 	return []prom.Matcher{prom.Eq("vdie_id", deviceUUID)}
 }
 
+func metaxDeviceMatchers(nodeName, deviceUUID string) []prom.Matcher {
+	if nodeName != "" {
+		return []prom.Matcher{prom.Eq("Hostname", nodeName), prom.Eq("uuid", deviceUUID)}
+	}
+	return []prom.Matcher{prom.Eq("uuid", deviceUUID)}
+}
+
 func (s *MetricsGenerator) gpuTemperature(ctx context.Context, nodeName, provider, deviceUUID string) (float32, error) {
 	var expr prom.Expr
 	switch provider {
@@ -1466,7 +1372,7 @@ func (s *MetricsGenerator) gpuTemperature(ctx context.Context, nodeName, provide
 	case biz.HygonHCUDevice:
 		expr = prom.Avg(prom.Series("hcu_temp", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice:
-		expr = prom.Avg(prom.Series("mx_chip_hotspot_temp", prom.Eq("uuid", deviceUUID)))
+		expr = prom.Avg(prom.Series("mx_chip_hotspot_temp", metaxDeviceMatchers(nodeName, deviceUUID)...))
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
@@ -1483,7 +1389,7 @@ func (s *MetricsGenerator) memoryTemperature(ctx context.Context, nodeName, prov
 	case biz.HygonHCUDevice:
 		expr = prom.Avg(prom.Series("hcu_temp_mem", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice:
-		expr = prom.Avg(prom.Series("mx_chip_hbm_temp", prom.Eq("uuid", deviceUUID)))
+		expr = prom.Avg(prom.Series("mx_chip_hbm_temp", metaxDeviceMatchers(nodeName, deviceUUID)...))
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
@@ -1502,7 +1408,7 @@ func (s *MetricsGenerator) gpuPower(ctx context.Context, nodeName, provider, dev
 	case biz.HygonHCUDevice:
 		expr = prom.Avg(prom.Series("hcu_power_usage", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice:
-		expr = prom.Avg(prom.Series("mx_board_power", prom.Eq("uuid", deviceUUID))) // mW
+		expr = prom.Avg(prom.Series("mx_board_power", metaxDeviceMatchers(nodeName, deviceUUID)...)) // mW
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
@@ -1549,7 +1455,7 @@ func (s *MetricsGenerator) queryDeviceAdditional(ctx context.Context, nodeName, 
 	case biz.HygonHCUDevice:
 		expr = prom.Series("hcu_power_usage", prom.Eq("device_id", deviceUUID))
 	case biz.MetaxGPUDevice:
-		expr = prom.Series("mx_board_power", prom.Eq("uuid", deviceUUID))
+		expr = prom.Series("mx_board_power", metaxDeviceMatchers(nodeName, deviceUUID)...)
 	default:
 		return nil, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}

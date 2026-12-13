@@ -919,6 +919,9 @@ func buildNamespaceAllocations(groups []*workloadGroupAccum) []*pb.WorkloadNames
 				if !a.known {
 					entry.CoresKnown = false
 				}
+				if a.memUnknown {
+					entry.MemoryKnown = false
+				}
 			}
 		}
 	}

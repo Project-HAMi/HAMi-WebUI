@@ -469,3 +469,59 @@ test('node allocation shares tight integer core rounding tolerance with device s
   );
   assert.equal(beyondTolerance.allocationStatus, 'partial');
 });
+
+test('Hygon, MetaX, and MLU devices without a split mode reach complete allocation status and preserve compute meters', () => {
+  // Production decoder leaves allocationShape empty for HCU, MLU, and MetaX sGPU.
+  const [hcu] = build(
+    [device({ uuid: 'hcu-0', vendor: 'HCU', mode: '', vgpuTotal: 10, memoryTotal: 65536, coreTotal: 100, memoryUsed: 8192, coreUsed: 25, vgpuUsed: 1 })],
+    [container({ devices: [allocation({ id: 'hcu-0', allocationShape: '', allocatedMem: 8192, allocatedCores: 25 })] })],
+  );
+  assert.equal(hcu.allocationStatus, 'complete');
+  assert.equal(hcu.split.kind, 'shared');
+  assert.equal(hcu.split.compute.used, 25);
+  assert.equal(hcu.split.compute.total, 100);
+
+  const [mlu] = build(
+    [device({ uuid: 'mlu-0', vendor: 'MLU', mode: '', vgpuTotal: 10, memoryTotal: 24576, coreTotal: 100, memoryUsed: 4096, coreUsed: 25, vgpuUsed: 1 })],
+    [container({ devices: [allocation({ id: 'mlu-0', allocationShape: '', allocatedMem: 4096, allocatedCores: 25 })] })],
+  );
+  assert.equal(mlu.allocationStatus, 'complete');
+  assert.equal(mlu.split.kind, 'shared');
+  assert.equal(mlu.split.compute.used, 25);
+
+  const [metaxSgpu] = build(
+    [device({ uuid: 'mx-sgpu-0', vendor: 'Metax-SGPU', mode: '', vgpuTotal: 10, memoryTotal: 65536, coreTotal: 100, memoryUsed: 8192, coreUsed: 20, vgpuUsed: 1 })],
+    [container({ devices: [allocation({ id: 'mx-sgpu-0', allocationShape: '', allocatedMem: 8192, allocatedCores: 20 })] })],
+  );
+  assert.equal(metaxSgpu.allocationStatus, 'complete');
+  assert.equal(metaxSgpu.split.kind, 'shared');
+  assert.equal(metaxSgpu.split.compute.used, 20);
+
+  // Native MetaX intentionally isolates HAMi's 65536 MiB placeholder with memoryTotal=0.
+  const [nativeMetaX] = build(
+    [device({ uuid: 'mx-0', vendor: 'Metax', mode: '', vgpuTotal: 1, memoryTotal: 0, coreTotal: 100, memoryUsed: 0, coreUsed: 100, vgpuUsed: 1 })],
+    [container({ devices: [allocation({ id: 'mx-0', allocationShape: 'whole', allocatedMem: 0, allocatedCores: 100 })] })],
+  );
+  assert.equal(nativeMetaX.allocationStatus, 'complete');
+  assert.equal(nativeMetaX.split.kind, 'memory');
+
+  // Explicit vendor-sharing and whole-card modes reuse the shared SPLIT_MODES allowlist.
+  const [explicitSgpu] = build(
+    [device({ uuid: 'mx-sgpu-1', vendor: 'Metax', mode: 'sgpu', vgpuTotal: 10, memoryTotal: 65536, coreTotal: 100, memoryUsed: 8192, coreUsed: 20, vgpuUsed: 1 })],
+    [container({ devices: [allocation({ id: 'mx-sgpu-1', allocationShape: '', allocatedMem: 8192, allocatedCores: 20 })] })],
+  );
+  assert.equal(explicitSgpu.allocationStatus, 'complete');
+  assert.equal(explicitSgpu.split.kind, 'shared');
+  const [explicitWhole] = build(
+    [device({ uuid: 'mx-whole-1', vendor: 'Metax', mode: 'whole', vgpuTotal: 1, memoryTotal: 0, coreTotal: 100, memoryUsed: 0, coreUsed: 100, vgpuUsed: 1 })],
+    [container({ devices: [allocation({ id: 'mx-whole-1', allocationShape: 'whole', allocatedMem: 0, allocatedCores: 100 })] })],
+  );
+  assert.equal(explicitWhole.allocationStatus, 'complete');
+  assert.equal(explicitWhole.split.kind, 'memory');
+
+  // Mode-bearing vendors with empty or unrecognized modes still remain partial.
+  const [nvidiaMissingMode] = build([device({ vendor: 'NVIDIA', mode: '' })], [container()]);
+  assert.equal(nvidiaMissingMode.allocationStatus, 'partial');
+  const [unknownMode] = build([device({ vendor: 'HCU', mode: 'bogus' })], [container()]);
+  assert.equal(unknownMode.allocationStatus, 'partial');
+});

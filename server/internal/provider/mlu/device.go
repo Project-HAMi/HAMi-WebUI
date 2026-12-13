@@ -28,6 +28,8 @@ const (
 	CambriconDeviceRealCount   = "cambricon.com/real-mlu-counts"
 	// CambriconMemoryFactor is the MiB in one vmemory unit of node capacity, as HAMi counts it.
 	CambriconMemoryFactor = 256
+	// SlotMarker separates the node name from the board index in synthetic MLU slot IDs.
+	SlotMarker = "-cambricon-mlu-"
 )
 
 func init() {

@@ -668,6 +668,10 @@ export default {
       'hami-core': 'HAMi-core 模式',
       mig: 'MIG',
       template: '模板切分',
+      sgpu: 'sGPU',
+      smlu: 'sMLU',
+      'native-sharing': '原生共享',
+      whole: '整卡',
     },
     unconfiguredTip: 'HAMi 设备配置中没有该型号，调度器不会把它分配给新的工作负载，也不计入可分配容量。',
     deviceConfig: {

@@ -4,6 +4,7 @@ import { createI18n } from 'vue-i18n';
 
 import en from '../../locales/en.js';
 import zh from '../../locales/zh.js';
+import { resolveAllocatedMemoryMiB } from './allocation-display.mjs';
 import {
   buildOptionListWithCounts,
   buildResourcePillData,
@@ -234,6 +235,23 @@ test('buildResourcePillData and renderResourceSummaryPill handle soft-split, mem
   }, tZhReal);
   assert.deepEqual(mixedMemPill.segments, ['2', '0.25', '87.89 GiB + 50%']);
   assert.equal(mixedMemPill.title, '申请：2 卡，0.25 卡等效算力，87.89 GiB 显存，50% 显存');
+
+  const wholeUnknownPill = buildResourcePillData({
+    requested: false,
+    cardCount: 1,
+    compute: 100,
+    memoryMiB: resolveAllocatedMemoryMiB({ allocationShape: 'whole', allocatedMem: 0 }),
+  }, tEnReal);
+  assert.deepEqual(wholeUnknownPill.segments, ['1', '1', '--']);
+  assert.equal(wholeUnknownPill.title, '1 card, 1 card-equiv compute, memory unknown');
+
+  const softZeroPill = buildResourcePillData({
+    requested: false,
+    cardCount: 1,
+    compute: 20,
+    memoryMiB: resolveAllocatedMemoryMiB({ allocationShape: 'soft', allocatedMem: 0 }),
+  }, tEnReal);
+  assert.deepEqual(softZeroPill.segments, ['1', '0.2', '0 GiB']);
 
   const partialAllocZh = buildResourcePillData({
     requested: false,

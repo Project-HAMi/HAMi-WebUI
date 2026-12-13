@@ -5,17 +5,28 @@ import { getAllocationSlotDisplay } from './allocation-slot-display.mjs';
 
 const shared = { vendor: 'NVIDIA', mode: 'hami-core', vgpuUsed: 2, vgpuTotal: 10 };
 
-test('registered NVIDIA and Ascend sharing quotas retain their allocated count', () => {
+test('registered sharing quotas retain their allocated count across supported vendors', () => {
   for (const vendor of ['NVIDIA', 'Ascend']) {
     assert.deepEqual(getAllocationSlotDisplay({ ...shared, vendor }), { used: 2, limit: 10, percent: 20 });
+  }
+  for (const device of [
+    { vendor: 'HCU', mode: 'native-sharing', vgpuUsed: 1, vgpuTotal: 4 },
+    { vendor: 'DCU', mode: 'native-sharing', vgpuUsed: 1, vgpuTotal: 4 },
+    { vendor: 'HCU', mode: '', vgpuUsed: 1, vgpuTotal: 4 },
+    { vendor: 'Metax', mode: 'sgpu', vgpuUsed: 1, vgpuTotal: 4 },
+    { vendor: 'Metax-SGPU', mode: 'sgpu', vgpuUsed: 1, vgpuTotal: 4 },
+  ]) {
+    assert.deepEqual(getAllocationSlotDisplay(device), { used: 1, limit: 4, percent: 25 });
   }
   assert.deepEqual(getAllocationSlotDisplay({ ...shared, vgpuUsed: 0 }), { used: 0, limit: 10, percent: 0 });
   assert.deepEqual(getAllocationSlotDisplay({ ...shared, vgpuUsed: '2', vgpuTotal: '10' }), { used: 2, limit: 10, percent: 20 });
 });
 
-test('partition instance counts never become a capacity percentage', () => {
+test('partition instance counts and non-quota modes never become a capacity percentage', () => {
   assert.equal(getAllocationSlotDisplay({ ...shared, mode: 'mig', vgpuTotal: 7 }), undefined);
   assert.equal(getAllocationSlotDisplay({ ...shared, vendor: 'Ascend', mode: 'template', vgpuUsed: 1, vgpuTotal: 8 }), undefined);
+  assert.equal(getAllocationSlotDisplay({ ...shared, vendor: 'Metax', mode: 'whole', vgpuUsed: 1, vgpuTotal: 1 }), undefined);
+  assert.equal(getAllocationSlotDisplay({ ...shared, vendor: 'MLU', mode: 'smlu', vgpuUsed: 1, vgpuTotal: 100 }), undefined);
 });
 
 test('a positive count does not establish support for an unknown mode or provider', () => {

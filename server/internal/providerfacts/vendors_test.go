@@ -27,10 +27,13 @@ func vendorBuild(n *corev1.Node, c *devicecatalog.Snapshot, p podfacts.Inventory
 	return Build([]*corev1.Node{n}, c, p, map[string]labels.Selector{provider: labels.Everything()}, log.NewHelper(log.NewStdLogger(io.Discard)), time.Unix(100, 0), nil, registry.DefaultInventoryDialects())
 }
 func TestRegisteredVendorIdentityUnitsAndAllocationAssociation(t *testing.T) {
-	for _, tc := range []struct{ provider, key, raw, id, allocationID, source, configKey, countResource string }{
-		{"HCU", hygon.HCURegisterAnnos, "HCU-serial,8,32768,150,HCU-K100,0,true:", "HCU-serial", "HCU-serial", "HCU", "DCU", "hygon.com/hcunum"},
-		{"DCU", hygon.RegisterAnnos, "DCU-0,8,32768,150,DCU-Z100,0,true:", "DCU-0", "node-a-dcu-0", "DCU", "DCU", "hygon.com/dcunum"},
-		{"Metax", metax.MetaxSDeviceAnno, `[{"uuid":"metax-uuid","model":"C500","totalDevCount":8,"totalVRam":32768,"totalCompute":150,"healthy":true}]`, "metax-uuid", "metax-uuid", "Metax-SGPU", "Metax-SGPU", "metax-tech.com/sgpu"},
+	for _, tc := range []struct {
+		provider, key, raw, id, allocationID, source, configKey, countResource, wantMode string
+		wantKnownMode                                                                    bool
+	}{
+		{"HCU", hygon.HCURegisterAnnos, "HCU-serial,8,32768,150,HCU-K100,0,true:", "HCU-serial", "HCU-serial", "HCU", "DCU", "hygon.com/hcunum", hygon.ModeNativeSharing, true},
+		{"DCU", hygon.RegisterAnnos, "DCU-0,8,32768,150,DCU-Z100,0,true:", "DCU-0", "node-a-dcu-0", "DCU", "DCU", "hygon.com/dcunum", hygon.ModeNativeSharing, true},
+		{"Metax", metax.MetaxSDeviceAnno, `[{"uuid":"metax-uuid","model":"C500","totalDevCount":8,"totalVRam":32768,"totalCompute":150,"healthy":true}]`, "metax-uuid", "metax-uuid", "Metax-SGPU", "Metax-SGPU", "metax-tech.com/sgpu", metax.ModeSGPU, true},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			n := testNode()
@@ -63,8 +66,12 @@ func TestRegisteredVendorIdentityUnitsAndAllocationAssociation(t *testing.T) {
 			if d.Identity.DeviceID != tc.id || d.Kind != "physical" || d.ComputeCapacityShare.Value.Cmp(resource.MustParse("1.5")) != 0 || d.SlotsCapacity.Value.Value() != 8 || d.MemoryCapacityBytes.Value.Value() != 32768*1024*1024 {
 				t.Fatalf("identity/unit: %+v", d)
 			}
-			if d.Resource != tc.countResource || d.Mode != "" || d.States["mode"].State != resourceview.Unknown {
-				t.Fatal("resource lost or mode invented")
+			wantModeState := resourceview.Unknown
+			if tc.wantKnownMode {
+				wantModeState = resourceview.Known
+			}
+			if d.Resource != tc.countResource || d.Mode != tc.wantMode || d.States["mode"].State != wantModeState {
+				t.Fatalf("resource/mode = (%q, %q, %+v), want (%q, %q, %v)", d.Resource, d.Mode, d.States["mode"], tc.countResource, tc.wantMode, wantModeState)
 			}
 			if len(d.EffectiveOccupancies) != 1 || d.EffectiveOccupancies[0].MemoryAllocatedBytes.Value.Value() != 5*1024*1024 {
 				t.Fatalf("association/peak: %+v", d.EffectiveOccupancies)

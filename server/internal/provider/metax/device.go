@@ -4,8 +4,6 @@ package metax
 import "vgpu/internal/provider/util"
 
 const (
-	DeviceAvaliable = 1
-
 	MetaxGPUDevice  = "Metax-GPU"
 	MetaxSGPUDevice = "Metax-SGPU"
 
@@ -13,6 +11,8 @@ const (
 	MeteaxSDevice = "metax-tech.com/sgpu"
 
 	MetaxSDeviceAnno = "metax-tech.com/node-gpu-devices"
+	// SlotMarker separates the node name from the board index in synthetic native MetaX slot IDs.
+	SlotMarker = "-metax-"
 )
 
 func init() {

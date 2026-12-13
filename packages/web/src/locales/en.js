@@ -672,6 +672,10 @@ export default {
       'hami-core': 'HAMi-core mode',
       mig: 'MIG',
       template: 'Template split',
+      sgpu: 'sGPU',
+      smlu: 'sMLU',
+      'native-sharing': 'Native sharing',
+      whole: 'Whole card',
     },
     unconfiguredTip: "HAMi's device configuration does not list this model, so the scheduler will not assign it to new workloads and it adds no allocatable capacity.",
     deviceConfig: {

@@ -50,6 +50,8 @@ func newResourceMetricCollector(generator *MetricsGenerator) *resourceMetricColl
 		"device_utilization_ratio":     "Source-native physical-device busy ratio. Compare only equivalent provider, source and model; not quota consumption.",
 		"device_memory_used_bytes":     "Verified physical-device memory usage in bytes with current source identity and sample time.",
 		"device_memory_physical_bytes": "Verified physical-device memory capacity in bytes from the vendor exporter.",
+		"device_temperature_celsius":   "Verified physical-device temperature in degrees Celsius with current source identity and sample time.",
+		"device_power_watts":           "Verified physical-device power draw in watts with current source identity and sample time.",
 	} {
 		c.descriptors[name] = prometheus.NewDesc("hami_webui_"+name, help, append(append([]string{}, resourceDeviceLabels...), "source"), nil)
 	}
@@ -66,13 +68,17 @@ func (c *resourceMetricCollector) Describe(ch chan<- *prometheus.Desc) {
 func (c *resourceMetricCollector) Collect(ch chan<- prometheus.Metric) {
 	c.generator.observationsMu.RLock()
 	snapshot := c.generator.resourceSnapshot
-	groups := c.generator.physicalGroups
 	observations := c.generator.observations
 	c.generator.observationsMu.RUnlock()
 	now := c.generator.clockNow()
 	if snapshot == nil || snapshot.At.IsZero() || snapshot.At.After(now) || now.Sub(snapshot.At) > max(minimumInventoryMaxAge, c.generator.interval+c.generator.timeout) {
 		return
 	}
+	aged := make(resourceview.DeviceObservations, len(observations))
+	for id, obs := range observations {
+		aged[id] = resourceview.AgeObservation(obs, now, provider.TelemetryMaxSampleAge)
+	}
+	groups := resourceview.GroupPhysicalDevices(resourceview.ApplyObservations(*snapshot, aged)).Groups
 	ch <- prometheus.MustNewConstMetric(c.descriptors["metrics_schema_info"], prometheus.GaugeValue, 1, "2")
 	for _, group := range groups {
 		device := group.Members[0]
@@ -99,9 +105,15 @@ func (c *resourceMetricCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 		}
 		observation := group.Observation(func(member resourceview.Device) resourceview.DeviceObservation {
-			return resourceview.AgeObservation(observations[member.Identity], now, provider.TelemetryMaxSampleAge)
+			return aged[member.Identity]
 		})
-		for name, quantity := range map[string]resourceview.Quantity{"device_utilization_ratio": observation.UtilizationRatio, "device_memory_used_bytes": observation.MemoryUsedBytes, "device_memory_physical_bytes": observation.MemoryPhysicalBytes} {
+		for name, quantity := range map[string]resourceview.Quantity{
+			"device_utilization_ratio":     observation.UtilizationRatio,
+			"device_memory_used_bytes":     observation.MemoryUsedBytes,
+			"device_memory_physical_bytes": observation.MemoryPhysicalBytes,
+			"device_temperature_celsius":   observation.TemperatureCelsius,
+			"device_power_watts":           observation.PowerWatts,
+		} {
 			if value, known := quantity.KnownValue(); known && quantity.State.Source != "" {
 				emit(name, value, quantity.State.Source)
 			}
