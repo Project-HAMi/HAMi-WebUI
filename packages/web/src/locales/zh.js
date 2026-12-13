@@ -256,6 +256,7 @@ export default {
     formValidationFailed: '表单填写校验不通过！',
     requestError: '请求异常',
     refreshFailedShowingPreviousResult: '刷新失败，正在显示上次查询结果',
+    trendRefreshFailedShowingPreviousResult: '刷新失败，仍显示上次的时间范围和采样间隔',
     tip: '提示',
     copySuccess: '复制成功',
     copyFailed: '复制失败',

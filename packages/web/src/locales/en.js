@@ -257,6 +257,8 @@ export default {
     requestError: 'Request error',
     refreshFailedShowingPreviousResult:
       'Refresh failed. Showing the previous query result.',
+    trendRefreshFailedShowingPreviousResult:
+      'Refresh failed. Showing the previous time range and sampling interval.',
     tip: 'Tip',
     copySuccess: 'Copy successful',
     copyFailed: 'Copy failed',

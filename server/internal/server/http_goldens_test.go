@@ -211,12 +211,17 @@ func (q goldenRangeQuerier) Range(_ context.Context, expr prom.Expr, _ promv1.Ra
 	}
 	end := q.at.Truncate(time.Minute)
 	rendered, _ := expr.Render(prom.Scope{})
-	if strings.HasPrefix(rendered, "sum((((hami_webui_device_compute_capacity_ratio") ||
-		strings.HasPrefix(rendered, "sum((((hami_webui_device_memory_capacity_bytes") ||
-		strings.HasPrefix(rendered, "sum((((hami_webui_device_memory_physical_bytes") ||
-		strings.HasPrefix(rendered, "count(") {
+	if strings.Contains(rendered, `"hami_ratio_part"`) {
 		return prom.Result{Value: model.Matrix{
 			&model.SampleStream{
+				Metric: model.Metric{"hami_ratio_part": "num"},
+				Values: []model.SamplePair{
+					{Timestamp: model.Time(end.Add(-time.Minute).UnixMilli()), Value: 42.5},
+					{Timestamp: model.Time(end.UnixMilli()), Value: 50},
+				},
+			},
+			&model.SampleStream{
+				Metric: model.Metric{"hami_ratio_part": "den"},
 				Values: []model.SamplePair{
 					{Timestamp: model.Time(end.Add(-time.Minute).UnixMilli()), Value: 100},
 					{Timestamp: model.Time(end.UnixMilli()), Value: 100},

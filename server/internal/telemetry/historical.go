@@ -122,14 +122,43 @@ type parsedTrendsQuery struct {
 	specs       []namedTrendSpec
 }
 
+const (
+	pairedRatioPartLabel   = "hami_ratio_part"
+	pairedRatioNumerator   = "num"
+	pairedRatioDenominator = "den"
+)
+
 type namedTrendSpec struct {
 	metric      string
 	unit        string
 	ratioUnit   string
 	query       prom.Expr
-	numerator   prom.Expr
-	denominator prom.Expr
+	paired      bool
 	averageOnly bool
+}
+
+func buildPairedRatioQuery(num, den prom.Expr) prom.Expr {
+	return prom.Or(
+		prom.LabelReplace(num, pairedRatioPartLabel, pairedRatioNumerator, "", ""),
+		prom.LabelReplace(den, pairedRatioPartLabel, pairedRatioDenominator, "", ""),
+	)
+}
+
+func splitPairedMatrix(matrix model.Matrix) (numMatrix, denMatrix model.Matrix, ok bool) {
+	for _, stream := range matrix {
+		if stream == nil {
+			continue
+		}
+		switch string(stream.Metric[pairedRatioPartLabel]) {
+		case pairedRatioNumerator:
+			numMatrix = append(numMatrix, stream)
+		case pairedRatioDenominator:
+			denMatrix = append(denMatrix, stream)
+		default:
+			return nil, nil, false
+		}
+	}
+	return numMatrix, denMatrix, true
 }
 
 func (r *HistoricalObservationReader) clockNow() time.Time {
@@ -366,32 +395,21 @@ func (r *HistoricalObservationReader) fetchTrends(ctx context.Context, q parsedT
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, "circuit_open", grid))
 			continue
 		}
-		if !spec.numerator.IsZero() && !spec.denominator.IsZero() {
-			numMat, reason, canceled := runQuery(spec.numerator)
-			if canceled {
-				return nil, false
-			}
-			if reason != "" {
-				reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, reason, grid))
-				continue
-			}
-			denMat, reason, canceled := runQuery(spec.denominator)
-			if canceled {
-				return nil, false
-			}
-			if reason != "" {
-				reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, reason, grid))
-				continue
-			}
-			reply.Series = append(reply.Series, buildPairedMatrixSeries(spec, q.entityScope, numMat, denMat, grid, q.start, q.end, q.step))
-			continue
-		}
 		matrix, reason, canceled := runQuery(spec.query)
 		if canceled {
 			return nil, false
 		}
 		if reason != "" {
 			reply.Series = append(reply.Series, unavailableTrendSeries(spec, q.entityScope, reason, grid))
+			continue
+		}
+		if spec.paired {
+			numMat, denMat, ok := splitPairedMatrix(matrix)
+			if !ok {
+				reply.Series = append(reply.Series, ambiguousTrendSeries(spec, q.entityScope, grid))
+				continue
+			}
+			reply.Series = append(reply.Series, buildPairedMatrixSeries(spec, q.entityScope, numMat, denMat, grid, q.start, q.end, q.step))
 			continue
 		}
 		reply.Series = append(reply.Series, buildMatrixSeries(spec, q.entityScope, matrix, grid, q.start, q.end, q.step))
@@ -955,33 +973,33 @@ func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
 
 	return []namedTrendSpec{
 		{
-			metric:      "compute_allocation_percent",
-			unit:        "percent",
-			ratioUnit:   "shares",
-			numerator:   compAllocNum,
-			denominator: compAllocDen,
+			metric:    "compute_allocation_percent",
+			unit:      "percent",
+			ratioUnit: "shares",
+			query:     buildPairedRatioQuery(compAllocNum, compAllocDen),
+			paired:    true,
 		},
 		{
-			metric:      "memory_allocation_percent",
-			unit:        "percent",
-			ratioUnit:   "bytes",
-			numerator:   memAllocNum,
-			denominator: memAllocDen,
+			metric:    "memory_allocation_percent",
+			unit:      "percent",
+			ratioUnit: "bytes",
+			query:     buildPairedRatioQuery(memAllocNum, memAllocDen),
+			paired:    true,
 		},
 		{
 			metric:      "compute_utilization_percent",
 			unit:        "percent",
 			ratioUnit:   "devices",
-			numerator:   prom.Sum(observedUsage),
-			denominator: prom.Count(observedUsage),
+			query:       buildPairedRatioQuery(prom.Sum(observedUsage), prom.Count(observedUsage)),
+			paired:      true,
 			averageOnly: true,
 		},
 		{
-			metric:      "memory_utilization_percent",
-			unit:        "percent",
-			ratioUnit:   "bytes",
-			numerator:   memUsedNum,
-			denominator: memUsedDen,
+			metric:    "memory_utilization_percent",
+			unit:      "percent",
+			ratioUnit: "bytes",
+			query:     buildPairedRatioQuery(memUsedNum, memUsedDen),
+			paired:    true,
 		},
 	}
 }

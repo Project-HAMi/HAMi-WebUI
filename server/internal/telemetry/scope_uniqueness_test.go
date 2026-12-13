@@ -51,8 +51,8 @@ func TestHistoricalTrendQueriesInjectScopeIntoEverySelectorLeaf(t *testing.T) {
 		}
 	}
 
-	if len(seen) != 8+8+10+7 {
-		t.Fatalf("recorded queries = %d, want 33", len(seen))
+	if len(seen) != 4+4+6+7 {
+		t.Fatalf("recorded queries = %d, want 21", len(seen))
 	}
 	for i, q := range seen {
 		promtest.AssertEveryLeafScoped(t, "historical-trend", q, 1, `env="prod"`, `k8s_cluster="sh-01"`)
@@ -62,11 +62,11 @@ func TestHistoricalTrendQueriesInjectScopeIntoEverySelectorLeaf(t *testing.T) {
 		if strings.Contains(q, "clamp_min") {
 			t.Fatalf("query[%d] still uses clamp_min: %s", i, q)
 		}
-		if i < 26 {
+		if i < 14 {
 			if !strings.Contains(q, ") == (1)") {
 				t.Fatalf("physical/sensor query[%d] missing single-producer uniqueness guard: %s", i, q)
 			}
-		} else if i < 30 {
+		} else if i < 18 {
 			if !strings.Contains(q, "count((hami_webui_container_allocated_slots") {
 				t.Fatalf("schema-2 container query[%d] missing allocation producer-count guard: %s", i, q)
 			}
@@ -140,11 +140,7 @@ func TestPhysicalComputeAllocationTrendRequiresSameSourceMigMarker(t *testing.T)
 	var computeQuery string
 	for _, spec := range specs {
 		if spec.metric == "compute_allocation_percent" {
-			expr := spec.query
-			if expr.IsZero() {
-				expr = spec.numerator
-			}
-			rendered, err := expr.Render(prom.Scope{})
+			rendered, err := spec.query.Render(prom.Scope{})
 			if err != nil {
 				t.Fatalf("render compute_allocation_percent: %v", err)
 			}

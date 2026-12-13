@@ -106,6 +106,7 @@ test('a detail trend chart draws its lines from one range group', () => {
   assert.doesNotMatch(workloadDetail, /supportsTaskMonitoring|primaryDeviceType/);
   assert.doesNotMatch(workloadDetail, /startsWith\(['"](?:NVIDIA|MXC)/);
   assert.match(resourceTrend, /:refresh-error=/);
+  assert.match(metricChart, /common\.trendRefreshFailedShowingPreviousResult/);
   assert.match(metricChart, /common\.refreshFailedShowingPreviousResult/);
 });
 
