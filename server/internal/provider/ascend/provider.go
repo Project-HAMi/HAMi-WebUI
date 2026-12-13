@@ -7,7 +7,6 @@ import (
 	"github.com/prometheus/common/model"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -50,7 +49,8 @@ func (a *Ascend) SameRegistrationInputs(prev, next *corev1.Node) bool {
 	if prev == nil || next == nil || prev.UID != next.UID || prev.Name != next.Name {
 		return false
 	}
-	if !maps.Equal(prev.Labels, next.Labels) {
+	sel, err := a.GetNodeDevicePluginLabels()
+	if err != nil || sel.Matches(labels.Set(prev.Labels)) != sel.Matches(labels.Set(next.Labels)) {
 		return false
 	}
 	if !sameAnnotation(prev, next, NodeHamiCoreAnnotation) || !sameAnnotation(prev, next, NodeENPUAnnotation) {

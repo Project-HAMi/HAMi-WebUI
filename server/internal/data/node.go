@@ -243,23 +243,26 @@ func (r *nodeRepo) buildLocalNodes(
 ) (map[k8stypes.UID]*biz.Node, map[k8stypes.UID]*corev1.Node, bool) {
 	n := map[k8stypes.UID]*biz.Node{}
 	raw := map[k8stypes.UID]*corev1.Node{}
+	allNodes, err := r.nodeLister.List(labels.Everything())
+	if err != nil {
+		r.log.Warnf("list node info error: %s", err)
+		return n, raw, true
+	}
 	for _, p := range r.providers {
 		select {
 		case <-stopCh:
 			return nil, nil, false
 		default:
 		}
-		nodes, err := r.nodeLister.List(p.selector)
-		if err != nil {
-			r.log.Warnf("list node info error: %s", err)
-			continue
-		}
 		providerName := p.GetProvider()
-		for _, node := range nodes {
+		for _, node := range allNodes {
 			select {
 			case <-stopCh:
 				return nil, nil, false
 			default:
+			}
+			if !p.selector.Matches(labels.Set(node.Labels)) {
+				continue
 			}
 			if _, ok := n[node.UID]; !ok {
 				n[node.UID] = r.fetchNodeInfo(node)

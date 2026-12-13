@@ -382,7 +382,8 @@ func TestAscendSameRegistrationInputs(t *testing.T) {
 		}, false},
 		{"hami-core-toggled", func(n *corev1.Node) { n.Annotations[NodeHamiCoreAnnotation] = "true" }, false},
 		{"enpu-toggled", func(n *corev1.Node) { n.Annotations[NodeENPUAnnotation] = "true" }, false},
-		{"label-changed", func(n *corev1.Node) { n.Labels["zone"] = "a" }, false},
+		{"unrelated-label", func(n *corev1.Node) { n.Labels["zone"] = "a" }, true},
+		{"selector-removed", func(n *corev1.Node) { delete(n.Labels, "ascend") }, false},
 		{"uid-changed", func(n *corev1.Node) { n.UID = "uid-npu-2" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

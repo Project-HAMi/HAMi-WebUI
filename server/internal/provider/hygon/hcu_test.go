@@ -658,10 +658,12 @@ func TestHygonSameRegistrationInputs(t *testing.T) {
 		{"mutex-lock", func(n *corev1.Node) { n.Annotations["hami.io/mutex.lock"] = "2026-12-13T10:00:00Z,default,train-0" }, true},
 		{"handshake-dcu", func(n *corev1.Node) { n.Annotations["hami.io/node-handshake-dcu"] = "Reported_2026.12.13 10:00:00" }, true},
 		{"unschedulable", func(n *corev1.Node) { n.Spec.Unschedulable = true }, true},
+		{"unrelated-label", func(n *corev1.Node) { n.Labels["zone"] = "az1" }, true},
 		{"dcu-register-changed", func(n *corev1.Node) { n.Annotations[RegisterAnnos] = "DCU-3,4,65536,100,DCU-K100,0,true:" }, false},
 		{"hcu-register-added", func(n *corev1.Node) { n.Annotations[HCURegisterAnnos] = "HCU-1,4,32768,100,DCU-K100,0,true:" }, false},
 		{"configured-prefix-added", func(n *corev1.Node) { n.Annotations["hami.io/node-customcu-register"] = "CUSTOMCU-1,4,32768,100,DCU-K100,0,true:" }, false},
-		{"label-changed", func(n *corev1.Node) { n.Labels["hcu"] = "on" }, false},
+		{"hcu-selector-matched", func(n *corev1.Node) { n.Labels["hcu"] = "on" }, false},
+		{"dcu-selector-removed", func(n *corev1.Node) { delete(n.Labels, "dcu") }, false},
 		{"uid-changed", func(n *corev1.Node) { n.UID = "uid-dcu-2" }, false},
 		{"name-changed", func(n *corev1.Node) { n.Name = "legacy-dcu-node-2" }, false},
 	} {

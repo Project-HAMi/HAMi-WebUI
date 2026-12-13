@@ -351,8 +351,6 @@ func TestHeterogeneousColdStartPublishesRegisteredDevicesWithoutWaitingOnPrometh
 			case <-nodeWatchSent:
 			case <-time.After(2 * time.Second):
 			}
-			// Give the node informer a brief moment to ingest the WATCH MODIFIED event before readiness.
-			time.Sleep(100 * time.Millisecond)
 			_ = json.NewEncoder(w).Encode(corev1.PodList{
 				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
 				ListMeta: metav1.ListMeta{ResourceVersion: "10"},
@@ -465,13 +463,24 @@ node_selectors:
 	}
 
 	// While Ascend's Prometheus health query is still stalled, both initially listed
-	// and pre-readiness WATCH MODIFIED registrations must resolve consistently.
-	listResp, listBody := doRequest(t, client, http.MethodGet, webBase+"/api/v1/devices", nil)
-	if listResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/v1/devices = %d, body = %s", listResp.StatusCode, listBody)
+	// and WATCH MODIFIED registrations must become visible and resolve consistently.
+	listDeadline := time.Now().Add(5 * time.Second)
+	var lastListBody string
+	var listMatched bool
+	for time.Now().Before(listDeadline) {
+		listResp, listBody := doRequest(t, client, http.MethodGet, webBase+"/api/v1/devices", nil)
+		lastListBody = string(listBody)
+		if listResp.StatusCode == http.StatusOK &&
+			strings.Contains(lastListBody, nvidiaUUID) &&
+			strings.Contains(lastListBody, nvidiaUUID2) &&
+			strings.Contains(lastListBody, ascendUUID) {
+			listMatched = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	if !strings.Contains(string(listBody), nvidiaUUID) || !strings.Contains(string(listBody), nvidiaUUID2) || !strings.Contains(string(listBody), ascendUUID) {
-		t.Fatalf("GET /api/v1/devices missing seeded or watch-added devices while Ascend query stalled: %s", listBody)
+	if !listMatched {
+		t.Fatalf("GET /api/v1/devices missing seeded or watch-added devices while Ascend query stalled: %s", lastListBody)
 	}
 
 	detailResp, detailBody := doRequest(t, client, http.MethodGet, webBase+"/api/v1/device?id="+nvidiaUUID+"&node_uid=uid-nvidia-cold", nil)

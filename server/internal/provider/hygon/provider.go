@@ -8,7 +8,6 @@ import (
 	"github.com/prometheus/common/model"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -56,7 +55,17 @@ func (h *Hygon) SameRegistrationInputs(prev, next *corev1.Node) bool {
 	if prev == nil || next == nil || prev.UID != next.UID || prev.Name != next.Name {
 		return false
 	}
-	if !maps.Equal(prev.Labels, next.Labels) {
+	dcuSel, err := h.GetNodeDevicePluginLabels()
+	if err != nil {
+		return false
+	}
+	if dcuSel.Matches(labels.Set(prev.Labels)) != dcuSel.Matches(labels.Set(next.Labels)) ||
+		dcuSelectorContends(dcuSel, prev) != dcuSelectorContends(dcuSel, next) {
+		return false
+	}
+	prevHCU := h.hcuSelector != nil && h.hcuSelector.Matches(labels.Set(prev.Labels))
+	nextHCU := h.hcuSelector != nil && h.hcuSelector.Matches(labels.Set(next.Labels))
+	if prevHCU != nextHCU {
 		return false
 	}
 	var snapshot *devicecatalog.Snapshot
