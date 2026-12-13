@@ -150,8 +150,14 @@ tolerations: []
 
 affinity: {}
 
+# Disabled by default so clusters that already run an NVIDIA GPU Operator
+# dcgm-exporter, non-NVIDIA clusters, and raw-scrape deployments do not get a
+# conflicting DaemonSet or ServiceMonitor. Enable explicitly on NVIDIA clusters
+# that lack a dcgm-exporter, or when upgrading a Chart 1.x release that relied
+# on the bundled subchart. For MIG parent-card temperature and power sensors,
+# keep this disabled and deploy a standalone external dcgm-exporter 4.10.0+.
 dcgm-exporter:
-  enabled: true
+  enabled: false
   serviceMonitor:
     enabled: true
     interval: 15s
