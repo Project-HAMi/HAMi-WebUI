@@ -34,7 +34,8 @@ helm install my-hami-webui hami-webui/hami-webui \
   --set externalPrometheus.enabled=true \
   --set-string externalPrometheus.address="${PROMETHEUS_ADDRESS}" \
   --set-string serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
-  --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
+  --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
+  --set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
 ```
 
 Using `helm show values` and `helm install` with the same explicit version keeps
@@ -45,9 +46,9 @@ describes the Chart version shown at the top of this README.
 
 The command above assumes an existing `kube-prometheus-stack` release whose
 default `serviceMonitorSelector` matches `release=<Helm release>` (replace or
-adjust the label flags to match your Prometheus Operator selector, and add
-`--set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"`
-when enabling the bundled `dcgm-exporter`). Its Prometheus resource must also
+adjust the label flags to match your Prometheus Operator selector). The
+DCGM label only applies when the bundled exporter is enabled (by default
+in 1.3.0, optional in Chart 2). The Prometheus resource must also
 select the HAMi-WebUI namespace. See [Prometheus modes](#2-about-prometheus)
 before installing into a new cluster or one that uses raw scrape configuration.
 

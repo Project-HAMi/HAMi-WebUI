@@ -86,7 +86,8 @@ To set up the HAMi-WebUI Helm repository so that you download the correct HAMi-W
      --set externalPrometheus.enabled=true \
      --set-string externalPrometheus.address="${PROMETHEUS_ADDRESS}" \
      --set-string serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
-     --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
+     --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
+     --set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
    ```
 
    Replace both placeholders. This example uses an existing
@@ -94,10 +95,9 @@ To set up the HAMi-WebUI Helm repository so that you download the correct HAMi-W
    `release=<Helm release>`. If your Prometheus uses another selector, apply its
    labels to the enabled ServiceMonitors instead. Its
    `serviceMonitorNamespaceSelector` must include the HAMi-WebUI namespace.
-   The bundled `dcgm-exporter` subchart is disabled by default; on NVIDIA
-   clusters that do not already deploy a `dcgm-exporter`, also add
-   `--set dcgm-exporter.enabled=true` and
-   `--set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"`.
+   The label does not enable `dcgm-exporter`. Chart 2 disables it by default,
+   while 1.3.0 enables it. Set `--set dcgm-exporter.enabled=true` only if you
+   need the bundled exporter. Use `false` if another exporter already runs.
    Do not copy the `main` values file into an older Chart release.
 
 3. Verify both the workload and the scrape contract:
@@ -684,7 +684,7 @@ For more information about accessing Kubernetes application logs, refer to [Pods
 
 ### Workloads return HTTP 503 (`POD_SOURCE_UNAVAILABLE`)
 
-Workload list and detail endpoints fail closed with HTTP `503` (error reason `POD_SOURCE_UNAVAILABLE`) whenever the shared Kubernetes Pod informer experiences an explicit LIST or WATCH failure (reported in the error message detail as `list_*`, `watch_*`, or `watch_deadline_exceeded`) so stale cached allocations are not shown as current. Routine `410 Gone` / `Expired` relists and clean watch stream EOFs continue returning HTTP `200`. After connectivity recovers, requests continue to return HTTP `503` with reason `POD_SOURCE_UNAVAILABLE` (message detail `consumer_pending`) until the local informer index catches up to the completed relist and watch stream.
+The `/api/v1/workloads` group list and `/api/v1/workloads/{uid}` detail endpoints fail closed with HTTP `503` (error reason `POD_SOURCE_UNAVAILABLE`) whenever the shared Kubernetes Pod informer experiences an explicit LIST or WATCH failure (reported in the error message detail as `list_*`, `watch_*`, or `watch_deadline_exceeded`) so stale cached allocations are not shown as current. Routine `410 Gone` / `Expired` relists and clean watch stream EOFs continue returning HTTP `200`. After connectivity recovers, requests continue to return HTTP `503` with reason `POD_SOURCE_UNAVAILABLE` (message detail `consumer_pending`) until the local informer index catches up to the completed relist and watch stream.
 
 Check Kubernetes API server reachability, RBAC permissions (`list` and `watch` on `pods`), and HAMi-WebUI server logs. Recovery is automatic once LIST and WATCH succeed and the local index catches up; restart the `hami-webui` Deployment only as a last resort if a proxy or network interruption leaves the watch permanently wedged.
 
