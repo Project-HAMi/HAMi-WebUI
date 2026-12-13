@@ -15,8 +15,6 @@ import (
 
 	"vgpu/internal/conf"
 	"vgpu/internal/devicecatalog"
-	"vgpu/internal/podfacts"
-	"vgpu/internal/resourceview"
 )
 
 func TestResourceFactsProductionSourceUsesLocalSharedCaches(t *testing.T) {
@@ -70,7 +68,7 @@ func TestResourceFactsProductionSourceUsesLocalSharedCaches(t *testing.T) {
 	}
 }
 
-func TestResourceSnapshotSourceCaptureContinuityLagAndDeleteGuard(t *testing.T) {
+func TestResourceSnapshotSourceContinuityLagAndDeleteGuard(t *testing.T) {
 	p := factTestPod()
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid", ResourceVersion: "1", Annotations: map[string]string{"hami.io/node-nvidia-register": "GPU-a,10,16384,100,T4,0,true:"}}}
 	client := fake.NewSimpleClientset(p, node)
@@ -88,28 +86,35 @@ func TestResourceSnapshotSourceCaptureContinuityLagAndDeleteGuard(t *testing.T) 
 	source := NewResourceSnapshotSource(data, providers, logger, catalog, NewPodFactsLedger(repo)).(*resourceSnapshotSource)
 
 	if err := wait.PollUntilContextTimeout(context.Background(), time.Millisecond*10, time.Second*3, true, func(context.Context) (bool, error) {
-		cap, err := source.Capture(context.Background())
-		return err == nil && len(cap.Resources.Devices) == 1 && len(cap.Resources.VerifiedBindings) == 3, err
+		snap, err := source.Snapshot(context.Background())
+		return err == nil && len(snap.Devices) == 1 && len(snap.VerifiedBindings) == 3, err
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	cap1, err := source.Capture(context.Background())
+	snap1, err := source.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	opaqueID, err := resourceview.DeviceID("NVIDIA", "node-a", "GPU-a")
+	if len(snap1.Devices) != 1 || snap1.Devices[0].Identity.DeviceID != "GPU-a" {
+		t.Fatalf("Snapshot devices = %+v, want GPU-a", snap1.Devices)
+	}
+	if len(snap1.Nodes) != 1 || snap1.Nodes[0].UID != "node-uid" || snap1.Nodes[0].Name != "node-a" {
+		t.Fatalf("Snapshot nodes = %+v, want node-a/node-uid", snap1.Nodes)
+	}
+
+	// Mutating returned slices, maps, and nested device fields must not affect subsequent snapshots.
+	snap1.Devices[0].Model = "MutatedByCaller"
+	snap1.Devices[0].States["kind"] = nil
+	if len(snap1.Devices[0].BindingAliases) > 0 {
+		snap1.Devices[0].BindingAliases[0] = "mutated-alias"
+	}
+	snapCheck, err := source.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dev, ok := cap1.LookupDevice(opaqueID); !ok || dev.Identity.DeviceID != "GPU-a" {
-		t.Fatalf("Capture LookupDevice failed: ok=%v dev=%+v", ok, dev)
-	}
-	if n, ok := cap1.LookupNode("node-uid"); !ok || n.Name != "node-a" {
-		t.Fatalf("Capture LookupNode failed: ok=%v node=%+v", ok, n)
-	}
-	if ctr, ok := cap1.LookupContainer(podfacts.ContainerKey{PodUID: p.UID, Name: "app"}); !ok || ctr.Key.Name != "app" {
-		t.Fatalf("Capture LookupContainer failed: ok=%v ctr=%+v", ok, ctr)
+	if snapCheck.Devices[0].Model == "MutatedByCaller" || snapCheck.Devices[0].States["kind"] == nil {
+		t.Fatalf("caller mutation leaked into subsequent Snapshot(): %+v", snapCheck.Devices[0])
 	}
 
 	// Stale DeleteFunc callback must not remove a live Pod still present in podLister.
@@ -126,29 +131,17 @@ func TestResourceSnapshotSourceCaptureContinuityLagAndDeleteGuard(t *testing.T) 
 	if !repo.facts.PutWithRevision(entry.Facts, func() bool { return true }, "stale-input-rev") {
 		t.Fatal("expected stale PutWithRevision to succeed")
 	}
-	cap2, err := source.Capture(context.Background())
+	snap2, err := source.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cap2.Generation <= cap1.Generation {
-		t.Fatalf("expected strictly increasing generation: cap2=%d cap1=%d", cap2.Generation, cap1.Generation)
+	if len(snap2.Devices) != 1 || len(snap2.Devices[0].EffectiveOccupancies) != 1 {
+		t.Fatalf("lagging pod or device dropped: devices=%d occupancies=%d", len(snap2.Devices), len(snap2.Devices[0].EffectiveOccupancies))
 	}
-	if len(cap2.Resources.Devices) != 1 || len(cap2.Pods.Entries) != 1 {
-		t.Fatalf("lagging pod or device dropped: devices=%d pods=%d", len(cap2.Resources.Devices), len(cap2.Pods.Entries))
+	if len(snap2.VerifiedBindings) != 0 {
+		t.Fatalf("expected lagging Pod bindings excluded from VerifiedBindings, got %+v", snap2.VerifiedBindings)
 	}
-	if len(cap2.Resources.VerifiedBindings) != 0 {
-		t.Fatalf("expected lagging Pod bindings excluded from VerifiedBindings, got %+v", cap2.Resources.VerifiedBindings)
-	}
-	snap := source.Snapshot
-	snapCopy, err := snap(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapCopy.Devices[0].Model = "MutatedByCaller"
-	if stored, ok := source.captures.Load().LookupDevice(opaqueID); !ok || stored.Model == "MutatedByCaller" {
-		t.Fatalf("Snapshot() mutated published ClusterCapture device: ok=%v dev=%+v", ok, stored)
-	}
-	allocCov := cap2.Resources.Devices[0].AllocationCoverage
+	allocCov := snap2.Devices[0].AllocationCoverage
 	if allocCov.Complete {
 		t.Fatal("expected incomplete AllocationCoverage under InputRevision lag")
 	}

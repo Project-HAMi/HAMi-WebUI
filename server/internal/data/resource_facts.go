@@ -2,7 +2,6 @@ package data
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -27,7 +26,6 @@ type resourceSnapshotSource struct {
 	pods       *podfacts.Ledger
 	catalog    devicecatalog.Source
 	selectors  map[string]labels.Selector
-	captures   *CaptureStore
 	log        *log.Helper
 }
 
@@ -38,23 +36,15 @@ func NewResourceSnapshotSource(data *Data, providers []nodeProvider, logger log.
 	for _, p := range providers {
 		selectors[p.GetProvider()] = p.selector
 	}
-	return &resourceSnapshotSource{continuity: data.continuity, nodes: data.informers.Core().V1().Nodes().Lister(), pods: pods, catalog: catalog, selectors: selectors, captures: NewCaptureStore(), log: log.NewHelper(logger)}
+	return &resourceSnapshotSource{continuity: data.continuity, nodes: data.informers.Core().V1().Nodes().Lister(), pods: pods, catalog: catalog, selectors: selectors, log: log.NewHelper(logger)}
 }
 
+// Snapshot builds a detached point-in-time resource snapshot while preserving
+// Pod RV continuity lag protections (lagging Pods remain visible with degraded
+// AllocationCoverage rather than disappearing).
 func (r *resourceSnapshotSource) Snapshot(ctx context.Context) (resourceview.Snapshot, error) {
-	capture, err := r.Capture(ctx)
-	if err != nil {
-		return resourceview.Snapshot{}, err
-	}
-	return cloneResourcesSnapshot(capture.Resources), nil
-}
-
-// Capture builds and publishes an immutable generation-stamped ClusterCapture
-// while preserving Pod RV continuity lag protections (lagging Pods remain
-// visible with degraded AllocationCoverage rather than disappearing).
-func (r *resourceSnapshotSource) Capture(ctx context.Context) (*ClusterCapture, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return resourceview.Snapshot{}, err
 	}
 	var nodeTracker, podTracker *informerContinuity
 	if r.continuity != nil {
@@ -63,7 +53,7 @@ func (r *resourceSnapshotSource) Capture(ctx context.Context) (*ClusterCapture, 
 	nodeProof, podProof := nodeTracker.snapshot(), podTracker.snapshot()
 	nodes, err := r.nodes.List(labels.Everything())
 	if err != nil {
-		return nil, err
+		return resourceview.Snapshot{}, err
 	}
 	catalog := r.catalog.Snapshot()
 	// Verify informer continuity immediately after reading the immutable Node
@@ -149,11 +139,7 @@ func (r *resourceSnapshotSource) Capture(ctx context.Context) (*ClusterCapture, 
 			degradeCoverageSource(out.Devices[i].AllocationCoverage, "shared_pod_informer", podReason)
 		}
 	}
-	catalogRV := ""
-	if catalog != nil {
-		catalogRV = fmt.Sprintf("%p", catalog)
-	}
-	return r.captures.Publish(catalogRV, out, pods, out.At), nil
+	return out, nil
 }
 
 func degradeInventory(out resourceview.Snapshot, sourceName, reason string) {
