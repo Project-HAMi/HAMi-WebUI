@@ -132,6 +132,7 @@ export default {
     copyRecord: '复制记录', copied: '已复制', copyFailed: '复制失败，请选中文字复制',
     loading: '正在获取调度记录…', gone: '这个 Pod 已不存在。保留名称便于核对，请刷新列表。',
     recreated: '同名 Pod 已重新创建。当前记录属于旧 Pod，请从列表打开新的 Pod。',
+    notConfigured: '这个 Pod 仍存在，但未匹配当前配置的加速器资源名。请检查 hami.deviceConfig 或 scheduling.resourceNames 后刷新列表。',
     loadFailed: '调度信息获取失败，请重试。', previous: '刷新失败，以下是上次获取的信息。',
     openAllocated: '查看 {name} 的工作负载详情',
     reason: {

@@ -349,3 +349,58 @@ func TestENPUNodeSplitModeAndSoftSliceDevcoreBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestAscendSameRegistrationInputs(t *testing.T) {
+	snapshot := &devicecatalog.Snapshot{
+		State: devicecatalog.StateLoaded,
+		Ascend: map[string]devicecatalog.AscendModel{
+			"Ascend910B":  {CommonWord: "Ascend910B"},
+			"Ascend910B4": {CommonWord: "Ascend910B4"},
+		},
+	}
+	p := NewAscend(nil, nil, "ascend=on", devicecatalog.Static{Current: snapshot})
+	base := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "npu-node",
+			UID:    "uid-npu-1",
+			Labels: map[string]string{"ascend": "on"},
+			Annotations: map[string]string{
+				"hami.io/node-register-Ascend910B":  `[{"id":"NPU-0","count":1,"devmem":32768,"devcore":100,"type":"Ascend910B","health":true}]`,
+				"hami.io/node-handshake-Ascend910B": "Reported_2026.12.13 10:00:00",
+			},
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*corev1.Node)
+		want   bool
+	}{
+		{"mutex-lock", func(n *corev1.Node) { n.Annotations["hami.io/mutex.lock"] = "2026-12-13T10:00:00Z,default,train-0" }, true},
+		{"single-model-handshake", func(n *corev1.Node) { n.Annotations["hami.io/node-handshake-Ascend910B"] = "Reported_2026.12.13 10:05:00" }, true},
+		{"register-changed", func(n *corev1.Node) {
+			n.Annotations["hami.io/node-register-Ascend910B"] = `[{"id":"NPU-1","count":1,"devmem":32768,"devcore":100,"type":"Ascend910B","health":true}]`
+		}, false},
+		{"hami-core-toggled", func(n *corev1.Node) { n.Annotations[NodeHamiCoreAnnotation] = "true" }, false},
+		{"enpu-toggled", func(n *corev1.Node) { n.Annotations[NodeENPUAnnotation] = "true" }, false},
+		{"unrelated-label", func(n *corev1.Node) { n.Labels["zone"] = "a" }, true},
+		{"selector-removed", func(n *corev1.Node) { delete(n.Labels, "ascend") }, false},
+		{"uid-changed", func(n *corev1.Node) { n.UID = "uid-npu-2" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := base.DeepCopy()
+			tc.mutate(next)
+			if got := p.SameRegistrationInputs(base, next); got != tc.want {
+				t.Fatalf("SameRegistrationInputs(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// When multiple Ascend register annotations coexist, handshake timestamps break duplicate ties.
+	dual := base.DeepCopy()
+	dual.Annotations["hami.io/node-register-Ascend910B4"] = `[{"id":"NPU-0","count":1,"devmem":32768,"devcore":100,"type":"Ascend910B4","health":true}]`
+	dualUpdated := dual.DeepCopy()
+	dualUpdated.Annotations["hami.io/node-handshake-Ascend910B"] = "Reported_2026.12.13 10:05:00"
+	if p.SameRegistrationInputs(dual, dualUpdated) {
+		t.Fatal("SameRegistrationInputs(dual handshake update) = true, want false")
+	}
+}

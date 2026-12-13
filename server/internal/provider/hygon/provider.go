@@ -47,6 +47,43 @@ func (h *Hygon) GetProvider() string {
 	return HygonDCUDevice
 }
 
+// SameRegistrationInputs reports whether every node field read by legacy DCU
+// registration decoding is unchanged between prev and next. Unrelated node
+// annotations (such as scheduling locks or handshakes) do not invalidate
+// cached Prometheus serial mappings on local-only refreshes.
+func (h *Hygon) SameRegistrationInputs(prev, next *corev1.Node) bool {
+	if prev == nil || next == nil || prev.UID != next.UID || prev.Name != next.Name {
+		return false
+	}
+	dcuSel, err := h.GetNodeDevicePluginLabels()
+	if err != nil {
+		return false
+	}
+	if dcuSel.Matches(labels.Set(prev.Labels)) != dcuSel.Matches(labels.Set(next.Labels)) ||
+		dcuSelectorContends(dcuSel, prev) != dcuSelectorContends(dcuSel, next) {
+		return false
+	}
+	prevHCU := h.hcuSelector != nil && h.hcuSelector.Matches(labels.Set(prev.Labels))
+	nextHCU := h.hcuSelector != nil && h.hcuSelector.Matches(labels.Set(next.Labels))
+	if prevHCU != nextHCU {
+		return false
+	}
+	var snapshot *devicecatalog.Snapshot
+	if h.catalog != nil {
+		snapshot = h.catalog.Snapshot()
+	}
+	configuredKey, _ := configuredRegistrationAnnotation(snapshot)
+	return sameAnnotation(prev, next, RegisterAnnos) &&
+		sameAnnotation(prev, next, HCURegisterAnnos) &&
+		sameAnnotation(prev, next, configuredKey)
+}
+
+func sameAnnotation(prev, next *corev1.Node, key string) bool {
+	prevVal, prevOK := prev.Annotations[key]
+	nextVal, nextOK := next.Annotations[key]
+	return prevOK == nextOK && prevVal == nextVal
+}
+
 type DeviceMeta struct {
 	UUID   string
 	Type   string

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -270,6 +271,256 @@ func TestUnifiedBinarySmokeEndToEnd(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHeterogeneousColdStartPublishesRegisteredDevicesWithoutWaitingOnPrometheus(t *testing.T) {
+	nvidiaUUID := fmt.Sprintf("GPU-coldstart-%d", smokeRunSeq.Add(1))
+	nvidiaUUID2 := fmt.Sprintf("GPU-coldstart-watch-%d", smokeRunSeq.Add(1))
+	ascendUUID := fmt.Sprintf("NPU-coldstart-%d", smokeRunSeq.Add(1))
+	nvidiaNode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "node-nvidia-cold",
+			UID:             "uid-nvidia-cold",
+			ResourceVersion: "10",
+			Labels:          map[string]string{"gpu": "on"},
+			Annotations:     map[string]string{"hami.io/node-nvidia-register": nvidiaUUID + ",10,81920,100,NVIDIA-A100,0,true:"},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.1.10"}},
+		},
+	}
+	nvidiaNodeUpdated := *nvidiaNode.DeepCopy()
+	nvidiaNodeUpdated.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}
+	nvidiaNodeUpdated.ResourceVersion = "11"
+	nvidiaNodeUpdated.Annotations["hami.io/node-nvidia-register"] =
+		nvidiaUUID + ",10,81920,100,NVIDIA-A100,0,true:" + nvidiaUUID2 + ",10,81920,100,NVIDIA-A100,0,true:"
+	ascendNode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "node-ascend-cold",
+			UID:             "uid-ascend-cold",
+			ResourceVersion: "10",
+			Labels:          map[string]string{"ascend": "on"},
+			Annotations: map[string]string{
+				"hami.io/node-register-Ascend910B4": fmt.Sprintf(`[{"id":%q,"index":0,"count":1,"devmem":32768,"devcore":20,"type":"Ascend910B4","health":true}]`, ascendUUID),
+			},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.1.11"}},
+		},
+	}
+
+	stopK8s := make(chan struct{})
+	nodeWatchSent := make(chan struct{})
+	var nodeWatchOnce sync.Once
+	k8sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query().Get("watch"); q == "true" || q == "1" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if r.URL.Path == "/api/v1/nodes" {
+				nodeWatchOnce.Do(func() {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"type":   "MODIFIED",
+						"object": nvidiaNodeUpdated,
+					})
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					close(nodeWatchSent)
+				})
+			} else if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-stopK8s:
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/nodes":
+			_ = json.NewEncoder(w).Encode(corev1.NodeList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+				ListMeta: metav1.ListMeta{ResourceVersion: "10"},
+				Items:    []corev1.Node{nvidiaNode, ascendNode},
+			})
+		case "/api/v1/pods":
+			select {
+			case <-nodeWatchSent:
+			case <-time.After(2 * time.Second):
+			}
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+				ListMeta: metav1.ListMeta{ResourceVersion: "10"},
+			})
+		case "/api/v1/events":
+			_ = json.NewEncoder(w).Encode(corev1.EventList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "EventList"},
+				ListMeta: metav1.ListMeta{ResourceVersion: "10"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		close(stopK8s)
+		k8sSrv.CloseClientConnections()
+		k8sSrv.Close()
+	})
+
+	ascendQueryStarted := make(chan struct{})
+	releaseAscendQuery := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	releaseAscend := func() { releaseOnce.Do(func() { close(releaseAscendQuery) }) }
+	t.Cleanup(releaseAscend)
+
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q := r.FormValue("query")
+		if strings.Contains(q, "npu_chip_info_health_status") {
+			startOnce.Do(func() { close(ascendQueryStarted) })
+			select {
+			case <-releaseAscendQuery:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(func() {
+		releaseAscend()
+		promSrv.CloseClientConnections()
+		promSrv.Close()
+	})
+
+	backendAddr := freeLoopbackAddr(t)
+	webAddr := freeLoopbackAddr(t)
+	tempDir := t.TempDir()
+	kubeconfigPath := writeSmokeKubeconfig(t, tempDir, k8sSrv.URL)
+	configPath := filepath.Join(tempDir, "config.yaml")
+	configContent := fmt.Sprintf(`server:
+  http:
+    addr: %s
+    timeout: 5s
+  grpc:
+    addr: 127.0.0.1:0
+    timeout: 5s
+prometheus:
+  address: %s
+  timeout: 15s
+exporter:
+  interval: 0.5s
+  timeout: 2s
+device_config:
+  enabled: false
+node_selectors:
+  NVIDIA: gpu=on
+  Ascend: ascend=on
+`, backendAddr, promSrv.URL)
+	if err := os.WriteFile(configPath, []byte(configContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("KUBECONFIG", kubeconfigPath)
+
+	app, cleanup, err := initApp(configPath, webConfig{
+		listenAddress:  webAddr,
+		staticDir:      newStaticDir(t),
+		basePath:       "/",
+		frameAncestors: []string{"'self'"},
+	}, context.Background())
+	if err != nil {
+		t.Fatalf("initApp: %v", err)
+	}
+	runErrCh := make(chan error, 1)
+	go func() { runErrCh <- app.Run() }()
+	t.Cleanup(func() {
+		releaseAscend()
+		_ = app.Stop()
+		cleanup()
+		select {
+		case err := <-runErrCh:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("app.Run returned unexpected error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for unified app shutdown")
+		}
+	})
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	backendBase := "http://" + backendAddr
+	webBase := "http://" + webAddr
+	waitHTTP200(t, client, backendBase+"/readyz")
+	waitHTTP200(t, client, webBase+"/health_check")
+
+	select {
+	case <-ascendQueryStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected background node refresh to hit npu_chip_info_health_status")
+	}
+
+	// While Ascend's Prometheus health query is still stalled, both initially listed
+	// and WATCH MODIFIED registrations must become visible and resolve consistently.
+	listDeadline := time.Now().Add(5 * time.Second)
+	var lastListBody string
+	var listMatched bool
+	for time.Now().Before(listDeadline) {
+		listResp, listBody := doRequest(t, client, http.MethodGet, webBase+"/api/v1/devices", nil)
+		lastListBody = string(listBody)
+		if listResp.StatusCode == http.StatusOK &&
+			strings.Contains(lastListBody, nvidiaUUID) &&
+			strings.Contains(lastListBody, nvidiaUUID2) &&
+			strings.Contains(lastListBody, ascendUUID) {
+			listMatched = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !listMatched {
+		t.Fatalf("GET /api/v1/devices missing seeded or watch-added devices while Ascend query stalled: %s", lastListBody)
+	}
+
+	detailResp, detailBody := doRequest(t, client, http.MethodGet, webBase+"/api/v1/device?id="+nvidiaUUID+"&node_uid=uid-nvidia-cold", nil)
+	if detailResp.StatusCode != http.StatusOK || !strings.Contains(string(detailBody), nvidiaUUID) {
+		t.Fatalf("GET NVIDIA detail while Ascend query stalled = %d, body = %s", detailResp.StatusCode, detailBody)
+	}
+
+	detailResp2, detailBody2 := doRequest(t, client, http.MethodGet, webBase+"/api/v1/device?id="+nvidiaUUID2+"&node_uid=uid-nvidia-cold", nil)
+	if detailResp2.StatusCode != http.StatusOK || !strings.Contains(string(detailBody2), nvidiaUUID2) {
+		t.Fatalf("GET watch-added NVIDIA detail while Ascend query stalled = %d, body = %s", detailResp2.StatusCode, detailBody2)
+	}
+
+	wrongUIDResp, wrongUIDBody := doRequest(t, client, http.MethodGet, webBase+"/api/v1/device?id="+nvidiaUUID+"&node_uid=wrong-uid", nil)
+	if wrongUIDResp.StatusCode != http.StatusNotFound || !strings.Contains(string(wrongUIDBody), "RESOURCE_GPU_NOT_FOUND") {
+		t.Fatalf("GET NVIDIA detail with wrong node_uid = %d, body = %s, want 404 RESOURCE_GPU_NOT_FOUND", wrongUIDResp.StatusCode, wrongUIDBody)
+	}
+
+	missingResp, missingBody := doRequest(t, client, http.MethodGet, webBase+"/api/v1/device?id=GPU-does-not-exist", nil)
+	if missingResp.StatusCode != http.StatusNotFound || !strings.Contains(string(missingBody), "RESOURCE_GPU_NOT_FOUND") {
+		t.Fatalf("GET unknown device = %d, body = %s, want 404 RESOURCE_GPU_NOT_FOUND", missingResp.StatusCode, missingBody)
+	}
+
+	wantLabel := fmt.Sprintf(`device_uuid=%q`, nvidiaUUID)
+	deadline := time.Now().Add(5 * time.Second)
+	var sawMetric bool
+	var lastMetrics string
+	for time.Now().Before(deadline) {
+		mResp, mBody := doRequest(t, client, http.MethodGet, backendBase+"/metrics", nil)
+		lastMetrics = string(mBody)
+		if mResp.StatusCode == http.StatusOK && hasMetricSeries(lastMetrics, "hami_vgpu_count{", wantLabel) {
+			sawMetric = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sawMetric {
+		t.Fatalf("expected /metrics to expose hami_vgpu_count for %s while Ascend query stalled:\n%.800s", nvidiaUUID, lastMetrics)
+	}
+
+	releaseAscend()
 }
 
 func hasMetricSeries(text, prefix, labelMatch string) bool {

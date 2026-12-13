@@ -606,8 +606,10 @@ export const schedulingIdentity = (pod = {}) => [pod.namespace, pod.name, pod.ui
 
 export const getSchedulingDetailError = (error) => {
   const status = error?.status ?? error?.response?.status;
-  if (status === 404) return 'gone';
-  if (status === 409) return 'recreated';
+  const reason = error?.reason ?? error?.response?.data?.reason;
+  if (status === 404 && reason === 'POD_NOT_FOUND') return 'gone';
+  if (status === 409 && reason === 'POD_RECREATED') return 'recreated';
+  if (status === 404 && reason === 'GPU_POD_NOT_FOUND') return 'notConfigured';
   return 'loadFailed';
 };
 

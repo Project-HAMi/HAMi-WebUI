@@ -19,8 +19,9 @@ vendor telemetry across Kubernetes nodes. It provides:
 - **Node inventory:** Inspect accelerator nodes, their devices, and resource
   state.
 - **Accelerator visibility:** Inspect per-device allocation and vendor telemetry.
-- **Workload visibility:** Inspect current HAMi Pod/container assignments and the
-  monitoring data available for their devices.
+- **Workload visibility:** Group workloads by controller with container details,
+  device/node topology drill-downs, pending scheduling diagnostics, and available
+  container telemetry.
 
 Current provider integrations include NVIDIA GPUs, Huawei Ascend NPUs listed in HAMi's device configuration,
 Hygon DCUs/HCUs, Cambricon MLUs, and MetaX GPUs/sGPUs. Verified against HAMi v2.11.1.

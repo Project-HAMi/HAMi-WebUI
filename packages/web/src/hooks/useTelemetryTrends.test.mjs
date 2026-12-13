@@ -155,6 +155,68 @@ test('useTelemetryTrends preserves failed chart section on partial refresh witho
     assert.ok(item.refreshError instanceof Error);
     assert.deepEqual(item.data.map((point) => point.value), [null, 42.5, 50]);
   }
+  assert.equal(state.stepSeconds.value, Number(clusterGolden.stepSeconds));
+
+  scope.stop();
+});
+
+test('useTelemetryTrends hides shared stepSeconds when partial refresh mixes windows and restores on recovery', async () => {
+  let call = 0;
+  const times = ref([new Date('2026-10-06T11:00:00Z'), new Date('2026-10-06T12:00:00Z')]);
+  const client = {
+    getTelemetryTrends() {
+      call += 1;
+      if (call === 1) {
+        return Promise.resolve({ ...clusterGolden, stepSeconds: 60 });
+      }
+      if (call === 2) {
+        return Promise.resolve({
+          ...clusterGolden,
+          stepSeconds: 21600,
+          series: clusterGolden.series.map((item) => (
+            item.metric.startsWith('memory_')
+              ? { metric: item.metric, state: { state: 'unknown', reason: 'query_failed' }, points: [] }
+              : { ...item, points: [{ at: '2026-10-06T12:00:00Z', value: 75 }] }
+          )),
+        });
+      }
+      return Promise.resolve({
+        ...clusterGolden,
+        stepSeconds: 21600,
+        series: clusterGolden.series.map((item) => ({
+          ...item,
+          points: [{ at: '2026-10-06T12:00:00Z', value: 70 }],
+        })),
+      });
+    },
+  };
+
+  const scope = effectScope();
+  const state = scope.run(() => useTelemetryTrends({
+    scope: 'cluster',
+    metrics: OVERVIEW_METRICS,
+    times,
+    client,
+  }));
+
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(state.stepSeconds.value, 60);
+
+  // Switch from 1h (60s) to 30d (21600s); memory retains 60s data so shared stepSeconds is hidden.
+  times.value = [new Date('2026-09-06T12:00:00Z'), new Date('2026-10-06T12:00:00Z')];
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(state.stepSeconds.value, null);
+  assert.equal(state.data.value[0].data[0].value, 75);
+  assert.ok(state.data.value[2].refreshError instanceof Error);
+  assert.deepEqual(state.data.value[2].data.map((point) => point.value), [null, 42.5, 50]);
+
+  // Once all drawable sections succeed at 30d, shared stepSeconds is restored.
+  await state.refresh();
+  assert.equal(state.stepSeconds.value, 21600);
+  for (const item of state.data.value) {
+    assert.equal(item.refreshError, null);
+    assert.equal(item.data[0].value, 70);
+  }
 
   scope.stop();
 });

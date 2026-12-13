@@ -355,6 +355,7 @@ test('one workload table combines pending requests and allocations with shared f
     let detailRequests = 0
     let detailMode = 'forbidden'
     const firstDetail = createGate()
+    let retryDetail = null
     const reply = (route, payload, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(payload) })
     const allocatedRow = { name: 'main', appName: 'already-bound', podUid: 'bound-uid', namespace: 'research', nodeName: 'node-1', status: 'error', deviceIds: ['gpu-1'], allocatedCores: 1, allocatedMem: 64 }
     await page.route(workloadListPattern, (route) => {
@@ -376,6 +377,13 @@ test('one workload table combines pending requests and allocations with shared f
       }
       assert.equal(uid, pods[0].uid)
       if (detailRequests === 1) await firstDetail.promise
+      if (retryDetail) {
+        const gate = retryDetail
+        retryDetail = null
+        await gate.promise
+      }
+      if (detailMode === 'proxy404') return route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' })
+      if (detailMode === 'notConfigured') return reply(route, { reason: 'GPU_POD_NOT_FOUND', message: 'Pod does not request a configured GPU resource' }, 404)
       if (detailMode === 'recreated') return reply(route, { reason: 'POD_RECREATED', message: 'Pod was recreated' }, 409)
       if (detailMode === 'gone') return reply(route, { reason: 'POD_NOT_FOUND', message: 'Pod was deleted' }, 404)
       return reply(route, {
@@ -416,7 +424,30 @@ test('one workload table combines pending requests and allocations with shared f
       await statusTabs.getByRole('button', { name: 'All', exact: true }).click()
       await table.getByRole('link', { name: 'already-bound / main', exact: true }).waitFor()
 
-      // Pending diagnosis drawer: 403 notice, Esc tooltip before drawer, bound replacement, plain-text evidence, 409 & 404 transitions.
+      // Container view keeps namespace options selectable without misleading workload-group counts,
+      // while switching to Group view still surfaces accurate workload-group counts.
+      await page.locator('.workload-filters .filter-popover-trigger').click()
+      const filterPopover = page.locator('[role="dialog"].filter-popover')
+      await filterPopover.waitFor({ state: 'visible' })
+      const nsOption = filterPopover.locator('[role="option"]').filter({ hasText: 'default' }).first()
+      await nsOption.waitFor()
+      assert.equal(await nsOption.locator('.select-option-label__count').count(), 0, 'Container view must not show workload-group counts in namespace options')
+      await page.keyboard.press('Escape')
+      await filterPopover.waitFor({ state: 'hidden' })
+
+      const containerToggle = page.getByRole('switch', { name: 'Container view' })
+      await containerToggle.click()
+      await page.locator('.workload-filters .filter-popover-trigger').click()
+      await filterPopover.waitFor({ state: 'visible' })
+      const groupNsOption = filterPopover.locator('[role="option"]').filter({ hasText: 'default' }).first()
+      await groupNsOption.waitFor()
+      assert.equal(await groupNsOption.locator('.select-option-label__count').count(), 1, 'Group view must still show workload-group counts in namespace options')
+      await page.keyboard.press('Escape')
+      await filterPopover.waitFor({ state: 'hidden' })
+      await containerToggle.click()
+      await table.getByRole('link', { name: 'already-bound / main', exact: true }).waitFor()
+
+      // Pending diagnosis drawer: 403 notice, Esc tooltip before drawer, bound replacement, plain-text evidence, proxy 404, config mismatch, 409 & 404 transitions.
       await pendingEntry.click()
       await dialog.waitFor()
       await waitUntil(() => detailRequests === 1)
@@ -441,6 +472,40 @@ test('one workload table combines pending requests and allocations with shared f
       await dialog.getByText('Historical CardInsufficientMemory <b>literal evidence</b>', { exact: true }).waitFor()
       assert.equal(await dialog.locator('pre b').count(), 0, 'Original messages must remain plain text')
 
+      detailMode = 'proxy404'
+      await dialog.getByRole('button', { name: 'Refresh scheduling information', exact: true }).click()
+      await dialog.getByRole('alert').filter({ hasText: 'Refresh failed. Showing the previously retrieved information.' }).waitFor()
+      assert.equal(await dialog.getByRole('alert').filter({ hasText: 'This Pod no longer exists' }).count(), 0)
+
+      detailMode = 'notConfigured'
+      await dialog.getByRole('button', { name: 'Refresh scheduling information', exact: true }).click()
+      await dialog.getByRole('alert').filter({ hasText: 'This Pod still exists' }).waitFor()
+
+      // A generic load failure after an identity/config error must replace the old verdict
+      // without re-exposing the previously invalidated diagnosis.
+      detailMode = 'proxy404'
+      await dialog.getByRole('button', { name: 'Refresh scheduling information', exact: true }).click()
+      await dialog.getByRole('alert').filter({ hasText: 'Scheduling information could not be loaded. Try again.' }).waitFor()
+      assert.equal(await dialog.getByRole('alert').filter({ hasText: 'This Pod still exists' }).count(), 0)
+      assert.equal(await dialog.locator('.scheduling-summary').count(), 0)
+
+      // Retrying from an invalidated state must stay in loading state (never flash stale diagnosis)
+      // and recover cleanly if the server later returns a valid diagnosis.
+      const pendingRetry = createGate()
+      retryDetail = pendingRetry
+      detailMode = 'bound'
+      try {
+        await dialog.getByRole('button', { name: 'Refresh scheduling information', exact: true }).click()
+        await waitUntil(() => detailRequests === 6)
+        await dialog.locator('.sd-status-line[role="status"]').filter({ hasText: /Loading scheduling/i }).waitFor({ state: 'visible' })
+        assert.equal(await dialog.locator('.scheduling-summary').count(), 0, 'Retry loading must not flash invalidated diagnosis')
+        assert.equal(await dialog.locator('[data-testid="sd-stage"]').count(), 0)
+        assert.equal(await dialog.locator('[data-testid="sd-copy-summary"]').count(), 0)
+      } finally {
+        pendingRetry.release()
+      }
+      await dialog.locator('.scheduling-summary[data-scheduling-stage="bound"]').waitFor()
+
       detailMode = 'recreated'
       await dialog.getByRole('button', { name: 'Refresh scheduling information', exact: true }).click()
       await dialog.getByRole('alert').filter({ hasText: 'A new Pod has been created with the same name' }).waitFor()
@@ -450,9 +515,11 @@ test('one workload table combines pending requests and allocations with shared f
       await dialog.getByRole('alert').filter({ hasText: 'This Pod no longer exists' }).waitFor()
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
-      assert.equal(detailRequests, 4)
+      assert.equal(await dialog.isVisible(), false)
+      assert.equal(detailRequests, 8)
     } finally {
       firstDetail.release()
+      retryDetail?.release()
     }
   })
 })

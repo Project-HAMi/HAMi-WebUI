@@ -132,6 +132,7 @@ export default {
     copyRecord: 'Copy record', copied: 'Copied', copyFailed: 'Copy failed. Select the text to copy it.',
     loading: 'Loading scheduling records…', gone: 'This Pod no longer exists. Its name is retained for reference; refresh the list.',
     recreated: 'A new Pod has been created with the same name. This record belongs to the old Pod; open the new Pod from the list.',
+    notConfigured: 'This Pod still exists, but its resource request does not match the configured accelerator resource names. Check hami.deviceConfig or scheduling.resourceNames, then refresh the list.',
     loadFailed: 'Scheduling information could not be loaded. Try again.', previous: 'Refresh failed. Showing the previously retrieved information.',
     openAllocated: 'View workload details for {name}',
     reason: {

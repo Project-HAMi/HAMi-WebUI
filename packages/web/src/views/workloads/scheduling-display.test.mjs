@@ -545,10 +545,16 @@ test('request totals never invent count, defaults, physical memory or vendor uni
 
 test('stable identity separates same-name Pod replacement and errors preserve that boundary', () => {
   assert.notEqual(schedulingIdentity({ namespace: 'dev', name: 'app', uid: 'old' }), schedulingIdentity({ namespace: 'dev', name: 'app', uid: 'new' }));
-  assert.equal(getSchedulingDetailError({ response: { status: 409 } }), 'recreated');
-  assert.equal(getSchedulingDetailError({ response: { status: 404 } }), 'gone');
-  assert.equal(getSchedulingDetailError({ status: 409 }), 'recreated');
-  assert.equal(getSchedulingDetailError({ status: 404 }), 'gone');
+  assert.equal(getSchedulingDetailError({ response: { status: 409, data: { reason: 'POD_RECREATED' } } }), 'recreated');
+  assert.equal(getSchedulingDetailError({ response: { status: 404, data: { reason: 'POD_NOT_FOUND' } } }), 'gone');
+  assert.equal(getSchedulingDetailError({ status: 409, reason: 'POD_RECREATED' }), 'recreated');
+  assert.equal(getSchedulingDetailError({ status: 404, reason: 'POD_NOT_FOUND' }), 'gone');
+  assert.equal(getSchedulingDetailError({ status: 404, reason: 'GPU_POD_NOT_FOUND' }), 'notConfigured');
+  assert.equal(getSchedulingDetailError({ response: { status: 404, data: { reason: 'GPU_POD_NOT_FOUND' } } }), 'notConfigured');
+  assert.equal(getSchedulingDetailError({ status: 404, reason: 'INVALID_JSON' }), 'loadFailed');
+  assert.equal(getSchedulingDetailError({ status: 404 }), 'loadFailed');
+  assert.equal(getSchedulingDetailError({ status: 409, reason: 'HTTP_ERROR' }), 'loadFailed');
+  assert.equal(getSchedulingDetailError({ status: 409 }), 'loadFailed');
   assert.equal(getSchedulingDetailError(new Error()), 'loadFailed');
 });
 
