@@ -42,6 +42,8 @@ type informerContinuity struct {
 	objects, listing          map[string]objectVersion
 	listRV, nextPage, rv      string
 	ready, listReady          bool
+	sourceFailed              bool
+	sourceFailureReason       string
 	reason                    string
 	listedAt, watchAt         time.Time
 }
@@ -73,6 +75,24 @@ func (s *informerContinuity) invalidateLocked(reason string) {
 	s.listReady = false
 	s.reason = reason
 }
+
+func isNormalRelistError(err error) bool {
+	return apierrors.IsResourceExpired(err) || apierrors.IsGone(err)
+}
+
+func (s *informerContinuity) markSourceFailedLocked(reason string) {
+	s.sourceFailed = true
+	s.sourceFailureReason = reason
+}
+
+func (s *informerContinuity) isSourceFailed() (bool, string) {
+	if s == nil {
+		return false, ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sourceFailed, s.sourceFailureReason
+}
 func (s *informerContinuity) beginList(options metav1.ListOptions) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -91,7 +111,11 @@ func (s *informerContinuity) listResult(options metav1.ListOptions, result runti
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		s.invalidateLocked(continuityFailure("list", err))
+		reason := continuityFailure("list", err)
+		if options.Continue == "" || !isNormalRelistError(err) {
+			s.markSourceFailedLocked(reason)
+		}
+		s.invalidateLocked(reason)
 		s.listing = nil
 		return
 	}
@@ -171,7 +195,13 @@ func (s *informerContinuity) allowWatch(options metav1.ListOptions, fullScope bo
 }
 func (s *informerContinuity) wrapWatch(ctx context.Context, options metav1.ListOptions, w watch.Interface, err error) (watch.Interface, error) {
 	if err != nil || w == nil {
-		s.invalidate(continuityFailure("watch", err))
+		reason := continuityFailure("watch", err)
+		s.mu.Lock()
+		if !isNormalRelistError(err) {
+			s.markSourceFailedLocked(reason)
+		}
+		s.invalidateLocked(reason)
+		s.mu.Unlock()
 		if err == nil {
 			err = fmt.Errorf("watch returned nil stream")
 		}
@@ -183,6 +213,8 @@ func (s *informerContinuity) wrapWatch(ctx context.Context, options metav1.ListO
 	s.sequence++
 	s.ready = true
 	s.listReady = false
+	s.sourceFailed = false
+	s.sourceFailureReason = ""
 	s.watchAt = time.Now().UTC()
 	s.reason = ""
 	s.mu.Unlock()
@@ -201,7 +233,12 @@ func (s *informerContinuity) watchEvent(generation uint64, event watch.Event) bo
 		return false
 	}
 	if event.Type == watch.Error {
-		s.invalidateLocked(continuityFailure("watch", apierrors.FromObject(event.Object)))
+		watchErr := apierrors.FromObject(event.Object)
+		reason := continuityFailure("watch", watchErr)
+		if !isNormalRelistError(watchErr) {
+			s.markSourceFailedLocked(reason)
+		}
+		s.invalidateLocked(reason)
 		return false
 	}
 	obj, err := meta.Accessor(event.Object)

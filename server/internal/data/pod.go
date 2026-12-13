@@ -23,6 +23,7 @@ import (
 	"vgpu/internal/provider/registry"
 	"vgpu/internal/provider/util"
 
+	kratoserrors "github.com/go-kratos/kratos/v2/errors"
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
@@ -1025,6 +1026,19 @@ func BuildPodOwnerMetaFromPods(pods []*corev1.Pod) map[string]biz.PodOwnerMeta {
 	return out
 }
 
+func (r *podRepo) podSourceFailureError() error {
+	if r == nil || r.data == nil || r.data.continuity == nil || r.data.continuity.pods == nil {
+		return nil
+	}
+	if failed, reason := r.data.continuity.pods.isSourceFailed(); failed {
+		if reason == "" {
+			return kratoserrors.ServiceUnavailable("POD_SOURCE_UNAVAILABLE", "Pod informer source unavailable")
+		}
+		return kratoserrors.ServiceUnavailable("POD_SOURCE_UNAVAILABLE", fmt.Sprintf("Pod informer source unavailable (%s)", reason))
+	}
+	return nil
+}
+
 // ListPodOwnerMeta returns the current informer-backed Pod controlling owner, readiness,
 // and spec-complete container summary projection keyed by Pod UID.
 func (r *podRepo) ListPodOwnerMeta(ctx context.Context) (map[string]biz.PodOwnerMeta, error) {
@@ -1033,6 +1047,9 @@ func (r *podRepo) ListPodOwnerMeta(ctx context.Context) (map[string]biz.PodOwner
 	}
 	if r == nil || r.podLister == nil {
 		return map[string]biz.PodOwnerMeta{}, nil
+	}
+	if err := r.podSourceFailureError(); err != nil {
+		return nil, err
 	}
 	pods, err := r.podLister.List(labels.Everything())
 	if err != nil {
@@ -1047,6 +1064,9 @@ func (r *podRepo) ListPodOwnerMeta(ctx context.Context) (map[string]biz.PodOwner
 		}
 		meta := r.projectPodOwnerMeta(pod, recognized, ascendSnap)
 		out[meta.PodUID] = meta
+	}
+	if err := r.podSourceFailureError(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
