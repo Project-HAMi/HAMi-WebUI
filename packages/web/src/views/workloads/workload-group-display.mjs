@@ -43,9 +43,9 @@ export const resolveGroupDeviceNodeUid = (
   }
 
   // Without an explicit node filter (legacy bare deviceId URL), keep cross-node scope
-  // unless the workload itself only runs on a single node; never infer uniqueness from registered cards.
-  const uniqueGroupUids = [...new Set(groupNodes.map((n) => String(n?.uid || '').trim()).filter(Boolean))];
-  return uniqueGroupUids.length === 1 ? uniqueGroupUids[0] : '';
+  // unless the workload itself only runs on a single node (collectGroupNodes deduplicates
+  // by node name while keeping entries with an empty UID, so never drop empty UIDs here).
+  return groupNodes.length === 1 ? String(groupNodes[0]?.uid || '').trim() : '';
 };
 
 export const formatMemoryGiB = (memoryMib) => {

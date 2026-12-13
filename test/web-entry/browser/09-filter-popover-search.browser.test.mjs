@@ -320,3 +320,50 @@ test('accelerator filter counts wait for loaded data, preserve counts on refresh
     assert.equal(clipped, 0, 'Filter counts must fit beside model labels')
   })
 })
+
+test('legacy bare deviceId URL keeps cross-node detail link when another node uid is unknown', { timeout: 45_000 }, async() => {
+  const target = await suite.getTarget()
+  const row = workloadGroupFixture({
+    uid: 'dep-shared-npu',
+    name: 'shared-npu-train',
+    namespace: 'ai',
+    nodes: [
+      { name: 'node-a', uid: 'uid-a' },
+      { name: 'node-b', uid: '' },
+    ],
+  })
+  await suite.withPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } }, async(page) => {
+    await page.route('**/api/v1/nodes', (route) => route.fulfill({
+      json: {
+        items: [
+          { uid: 'uid-a', name: 'node-a', ip: '10.0.0.1', isExternal: false, deviceCount: 1 },
+          { uid: 'uid-b-new', name: 'node-b', ip: '10.0.0.2', isExternal: false, deviceCount: 1 },
+        ],
+      },
+    }))
+    await page.route('**/api/v1/cards', (route) => route.fulfill({
+      json: {
+        items: [
+          { uuid: 'NPU-0', nodeName: 'node-a', nodeUid: 'uid-a', type: 'Ascend910B', provider: 'Ascend' },
+          { uuid: 'NPU-0', nodeName: 'node-b', nodeUid: 'uid-b-new', type: 'Ascend910B', provider: 'Ascend' },
+        ],
+      },
+    }))
+    await page.route(workloadGroupListPattern, (route) => {
+      const query = readWorkloadQuery(route)
+      if (query.isSummaryRead) return route.fulfill({ json: { items: [], total: 0 } })
+      return route.fulfill({ json: { items: [row], total: 1 } })
+    })
+
+    const detailLink = page.locator('.workload-table tbody tr a[href*="/workloads/dep-shared-npu"]').first()
+    await page.goto(`${target}${basePath}workloads?deviceId=NPU-0`, { waitUntil: 'domcontentloaded' })
+    await detailLink.waitFor()
+    const bareUrl = new URL(await detailLink.getAttribute('href'), target)
+    assert.equal(bareUrl.searchParams.get('deviceId'), 'NPU-0')
+    assert.equal(bareUrl.searchParams.get('nodeUid'), null, 'Bare deviceId URL must not auto-select node-a uid')
+
+    await page.goto(`${target}${basePath}workloads?deviceId=NPU-0&nodeName=node-a`, { waitUntil: 'domcontentloaded' })
+    await detailLink.waitFor()
+    await waitUntil(async() => new URL(await detailLink.getAttribute('href'), target).searchParams.get('nodeUid') === 'uid-a')
+  })
+})
