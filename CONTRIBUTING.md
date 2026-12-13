@@ -51,13 +51,13 @@ When you're ready to contribute, it's time to create a pull request.
 
 ### Pull request review and merge
 
-1. Sign off every commit to satisfy the Developer Certificate of Origin (DCO).
-2. Wait for all required checks to pass.
+1. Sign off every commit (`git commit -s`) to satisfy the Developer Certificate of Origin (DCO).
+2. Wait for all required CI checks to pass.
 3. A reviewer records the code review in GitHub and writes `/lgtm` when the change is ready.
 4. An approver listed in the relevant `OWNERS` file approves the change. An approver can select **Approve** in the GitHub review and put `/lgtm` in the review body to grant both `lgtm` and `approved` in one step.
 5. After the required checks and both labels are present, Tide merges the pull request through `hami-robot`.
 
-Pull request authors do not approve or manually merge their own changes. A change authored by an approver still needs another approver. HAMi-WebUI uses Tide as its merge controller; do not enable GitHub native auto-merge for the same pull request.
+Pull request authors do not approve or manually merge their own changes. A change authored by an approver still needs another approver. HAMi-WebUI uses Tide as its merge controller; do not enable GitHub native auto-merge for the same pull request. Review turnaround depends on maintainer availability, as the repository currently has a limited number of active maintainers.
 
 ## Where do I go from here?
 

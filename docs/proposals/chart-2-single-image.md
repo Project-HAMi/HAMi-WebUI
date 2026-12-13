@@ -9,6 +9,12 @@ status: accepted
 
 # Chart 2 Single-Image Runtime
 
+> **Implementation note (`v2.0.0`):** This proposal records the accepted Chart 2
+> single-image runtime architecture shipped in `v2.0.0`. In the final `v2.0.0`
+> HTTP contract, browser API routes moved from `/api/vgpu/v1/*` to `/api/v1/*`;
+> refer to [docs/installation/helm/index.md](../installation/helm/index.md) for
+> current operational details.
+
 ## Context
 
 Chart 1.x ran a Web entry and the HAMi API as two containers and published two

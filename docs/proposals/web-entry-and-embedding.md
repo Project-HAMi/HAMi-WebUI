@@ -9,6 +9,12 @@ status: accepted
 
 # HAMi-WebUI Single-Cluster Web Entry and Embedding Architecture
 
+> **Implementation note (`v2.0.0`):** This proposal records the design decisions
+> for the Go Web entry and embedding model shipped in `v2.0.0`. In the final
+> `v2.0.0` runtime, public API routes use `/api/v1/*` (replacing legacy
+> `/api/vgpu/*`); refer to [docs/installation/embedding.md](../installation/embedding.md)
+> for current deployment configuration.
+
 ## Summary
 
 HAMi-WebUI will remain a single-cluster, read-only observability UI. It must also
