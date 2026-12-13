@@ -42,19 +42,8 @@ export const resolveGroupDeviceNodeUid = (
     return nodeMatch ? String(nodeMatch.uid).trim() : '';
   }
 
-  const uniqueCardUids = [...new Set(
-    cards
-      .filter((c) => c?.uuid === cleanDeviceId && c?.nodeUid)
-      .map((c) => String(c.nodeUid).trim())
-      .filter(Boolean),
-  )];
-  if (uniqueCardUids.length === 1) return uniqueCardUids[0];
-  if (uniqueCardUids.length > 1) {
-    const groupUids = new Set(groupNodes.map((n) => String(n?.uid || '').trim()).filter(Boolean));
-    const narrowed = uniqueCardUids.filter((uid) => groupUids.has(uid));
-    return narrowed.length === 1 ? narrowed[0] : '';
-  }
-
+  // Without an explicit node filter (legacy bare deviceId URL), keep cross-node scope
+  // unless the workload itself only runs on a single node; never infer uniqueness from registered cards.
   const uniqueGroupUids = [...new Set(groupNodes.map((n) => String(n?.uid || '').trim()).filter(Boolean))];
   return uniqueGroupUids.length === 1 ? uniqueGroupUids[0] : '';
 };
@@ -72,12 +61,43 @@ export const formatCreateTime = (value) => {
   return timeParse(parsed);
 };
 
+const CARD_FACET_SEP = '\u0000';
+
+// Encode a node-scoped card filter option value so identical device IDs on
+// different nodes (for example NPU-0 on node-a and node-b) remain distinct.
+export const encodeCardFacetValue = (nodeName, uuid) => {
+  const cleanUuid = typeof uuid === 'string' ? uuid.trim() : '';
+  if (!cleanUuid) return '';
+  const cleanNode = typeof nodeName === 'string' ? nodeName.trim() : '';
+  return cleanNode ? `${cleanNode}${CARD_FACET_SEP}${cleanUuid}` : cleanUuid;
+};
+
+export const decodeCardFacetValue = (raw) => {
+  if (typeof raw !== 'string' || !raw) return { nodeName: '', uuid: '' };
+  const idx = raw.indexOf(CARD_FACET_SEP);
+  if (idx < 0) return { nodeName: '', uuid: raw.trim() };
+  return {
+    nodeName: raw.slice(0, idx).trim(),
+    uuid: raw.slice(idx + 1).trim(),
+  };
+};
+
+export const resolveCardFacetActiveValue = (nodeName, deviceId) => {
+  const cleanUuid = typeof deviceId === 'string' ? deviceId.trim() : '';
+  if (!cleanUuid) return undefined;
+  const cleanNode = typeof nodeName === 'string' ? nodeName.trim() : '';
+  if (cleanNode) return encodeCardFacetValue(cleanNode, cleanUuid);
+  // Keep legacy bare deviceId URLs cross-node without inferring uniqueness from registered cards.
+  return cleanUuid;
+};
+
 export const getActiveAllocated = (group, { deviceId } = {}) => {
   if (typeof deviceId === 'string' && deviceId.trim() && group?.scopedAllocated) {
     return group.scopedAllocated;
   }
   return group?.allocated || {
     hasAllocation: false,
+    hasUnconfirmed: false,
     cardCount: 0,
     vgpuCount: 0,
     coresKnown: true,
@@ -347,6 +367,7 @@ export const buildResourcePillData = ({
   memoryPercent = null,
   raw = [],
   pendingPods = 0,
+  unconfirmed = false,
 } = {}, t) => {
   const rawList = Array.isArray(raw) ? raw.filter(Boolean) : [];
   const hasCardCount = cardCount != null && Number.isFinite(Number(cardCount)) && Number(cardCount) > 0;
@@ -408,15 +429,19 @@ export const buildResourcePillData = ({
   tooltipParts.push(...rawList);
   const joined = tooltipParts.join(sep);
   const unallocatedPending = !requested && Number(pendingPods) > 0 ? Number(pendingPods) : 0;
+  const hasUnconfirmedGap = !requested && Boolean(unconfirmed);
   let title = joined;
   if (requested && joined) {
     title = t('task.group.resourceSummaryRequested', { value: joined });
+  } else if (hasUnconfirmedGap && joined) {
+    title = t('task.group.resourceSummaryAllocatedUnconfirmed', { value: joined });
   } else if (unallocatedPending > 0 && joined) {
     title = t('task.group.resourceSummaryAllocatedPending', { value: joined, count: unallocatedPending }, unallocatedPending);
   }
 
   return {
     requested: Boolean(requested),
+    ...(hasUnconfirmedGap ? { unconfirmed: true } : {}),
     rawOnly: false,
     segments,
     title,
@@ -432,8 +457,11 @@ export const renderResourceSummaryPill = (pill, { helpNode = null } = {}) => {
     const children = isComputeSlot && helpNode ? [seg, helpNode] : [seg];
     return h('span', idx === 0 ? null : { class: 'task-gpu-cell-segment' }, children);
   });
+  const classes = ['task-gpu-cell'];
+  if (pill.requested) classes.push('task-gpu-cell--requested');
+  if (pill.unconfirmed) classes.push('task-gpu-cell--partial');
   return h('div', {
-    class: pill.requested ? 'task-gpu-cell task-gpu-cell--requested' : 'task-gpu-cell',
+    class: classes.join(' '),
     title: pill.title || undefined,
   }, [
     h('span', { class: 'task-gpu-cell-icon', 'aria-hidden': 'true' }, [
@@ -464,7 +492,12 @@ export const describePodResourceSummary = (row, t) => {
       }, t),
     };
   }
-  if (!row?.hasAllocation) return { kind: 'empty', text: t('task.group.noGpu') };
+  if (!row?.hasAllocation) {
+    return {
+      kind: 'empty',
+      text: row?.hasUnconfirmed ? t('task.group.allocationUnconfirmed') : t('task.group.noGpu'),
+    };
+  }
   const rawCardCount = row.cardCount != null ? row.cardCount : row.vgpu;
   const compute = row.coresKnown !== false && row.cores != null ? Number(row.cores) : null;
   const rawMemoryMiB = row.memoryMiB != null ? Number(row.memoryMiB) : 0;
@@ -476,6 +509,7 @@ export const describePodResourceSummary = (row, t) => {
       cardCount: Number(rawCardCount || 0) > 0 ? Number(rawCardCount) : null,
       compute,
       memoryMiB,
+      unconfirmed: Boolean(row.hasUnconfirmed),
     }, t),
   };
 };

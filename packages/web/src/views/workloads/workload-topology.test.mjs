@@ -1165,3 +1165,44 @@ test('summarizePodRequestsForPill aggregates Pod scheduling requests with init/s
   assert.deepEqual(mergePodRawRequests([multiContainer]), multiContainer.requestRaw);
   assert.deepEqual(mergePodRawRequests([multiContainer, multiContainer]), []);
 });
+
+test('collectPods preserves backend hasUnconfirmed and falls back to bound requested_unobserved containers', () => {
+  const pods = collectPods([
+    {
+      podUid: 'p-unconf',
+      name: 'p-unconf',
+      pending: false,
+      status: 'success',
+      allocated: { hasAllocation: false, hasUnconfirmed: true },
+      containers: [{ name: 'app', kind: 'regular', allocationState: 'requested_unobserved' }],
+    },
+    {
+      podUid: 'p-legacy-unconf',
+      name: 'p-legacy-unconf',
+      pending: false,
+      status: 'success',
+      allocated: { hasAllocation: false },
+      containers: [{ name: 'app', kind: 'regular', allocationState: 'requested_unobserved' }],
+    },
+    {
+      podUid: 'p-cpu',
+      name: 'p-cpu',
+      pending: false,
+      status: 'success',
+      allocated: { hasAllocation: false, hasUnconfirmed: false },
+      containers: [{ name: 'app', kind: 'regular', allocationState: 'unrequested' }],
+    },
+    {
+      podUid: 'p-pending',
+      name: 'p-pending',
+      pending: true,
+      status: 'pending',
+      allocated: { hasAllocation: false },
+      containers: [{ name: 'app', kind: 'regular', allocationState: 'requested_unobserved' }],
+    },
+  ]);
+  assert.equal(pods.get('p-unconf').hasUnconfirmed, true);
+  assert.equal(pods.get('p-legacy-unconf').hasUnconfirmed, true);
+  assert.equal(pods.get('p-cpu').hasUnconfirmed, false);
+  assert.equal(pods.get('p-pending').hasUnconfirmed, false);
+});

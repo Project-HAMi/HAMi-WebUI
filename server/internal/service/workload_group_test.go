@@ -2713,3 +2713,395 @@ func TestAttachContainerOwnersUIDScopedMatchesBuildWorkloadGroups(t *testing.T) 
 	}
 	wg.Wait()
 }
+
+func TestWorkloadAllocatedTotalsPropagateUnconfirmedState(t *testing.T) {
+	dev0 := &biz.DeviceInfo{Id: "GPU-0", AliasId: "GPU-0", NodeName: "n1", NodeUid: "n1-uid", Provider: biz.NvidiaGPUDevice, Type: "NVIDIA-A100", Devmem: 81920, Mode: "hami-core"}
+	dev1 := &biz.DeviceInfo{Id: "GPU-1", AliasId: "GPU-1", NodeName: "n1", NodeUid: "n1-uid", Provider: biz.NvidiaGPUDevice, Type: "NVIDIA-A100", Devmem: 81920, Mode: "hami-core"}
+	nodes := []*biz.Node{{Name: "n1", Uid: "n1-uid", Devices: []*biz.DeviceInfo{dev0, dev1}}}
+
+	ownerCPU := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "Deployment", Name: "confirmed-plus-cpu", UID: "dep-cpu"}
+	ownerUnconf := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "Deployment", Name: "confirmed-plus-unconf", UID: "dep-unconf"}
+	ownerMixedCard := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "Deployment", Name: "mixed-card", UID: "dep-mixed-card"}
+
+	owners := map[string]biz.PodOwnerMeta{
+		"pure-unconfirmed": {
+			PodUID: "pure-unconfirmed", Namespace: "ml", Name: "pure-unconfirmed", NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, AllocationUnconfirmed: true,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+		"pure-cpu": {
+			PodUID: "pure-cpu", Namespace: "ml", Name: "pure-cpu", NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: false, AllocationUnconfirmed: true,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: false}},
+		},
+		"released-gpu": {
+			PodUID: "released-gpu", Namespace: "ml", Name: "released-gpu", NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodSucceeded), HAMiAssigned: true, AllocationUnconfirmed: true,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusClosed, RequestedGPU: true}},
+		},
+		"pending-gpu": {
+			PodUID: "pending-gpu", Namespace: "ml", Name: "pending-gpu",
+			Phase: string(corev1.PodPending), HAMiAssigned: true,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusWaiting, RequestedGPU: true}},
+		},
+		"dep-cpu-gpu": {
+			PodUID: "dep-cpu-gpu", Namespace: "ml", Name: "dep-cpu-0", NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, Owner: ownerCPU,
+			Containers:           []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+			ContainerAllocations: map[string]biz.ContainerDevices{"app": {{UUID: "GPU-0", Usedmem: 4096, Usedcores: 10, Vendor: biz.NvidiaGPUDevice}}},
+		},
+		"dep-cpu-helper": {
+			PodUID: "dep-cpu-helper", Namespace: "ml", Name: "dep-cpu-1", NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, Owner: ownerCPU,
+			Containers: []biz.PodContainerSummary{{Name: "sidecar", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: false}},
+		},
+		"dep-unconf-gpu": {
+			PodUID: "dep-unconf-gpu", Namespace: "ml", Name: "dep-unconf-0", NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, Owner: ownerUnconf,
+			Containers:           []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+			ContainerAllocations: map[string]biz.ContainerDevices{"app": {{UUID: "GPU-0", Usedmem: 4096, Usedcores: 10, Vendor: biz.NvidiaGPUDevice}}},
+		},
+		"dep-unconf-missing": {
+			PodUID: "dep-unconf-missing", Namespace: "ml", Name: "dep-unconf-1", NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, AllocationUnconfirmed: true, Owner: ownerUnconf,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+		"mixed-card-pod": {
+			PodUID: "mixed-card-pod", Namespace: "ml", Name: "mixed-card-0", NodeName: "n1", ConfirmedNodeUID: "n1-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, Owner: ownerMixedCard,
+			UnconfirmedDevices: map[string]bool{"GPU-1": true},
+			Containers:         []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+			ContainerAllocations: map[string]biz.ContainerDevices{"app": {
+				{UUID: "GPU-0", Usedmem: 4096, Usedcores: 20, Vendor: biz.NvidiaGPUDevice},
+				{UUID: "GPU-1", Usedmem: 4096, Usedcores: 20, Vendor: biz.NvidiaGPUDevice},
+			}},
+		},
+	}
+
+	svc := newWGTestService(nodes, []*biz.DeviceInfo{dev0, dev1}, nil, owners, nil, nil)
+	reply, err := svc.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups: %v", err)
+	}
+	byUID := map[string]*pb.WorkloadGroupSummary{}
+	for _, item := range reply.Items {
+		byUID[item.GetOwner().GetUid()] = item
+	}
+
+	if got := byUID["pure-unconfirmed"].GetAllocated(); got == nil || got.HasAllocation || !got.GetHasUnconfirmed() {
+		t.Fatalf("pure-unconfirmed allocated = %+v, want hasAllocation=false hasUnconfirmed=true", got)
+	}
+	if got := byUID["released-gpu"].GetAllocated(); got == nil || got.HasAllocation || got.GetHasUnconfirmed() {
+		t.Fatalf("released-gpu allocated = %+v, want hasAllocation=false hasUnconfirmed=false", got)
+	}
+	if got := byUID["pending-gpu"].GetAllocated(); got == nil || got.HasAllocation || got.GetHasUnconfirmed() {
+		t.Fatalf("pending-gpu allocated = %+v, want hasAllocation=false hasUnconfirmed=false", got)
+	}
+	if got := byUID["dep-cpu"].GetAllocated(); got == nil || !got.HasAllocation || got.GetHasUnconfirmed() {
+		t.Fatalf("dep-cpu allocated = %+v, want hasAllocation=true hasUnconfirmed=false", got)
+	}
+	if got := byUID["dep-unconf"].GetAllocated(); got == nil || !got.HasAllocation || got.MemoryMib != 4096 || !got.GetHasUnconfirmed() {
+		t.Fatalf("dep-unconf allocated = %+v, want hasAllocation=true mem=4096 hasUnconfirmed=true", got)
+	}
+	if got := byUID["dep-mixed-card"].GetAllocated(); got == nil || !got.HasAllocation || got.MemoryMib != 4096 || !got.GetHasUnconfirmed() {
+		t.Fatalf("dep-mixed-card allocated = %+v, want hasAllocation=true mem=4096 hasUnconfirmed=true", got)
+	}
+
+	// Device-scoped queries propagate has_unconfirmed only when the unconfirmed gap can affect that card.
+	scopedGPU0, err := svc.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{NodeName: "n1", DeviceId: "GPU-0"})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups(GPU-0): %v", err)
+	}
+	for _, item := range scopedGPU0.Items {
+		if item.GetOwner().GetUid() == "dep-mixed-card" {
+			if sc := item.GetScopedAllocated(); sc == nil || !sc.HasAllocation || sc.MemoryMib != 4096 || sc.GetHasUnconfirmed() {
+				t.Fatalf("dep-mixed-card scoped(GPU-0) = %+v, want confirmed 4096 with hasUnconfirmed=false", sc)
+			}
+		}
+		if item.GetOwner().GetUid() == "dep-unconf" {
+			if sc := item.GetScopedAllocated(); sc == nil || !sc.HasAllocation || !sc.GetHasUnconfirmed() {
+				t.Fatalf("dep-unconf scoped(GPU-0) = %+v, want hasAllocation=true hasUnconfirmed=true", sc)
+			}
+		}
+	}
+
+	// Detail view preserves Pod-level has_unconfirmed.
+	det, err := svc.GetWorkloadGroup(context.Background(), &pb.GetWorkloadGroupRequest{Uid: "pure-unconfirmed"})
+	if err != nil {
+		t.Fatalf("GetWorkloadGroup(pure-unconfirmed): %v", err)
+	}
+	if len(det.Pods) != 1 || !det.Pods[0].GetAllocated().GetHasUnconfirmed() || !det.Summary.GetAllocated().GetHasUnconfirmed() {
+		t.Fatalf("detail unconfirmed = summary:%+v pod:%+v", det.Summary.GetAllocated(), det.Pods[0].GetAllocated())
+	}
+}
+
+func TestClusterCapacityWithholdsDimensionsHitByUnconfiguredCards(t *testing.T) {
+	t4 := &biz.DeviceInfo{Id: "GPU-t4", AliasId: "GPU-t4", NodeName: "n-nv", NodeUid: "nv-uid", Provider: biz.NvidiaGPUDevice, Type: "NVIDIA-T4", Devmem: 16384, Mode: "hami-core"}
+	npu := &biz.DeviceInfo{Id: "NPU-910", AliasId: "NPU-910", NodeName: "n-npu", NodeUid: "npu-uid", Provider: "Ascend", Type: "Ascend910B3", Devmem: 65536, Mode: "template"}
+	nodes := []*biz.Node{
+		{Name: "n-nv", Uid: "nv-uid", Devices: []*biz.DeviceInfo{t4}},
+		{Name: "n-npu", Uid: "npu-uid", Devices: []*biz.DeviceInfo{npu}},
+	}
+	owners := map[string]biz.PodOwnerMeta{
+		"p-nv": {
+			PodUID: "p-nv", Namespace: "active", Name: "nv-0", NodeName: "n-nv", ConfirmedNodeUID: "nv-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true,
+			Containers:           []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+			ContainerAllocations: map[string]biz.ContainerDevices{"app": {{UUID: "GPU-t4", Usedmem: 4096, Usedcores: 20, Vendor: biz.NvidiaGPUDevice}}},
+		},
+		"p-npu": {
+			PodUID: "p-npu", Namespace: "legacy", Name: "npu-0", NodeName: "n-npu", ConfirmedNodeUID: "npu-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true,
+			Containers:           []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+			ContainerAllocations: map[string]biz.ContainerDevices{"app": {{UUID: "NPU-910", Usedmem: 65536, Usedcores: 100, Vendor: "Ascend"}}},
+		},
+	}
+
+	nvNode := testNode("n-nv", proto.Bool(true))
+	nvNode.UID = "nv-uid"
+	npuNode := testNode("n-npu", proto.Bool(true))
+	npuNode.UID = "npu-uid"
+	makeDevice := func(n resourceview.Node, devID, provider, model, memQty string, configured bool) resourceview.Device {
+		d := testCard(n, provider, devID, devID, model)
+		d.Configured = proto.Bool(configured)
+		d.MemoryCapacityBytes = testMetric(memQty, "bytes")
+		d.ComputeCapacityShare = testMetric("1", "share")
+		return d
+	}
+	rvNodes := []resourceview.Node{nvNode, npuNode}
+
+	svc := newWGTestService(nodes, []*biz.DeviceInfo{t4, npu}, nil, owners, nil, nil)
+	// When 910B3 is removed from device-config while still hosting a running Pod,
+	// both cluster capacity dimensions must be withheld while keeping both namespaces intact.
+	svc.source = overviewSource{
+		Nodes: rvNodes,
+		Devices: []resourceview.Device{
+			makeDevice(nvNode, "GPU-t4", biz.NvidiaGPUDevice, "NVIDIA-T4", "16Gi", true),
+			makeDevice(npuNode, "NPU-910", "Ascend", "Ascend910B3", "64Gi", false),
+		},
+		NodeCoverage:   &view.Coverage{Entity: "node", Complete: true},
+		DeviceCoverage: &view.Coverage{Entity: "device", Complete: true},
+	}
+	reply, err := svc.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups(unconfigured active): %v", err)
+	}
+	if reply.ClusterCapacity != nil {
+		t.Fatalf("expected ClusterCapacity=nil when active Pod occupies unconfigured card in both dims, got %+v", reply.ClusterCapacity)
+	}
+	if len(reply.NamespaceAllocations) != 2 {
+		t.Fatalf("expected both namespaces preserved, got %+v", reply.NamespaceAllocations)
+	}
+
+	// Memory-only allocation on the unconfigured card withholds only memory capacity, keeping compute capacity comparable.
+	ownersMemOnly := map[string]biz.PodOwnerMeta{
+		"p-nv": owners["p-nv"],
+		"p-npu": {
+			PodUID: "p-npu", Namespace: "legacy", Name: "npu-0", NodeName: "n-npu", ConfirmedNodeUID: "npu-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true,
+			Containers:           []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+			ContainerAllocations: map[string]biz.ContainerDevices{"app": {{UUID: "NPU-910", Usedmem: 65536, Usedcores: 0, Vendor: "Ascend"}}},
+		},
+	}
+	svcMemOnly := newWGTestService(nodes, []*biz.DeviceInfo{t4, npu}, nil, ownersMemOnly, nil, nil)
+	svcMemOnly.source = svc.source
+	replyMemOnly, err := svcMemOnly.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups(mem-only unconfigured): %v", err)
+	}
+	if replyMemOnly.ClusterCapacity == nil || replyMemOnly.ClusterCapacity.MemoryMib != nil || replyMemOnly.ClusterCapacity.GetComputeCores() != 100 {
+		t.Fatalf("mem-only unconfigured capacity = %+v, want MemoryMib=nil ComputeCores=100", replyMemOnly.ClusterCapacity)
+	}
+
+	// Idle unconfigured card does not affect configured cluster capacity.
+	svcIdle := newWGTestService(nodes, []*biz.DeviceInfo{t4, npu}, nil, map[string]biz.PodOwnerMeta{"p-nv": owners["p-nv"]}, nil, nil)
+	svcIdle.source = svc.source
+	replyIdle, err := svcIdle.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups(idle unconfigured): %v", err)
+	}
+	if replyIdle.ClusterCapacity == nil || replyIdle.ClusterCapacity.GetMemoryMib() != 16384 || replyIdle.ClusterCapacity.GetComputeCores() != 100 {
+		t.Fatalf("idle unconfigured capacity = %+v, want MemoryMib=16384 ComputeCores=100", replyIdle.ClusterCapacity)
+	}
+
+	// Unobserved GPU request (missing annotation, AllocationUnconfirmed=false) on an unconfigured
+	// node must keep the namespace marked incomplete and withhold unaligned cluster capacity.
+	ownersMissingAnn := map[string]biz.PodOwnerMeta{
+		"p-nv": owners["p-nv"],
+		"p-npu": {
+			PodUID: "p-npu", Namespace: "legacy", Name: "npu-0", NodeName: "n-npu", ConfirmedNodeUID: "npu-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+	}
+	svcMissing := newWGTestService(nodes, []*biz.DeviceInfo{t4, npu}, nil, ownersMissingAnn, nil, nil)
+	svcMissing.source = svc.source
+	replyMissing, err := svcMissing.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups(missing annotation unconfigured): %v", err)
+	}
+	if replyMissing.ClusterCapacity != nil {
+		t.Fatalf("missing annotation on unconfigured node capacity = %+v, want nil", replyMissing.ClusterCapacity)
+	}
+	var legacyNS *pb.WorkloadNamespaceAllocation
+	for _, ns := range replyMissing.NamespaceAllocations {
+		if ns.Namespace == "legacy" {
+			legacyNS = ns
+		}
+	}
+	if legacyNS == nil || legacyNS.MemoryKnown || legacyNS.CoresKnown {
+		t.Fatalf("missing annotation legacy namespace = %+v, want present with MemoryKnown=false CoresKnown=false", legacyNS)
+	}
+
+	// Two-container Pod with one confirmed slot and one unobserved GPU slot keeps confirmed subtotal
+	// and marks the namespace incomplete.
+	ownersSplitSlot := map[string]biz.PodOwnerMeta{
+		"p-nv": owners["p-nv"],
+		"p-npu": {
+			PodUID: "p-npu", Namespace: "legacy", Name: "npu-0", NodeName: "n-npu", ConfirmedNodeUID: "npu-uid",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true,
+			Containers: []biz.PodContainerSummary{
+				{Name: "app1", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true},
+				{Name: "app2", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true},
+			},
+			ContainerAllocations: map[string]biz.ContainerDevices{
+				"app1": {{UUID: "NPU-910", Usedmem: 4096, Usedcores: 20, Vendor: "Ascend"}},
+			},
+		},
+	}
+	svcSplit := newWGTestService(nodes, []*biz.DeviceInfo{t4, npu}, nil, ownersSplitSlot, nil, nil)
+	svcSplit.source = svc.source
+	replySplit, err := svcSplit.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{})
+	if err != nil {
+		t.Fatalf("ListWorkloadGroups(split-slot): %v", err)
+	}
+	if replySplit.ClusterCapacity != nil {
+		t.Fatalf("split-slot on unconfigured node capacity = %+v, want nil", replySplit.ClusterCapacity)
+	}
+	var splitLegacy *pb.WorkloadNamespaceAllocation
+	for _, ns := range replySplit.NamespaceAllocations {
+		if ns.Namespace == "legacy" {
+			splitLegacy = ns
+		}
+	}
+	if splitLegacy == nil || splitLegacy.MemoryMib != 4096 || splitLegacy.ComputeCores != 20 || splitLegacy.MemoryKnown || splitLegacy.CoresKnown {
+		t.Fatalf("split-slot legacy namespace = %+v, want 4096/20 with MemoryKnown=false CoresKnown=false", splitLegacy)
+	}
+}
+
+func TestLocalizedVsUnlocalizedUnconfirmedCardAndScopedAccounting(t *testing.T) {
+	gpuA := &biz.DeviceInfo{Id: "GPU-a", AliasId: "GPU-a", NodeName: "node-a", NodeUid: "uid-a", Provider: biz.NvidiaGPUDevice, Type: "T4", Devmem: 16384, Mode: "hami-core"}
+	gpuC := &biz.DeviceInfo{Id: "GPU-c", AliasId: "GPU-c", NodeName: "node-a", NodeUid: "uid-a", Provider: biz.NvidiaGPUDevice, Type: "T4", Devmem: 16384, Mode: "hami-core"}
+	gpuB := &biz.DeviceInfo{Id: "GPU-b", AliasId: "GPU-b", NodeName: "node-b", NodeUid: "uid-b", Provider: biz.NvidiaGPUDevice, Type: "T4", Devmem: 16384, Mode: "hami-core"}
+	nodes := []*biz.Node{
+		{Name: "node-a", Uid: "uid-a", Devices: []*biz.DeviceInfo{gpuA, gpuC}},
+		{Name: "node-b", Uid: "uid-b", Devices: []*biz.DeviceInfo{gpuB}},
+	}
+	ownerRef := &biz.WorkloadOwnerRef{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs-workers", UID: "rs-workers"}
+	workerPod := biz.PodOwnerMeta{
+		PodUID: "worker-uid", Namespace: "work", Name: "worker-0", NodeName: "node-a", ConfirmedNodeUID: "uid-a",
+		Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, Owner: ownerRef,
+		Containers:           []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		ContainerAllocations: map[string]biz.ContainerDevices{"app": {{UUID: "GPU-a", Usedmem: 4096, Usedcores: 20, Vendor: biz.NvidiaGPUDevice}}},
+	}
+
+	// 1. Damaged GPU-c on the same node must NOT mark GPU-a scoped subtotal or GPU-a card co-tenancy unconfirmed.
+	svcOtherCard := newWGTestService(nodes, []*biz.DeviceInfo{gpuA, gpuC, gpuB}, nil, map[string]biz.PodOwnerMeta{
+		"worker-uid": workerPod,
+		"second-uid": {
+			PodUID: "second-uid", Namespace: "work", Name: "worker-1", NodeName: "node-a", ConfirmedNodeUID: "uid-a",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, Owner: ownerRef,
+			UnconfirmedDevices: map[string]bool{"GPU-c": true},
+			Containers:         []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+	}, nil, nil)
+	listOther, err := svcOtherCard.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{NodeName: "node-a", DeviceId: "GPU-a"})
+	if err != nil || len(listOther.Items) != 1 || !listOther.Items[0].Allocated.GetHasUnconfirmed() || listOther.Items[0].ScopedAllocated.GetHasUnconfirmed() {
+		t.Fatalf("damaged-other-card list = (%+v, %v), want group gap=true scoped(GPU-a) gap=false", listOther, err)
+	}
+	detOther, err := svcOtherCard.GetWorkloadGroup(context.Background(), &pb.GetWorkloadGroupRequest{Uid: "rs-workers", NodeUid: "uid-a", DeviceId: "GPU-a"})
+	if err != nil || detOther.Summary.ScopedAllocated.GetHasUnconfirmed() || len(detOther.Cards) != 1 || !detOther.Cards[0].GetCardMemoryComplete() || !detOther.Cards[0].GetOtherWorkloadCountComplete() {
+		t.Fatalf("damaged-other-card detail = (%+v, %v), want scoped gap=false and GPU-a complete", detOther, err)
+	}
+
+	// 2. Damaged GPU-a on the same node MUST mark both GPU-a scoped subtotal and GPU-a card incomplete.
+	svcSameCard := newWGTestService(nodes, []*biz.DeviceInfo{gpuA, gpuC, gpuB}, nil, map[string]biz.PodOwnerMeta{
+		"worker-uid": workerPod,
+		"second-uid": {
+			PodUID: "second-uid", Namespace: "work", Name: "worker-1", NodeName: "node-a", ConfirmedNodeUID: "uid-a",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, Owner: ownerRef,
+			UnconfirmedDevices: map[string]bool{"GPU-a": true},
+			Containers:         []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+	}, nil, nil)
+	detSame, err := svcSameCard.GetWorkloadGroup(context.Background(), &pb.GetWorkloadGroupRequest{Uid: "rs-workers", NodeUid: "uid-a", DeviceId: "GPU-a"})
+	if err != nil || !detSame.Summary.ScopedAllocated.GetHasUnconfirmed() || len(detSame.Cards) != 1 || detSame.Cards[0].GetCardMemoryComplete() || detSame.Cards[0].GetOtherWorkloadCountComplete() {
+		t.Fatalf("damaged-same-card detail = (%+v, %v), want scoped gap=true and GPU-a incomplete", detSame, err)
+	}
+
+	// 3. External bound GPU Pod with missing allocation record (AllocationUnconfirmed=false) must mark same-node card incomplete.
+	svcMissingExt := newWGTestService(nodes, []*biz.DeviceInfo{gpuA, gpuC, gpuB}, nil, map[string]biz.PodOwnerMeta{
+		"worker-uid": workerPod,
+		"ext-uid": {
+			PodUID: "ext-uid", Namespace: "work", Name: "ext-0", NodeName: "node-a", ConfirmedNodeUID: "uid-a",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+	}, nil, nil)
+	detExt, err := svcMissingExt.GetWorkloadGroup(context.Background(), &pb.GetWorkloadGroupRequest{Uid: "rs-workers"})
+	if err != nil || len(detExt.Cards) != 1 || detExt.Cards[0].GetCardMemoryComplete() || detExt.Cards[0].GetOtherWorkloadCountComplete() {
+		t.Fatalf("missing-external detail cards = (%+v, %v), want GPU-a co-tenancy and memory incomplete", detExt, err)
+	}
+
+	// 4. Cross-node device-only filter does not leak unconfirmed Pod from node-b when node-b has no GPU-a,
+	//    but does propagate when node-b also holds a card named GPU-a.
+	svcCrossNode := newWGTestService(nodes, []*biz.DeviceInfo{gpuA, gpuC, gpuB}, nil, map[string]biz.PodOwnerMeta{
+		"worker-uid": workerPod,
+		"second-uid": {
+			PodUID: "second-uid", Namespace: "work", Name: "worker-1", NodeName: "node-b", ConfirmedNodeUID: "uid-b",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, AllocationUnconfirmed: true, Owner: ownerRef,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+	}, nil, nil)
+	listCross, err := svcCrossNode.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{DeviceId: "GPU-a"})
+	if err != nil || len(listCross.Items) != 1 || listCross.Items[0].ScopedAllocated.GetHasUnconfirmed() {
+		t.Fatalf("cross-node device-only = (%+v, %v), want scoped(GPU-a) gap=false", listCross, err)
+	}
+
+	gpuAOnB := &biz.DeviceInfo{Id: "GPU-a", AliasId: "GPU-a", NodeName: "node-b", NodeUid: "uid-b", Provider: biz.NvidiaGPUDevice, Type: "T4", Devmem: 16384, Mode: "hami-core"}
+	nodesDup := []*biz.Node{
+		{Name: "node-a", Uid: "uid-a", Devices: []*biz.DeviceInfo{gpuA}},
+		{Name: "node-b", Uid: "uid-b", Devices: []*biz.DeviceInfo{gpuAOnB}},
+	}
+	svcDupID := newWGTestService(nodesDup, []*biz.DeviceInfo{gpuA, gpuAOnB}, nil, map[string]biz.PodOwnerMeta{
+		"worker-uid": workerPod,
+		"second-uid": {
+			PodUID: "second-uid", Namespace: "work", Name: "worker-1", NodeName: "node-b", ConfirmedNodeUID: "uid-b",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, AllocationUnconfirmed: true, Owner: ownerRef,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+	}, nil, nil)
+	listDup, err := svcDupID.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{DeviceId: "GPU-a"})
+	if err != nil || len(listDup.Items) != 1 || !listDup.Items[0].ScopedAllocated.GetHasUnconfirmed() {
+		t.Fatalf("same-device-id device-only = (%+v, %v), want scoped(GPU-a) gap=true", listDup, err)
+	}
+
+	// 5. Bare device_id filter on a node whose GPU-a was unregistered while GPU-c stays registered
+	//    still propagates same-node unconfirmed gaps because worker-0 holds an active GPU-a allocation on node-a.
+	nodesOnlyCOnA := []*biz.Node{
+		{Name: "node-a", Uid: "uid-a", Devices: []*biz.DeviceInfo{gpuC}},
+		{Name: "node-b", Uid: "uid-b", Devices: []*biz.DeviceInfo{gpuB}},
+	}
+	svcOnlyCOnA := newWGTestService(nodesOnlyCOnA, []*biz.DeviceInfo{gpuC, gpuB}, nil, map[string]biz.PodOwnerMeta{
+		"worker-uid": workerPod,
+		"second-uid": {
+			PodUID: "second-uid", Namespace: "work", Name: "worker-1", NodeName: "node-a", ConfirmedNodeUID: "uid-a",
+			Phase: string(corev1.PodRunning), HasReady: true, PodReady: true, HAMiAssigned: true, AllocationUnconfirmed: true, Owner: ownerRef,
+			Containers: []biz.PodContainerSummary{{Name: "app", Kind: "regular", Status: biz.ContainerStatusSuccess, RequestedGPU: true}},
+		},
+	}, nil, nil)
+	listOnlyC, err := svcOnlyCOnA.ListWorkloadGroups(context.Background(), &pb.ListWorkloadGroupsRequest{DeviceId: "GPU-a"})
+	if err != nil || len(listOnlyC.Items) != 1 || !listOnlyC.Items[0].ScopedAllocated.GetHasUnconfirmed() {
+		t.Fatalf("other-card-only bare device_id = (%+v, %v), want scoped(GPU-a) gap=true", listOnlyC, err)
+	}
+}

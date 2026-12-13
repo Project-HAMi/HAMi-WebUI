@@ -61,17 +61,21 @@ type podBuildResult struct {
 // deviceCatalogIndex resolves raw provider aliases (e.g. Hygon HCU-<serial>) and node inventory
 // metadata in a single pass over ListAllDevices.
 type deviceCatalogIndex struct {
-	byNodeKey map[string]*biz.DeviceInfo
-	byAnyKey  map[string]*biz.DeviceInfo
-	nodeUIDs  map[string]string
-	loadErr   bool
+	byNodeKey        map[string]*biz.DeviceInfo
+	byAnyKey         map[string]*biz.DeviceInfo
+	nodeUIDs         map[string]string
+	nodes            map[string]struct{}
+	allocatedDevices map[string]struct{}
+	loadErr          bool
 }
 
 func (s *WorkloadService) buildDeviceCatalogIndex(ctx context.Context) *deviceCatalogIndex {
 	idx := &deviceCatalogIndex{
-		byNodeKey: map[string]*biz.DeviceInfo{},
-		byAnyKey:  map[string]*biz.DeviceInfo{},
-		nodeUIDs:  map[string]string{},
+		byNodeKey:        map[string]*biz.DeviceInfo{},
+		byAnyKey:         map[string]*biz.DeviceInfo{},
+		nodeUIDs:         map[string]string{},
+		nodes:            map[string]struct{}{},
+		allocatedDevices: map[string]struct{}{},
 	}
 	if s == nil || s.containers == nil || s.containers.node == nil {
 		return idx
@@ -88,6 +92,9 @@ func (s *WorkloadService) buildDeviceCatalogIndex(ctx context.Context) *deviceCa
 		if d.NodeName != "" && d.NodeUid != "" {
 			idx.nodeUIDs[d.NodeName] = d.NodeUid
 		}
+		if d.NodeUid != "" {
+			idx.nodes[d.NodeUid] = struct{}{}
+		}
 		for _, k := range []string{d.AliasId, d.Id} {
 			if k == "" {
 				continue
@@ -101,6 +108,57 @@ func (s *WorkloadService) buildDeviceCatalogIndex(ctx context.Context) *deviceCa
 		}
 	}
 	return idx
+}
+
+func (idx *deviceCatalogIndex) recordAllocatedDevice(nodeUID, nodeName, deviceID string) {
+	if idx == nil || deviceID == "" {
+		return
+	}
+	if idx.allocatedDevices == nil {
+		idx.allocatedDevices = map[string]struct{}{}
+	}
+	if nodeUID != "" {
+		idx.allocatedDevices["uid:"+nodeUID+"|"+deviceID] = struct{}{}
+	}
+	if nodeName != "" {
+		idx.allocatedDevices["name:"+nodeName+"|"+deviceID] = struct{}{}
+	}
+}
+
+func (idx *deviceCatalogIndex) hasAllocatedDevice(nodeUID, nodeName, deviceID string) bool {
+	if idx == nil || len(idx.allocatedDevices) == 0 || deviceID == "" {
+		return false
+	}
+	if nodeUID != "" {
+		if _, ok := idx.allocatedDevices["uid:"+nodeUID+"|"+deviceID]; ok {
+			return true
+		}
+	}
+	if nodeName != "" {
+		if _, ok := idx.allocatedDevices["name:"+nodeName+"|"+deviceID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (idx *deviceCatalogIndex) nodeMightHoldDevice(nodeUID, nodeName, deviceID string) bool {
+	if idx == nil || idx.loadErr || deviceID == "" {
+		return true
+	}
+	if idx.hasAllocatedDevice(nodeUID, nodeName, deviceID) {
+		return true
+	}
+	if nodeUID == "" && nodeName != "" {
+		nodeUID = idx.nodeUIDs[nodeName]
+	}
+	if nodeUID == "" {
+		return true
+	}
+	if _, knownNode := idx.nodes[nodeUID]; !knownNode {
+		return true
+	}
+	return idx.lookup(nodeUID, deviceID) != nil
 }
 
 func (idx *deviceCatalogIndex) lookup(nodeUID, rawID string) *biz.DeviceInfo {
@@ -143,7 +201,10 @@ func cardKey(nodeUID, nodeName, deviceID string) string {
 }
 
 func emptyAllocatedTotals() *pb.WorkloadAllocatedTotals {
-	return &pb.WorkloadAllocatedTotals{CoresKnown: true}
+	return &pb.WorkloadAllocatedTotals{
+		CoresKnown:     true,
+		HasUnconfirmed: proto.Bool(false),
+	}
 }
 
 func isPodStatusAbnormal(status string) bool {
@@ -286,17 +347,18 @@ func buildPodResult(
 		StatusDetail:            podDetail,
 		RepresentativeContainer: repContainer,
 		CreateTime:              createTime,
-		Allocated:               totalsFromCardAllocs(cardAllocs),
 		Scheduling:              schedPod,
 		Containers:              containers,
 	}
 
-	return &podBuildResult{
+	res := &podBuildResult{
 		meta:       meta,
 		terminal:   terminal,
 		summary:    summary,
 		cardAllocs: cardAllocs,
 	}
+	summary.Allocated = totalsFromCardAllocs(cardAllocs, podHasUnconfirmedAllocation(res))
+	return res
 }
 
 func buildPodContainerFromSpec(
@@ -716,8 +778,9 @@ func effectivePodCardAllocations(
 	return out
 }
 
-func totalsFromCardAllocs(allocs []podCardAlloc) *pb.WorkloadAllocatedTotals {
+func totalsFromCardAllocs(allocs []podCardAlloc, hasUnconfirmed bool) *pb.WorkloadAllocatedTotals {
 	totals := emptyAllocatedTotals()
+	totals.HasUnconfirmed = proto.Bool(hasUnconfirmed)
 	if len(allocs) == 0 {
 		return totals
 	}
@@ -805,29 +868,58 @@ func podNewerThan(a, b *podBuildResult) bool {
 	return a.summary.PodUid > b.summary.PodUid
 }
 
-func podHasGPUCandidate(p *podBuildResult) bool {
-	return p.meta.HAMiAssigned || len(p.meta.ContainerAllocations) > 0 || len(p.cardAllocs) > 0 ||
-		slices.ContainsFunc(p.meta.Containers, func(c biz.PodContainerSummary) bool { return c.RequestedGPU })
-}
-
-func sameCardNode(acc *pb.WorkloadCardSummary, p *podBuildResult) bool {
-	if acc.NodeUid != "" && p.summary.NodeUid != "" {
-		return acc.NodeUid == p.summary.NodeUid
-	}
-	return acc.NodeName != "" && p.summary.NodeName != "" && acc.NodeName == p.summary.NodeName
-}
-
-func podHasUnconfirmedCard(p *podBuildResult, acc *pb.WorkloadCardSummary, devIndex *deviceCatalogIndex) bool {
-	if len(p.meta.UnconfirmedDevices) == 0 {
+func podHasActiveNonReleasedGPU(p *podBuildResult) bool {
+	if p == nil || p.terminal || p.summary.Pending || p.summary.NodeName == "" {
 		return false
 	}
-	if p.meta.UnconfirmedDevices[acc.DeviceId] {
+	for _, spec := range p.meta.Containers {
+		if spec.Kind == "init" && p.meta.InitUsageReleased {
+			continue
+		}
+		if spec.RequestedGPU || spec.Request != nil || len(p.meta.ContainerAllocations[spec.Name]) > 0 {
+			return true
+		}
+	}
+	for _, c := range p.summary.Containers {
+		if c.Kind == "init" && p.meta.InitUsageReleased {
+			continue
+		}
+		if c.AllocationState == allocationStateRequestedUnobserved || c.Request != nil || len(c.Devices) > 0 {
+			return true
+		}
+	}
+	if len(p.cardAllocs) > 0 {
+		return true
+	}
+	return p.meta.HAMiAssigned && (len(p.meta.Containers) == 0 || !p.meta.InitUsageReleased)
+}
+
+func podHasUnconfirmedAllocation(p *podBuildResult) bool {
+	if p == nil || p.terminal || p.summary.Pending || p.summary.NodeName == "" {
+		return false
+	}
+	for _, c := range p.summary.Containers {
+		if c.Kind == "init" && p.meta.InitUsageReleased {
+			continue
+		}
+		if c.AllocationState == allocationStateRequestedUnobserved {
+			return true
+		}
+	}
+	return (p.meta.AllocationUnconfirmed || len(p.meta.UnconfirmedDevices) > 0) && podHasActiveNonReleasedGPU(p)
+}
+
+func podHasUnconfirmedDevice(p *podBuildResult, targetDeviceID, targetNodeUID string, devIndex *deviceCatalogIndex) bool {
+	if p == nil || targetDeviceID == "" || len(p.meta.UnconfirmedDevices) == 0 {
+		return false
+	}
+	if p.meta.UnconfirmedDevices[targetDeviceID] {
 		return true
 	}
 	if devIndex == nil {
 		return false
 	}
-	nodeUID := acc.NodeUid
+	nodeUID := targetNodeUID
 	if nodeUID == "" {
 		nodeUID = p.summary.NodeUid
 	}
@@ -838,11 +930,98 @@ func podHasUnconfirmedCard(p *podBuildResult, acc *pb.WorkloadCardSummary, devIn
 		if rawID == "" {
 			continue
 		}
-		if cid, _, _ := devIndex.resolveDevice(nodeUID, rawID, "", ""); cid == acc.DeviceId {
+		if cid, _, _ := devIndex.resolveDevice(nodeUID, rawID, "", ""); cid == targetDeviceID {
 			return true
 		}
 	}
 	return false
+}
+
+// podHasUnlocalizedUnconfirmedAllocation reports whether a bound, active Pod has an
+// unconfirmed GPU allocation gap that cannot be narrowed to explicit device IDs
+// (and therefore could occupy any accelerator on its assigned node).
+func podHasUnlocalizedUnconfirmedAllocation(p *podBuildResult) bool {
+	if p == nil || p.terminal || p.summary.Pending || p.summary.NodeName == "" {
+		return false
+	}
+	if p.meta.AllocationUnconfirmed && podHasActiveNonReleasedGPU(p) {
+		return true
+	}
+	hasLocalizedUnconfirmed := len(p.meta.UnconfirmedDevices) > 0
+	for _, c := range p.summary.Containers {
+		if c.Kind == "init" && p.meta.InitUsageReleased {
+			continue
+		}
+		if c.AllocationState != allocationStateRequestedUnobserved {
+			continue
+		}
+		rawDevs := p.meta.ContainerAllocations[c.Name]
+		if len(rawDevs) == 0 {
+			if !hasLocalizedUnconfirmed {
+				return true
+			}
+			continue
+		}
+		for _, d := range rawDevs {
+			if d.UUID == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func podHasScopedUnconfirmedAllocation(p *podBuildResult, f groupFilters, devIndex *deviceCatalogIndex) bool {
+	if p == nil || p.terminal || p.summary.Pending || p.summary.NodeName == "" {
+		return false
+	}
+	if !f.matchesNode(p.summary.NodeName, p.summary.NodeUid) {
+		return false
+	}
+	if podHasUnconfirmedDevice(p, f.deviceID, f.nodeUID, devIndex) {
+		return true
+	}
+	if podHasUnlocalizedUnconfirmedAllocation(p) {
+		if f.nodeName != "" || f.nodeUID != "" || devIndex.nodeMightHoldDevice(p.summary.NodeUid, p.summary.NodeName, f.deviceID) {
+			return true
+		}
+	}
+	nodeUID := p.summary.NodeUid
+	if nodeUID == "" && devIndex != nil {
+		nodeUID = devIndex.nodeUIDs[p.summary.NodeName]
+	}
+	for _, c := range p.summary.Containers {
+		if c.Kind == "init" && p.meta.InitUsageReleased {
+			continue
+		}
+		if c.AllocationState != allocationStateRequestedUnobserved {
+			continue
+		}
+		for _, d := range p.meta.ContainerAllocations[c.Name] {
+			if d.UUID == "" {
+				continue
+			}
+			cid := d.UUID
+			if devIndex != nil {
+				cid, _, _ = devIndex.resolveDevice(nodeUID, d.UUID, d.Vendor, d.Type)
+			}
+			if cid == f.deviceID || d.UUID == f.deviceID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sameCardNode(acc *pb.WorkloadCardSummary, p *podBuildResult) bool {
+	if acc.NodeUid != "" && p.summary.NodeUid != "" {
+		return acc.NodeUid == p.summary.NodeUid
+	}
+	return acc.NodeName != "" && p.summary.NodeName != "" && acc.NodeName == p.summary.NodeName
+}
+
+func podHasUnconfirmedCard(p *podBuildResult, acc *pb.WorkloadCardSummary, devIndex *deviceCatalogIndex) bool {
+	return podHasUnconfirmedDevice(p, acc.DeviceId, acc.NodeUid, devIndex)
 }
 
 // buildWorkloadCards aggregates canonical per-card reservations for target, exact
@@ -897,7 +1076,7 @@ func buildWorkloadCards(target *workloadGroupAccum, groups []*workloadGroupAccum
 	for _, g := range groups {
 		for _, p := range g.effectivePods {
 			if !p.terminal && !p.summary.Pending && p.summary.NodeName != "" {
-				if p.meta.AllocationUnconfirmed && podHasGPUCandidate(p) {
+				if podHasUnlocalizedUnconfirmedAllocation(p) {
 					for _, acc := range byKey {
 						if sameCardNode(acc.summary, p) {
 							acc.allocIncomplete = true

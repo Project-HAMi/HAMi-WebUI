@@ -337,7 +337,9 @@
       <!-- Workload fallback state & resolution notice -->
       <template v-if="target.kind === 'root'">
         <p v-if="cardSummary.cardCount === 0 && !activeAlert" class="inspector-empty-state">
-          {{ summary.status === 'closed' ? $t('task.group.allocationState.released') : $t('task.group.noObservedAllocation') }}
+          {{ summary.status === 'closed'
+            ? $t('task.group.allocationState.released')
+            : (hasUnconfirmedAllocation ? $t('task.group.allocationUnconfirmed') : $t('task.group.noObservedAllocation')) }}
         </p>
 
         <p v-if="noteKey" class="inspector-notice">{{ $t(noteKey) }}</p>
@@ -556,6 +558,13 @@ const { t } = useI18n();
 const summary = computed(() => props.graph.root || {});
 const ownerName = computed(() => summary.value.owner?.name || '');
 const allPods = computed(() => props.graph.groups.flatMap((g) => g.members));
+const hasUnconfirmedAllocation = computed(() => {
+  const allocated = summary.value.allocated;
+  if (allocated?.hasUnconfirmed !== undefined && allocated?.hasUnconfirmed !== null) {
+    return Boolean(allocated.hasUnconfirmed);
+  }
+  return allPods.value.some((p) => p.hasUnconfirmed);
+});
 const group = computed(() => props.graph.groups.find((g) => g.id === props.target.id));
 const pod = computed(() => allPods.value.find((p) => p.id === props.target.id));
 const card = computed(() => props.graph.cards.find((c) => c.id === props.target.id));
