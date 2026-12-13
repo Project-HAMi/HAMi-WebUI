@@ -194,13 +194,18 @@ export const projectNamespaceAllocation = ({
   const isMemory = metric === 'memory';
   const hasClusterCapacity = Number.isFinite(capacity) && capacity > 0;
   const rawRows = (Array.isArray(entries) ? entries : [])
-    .map((entry) => ({
-      namespace: entry.namespace,
-      workloads: Number(entry.workloads || 0),
-      value: isMemory ? Number(entry.memoryMib || 0) / 1024 : Number(entry.computeCores || 0) / 100,
-      coresKnown: entry.coresKnown !== false,
-      memoryKnown: entry.memoryKnown !== false,
-    }))
+    .map((entry) => {
+      const rawComputeCores = entry.computeCoresExact != null && Number.isFinite(Number(entry.computeCoresExact))
+        ? Number(entry.computeCoresExact)
+        : Number(entry.computeCores || 0);
+      return {
+        namespace: entry.namespace,
+        workloads: Number(entry.workloads || 0),
+        value: isMemory ? Number(entry.memoryMib || 0) / 1024 : rawComputeCores / 100,
+        coresKnown: entry.coresKnown !== false,
+        memoryKnown: entry.memoryKnown !== false,
+      };
+    })
     .filter((entry) => entry.namespace && (
       isMemory ? (entry.value > 0 || !entry.memoryKnown) : (entry.value > 0 || !entry.coresKnown)
     ))
@@ -251,6 +256,11 @@ export const projectNamespaceAllocation = ({
   else if (isOvercommitted) footerKind = 'over';
   else if (!hasClusterCapacity) footerKind = 'fallback';
 
+  const hasNamespaceEntries = Array.isArray(entries) && entries.some((entry) => entry && entry.namespace);
+  const emptyReason = rows.length > 0
+    ? null
+    : (!isMemory && hasNamespaceEntries ? 'no_reportable_compute' : 'no_allocation');
+
   return {
     rows,
     allocatedSum,
@@ -264,6 +274,7 @@ export const projectNamespaceAllocation = ({
     centerPrimary,
     centerSecondary,
     footerKind,
+    emptyReason,
   };
 };
 

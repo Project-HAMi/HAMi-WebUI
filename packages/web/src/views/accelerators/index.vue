@@ -326,8 +326,8 @@ const baseColumns = computed(() => [
     key: 'card-compute-remaining-total',
     dataIndex: 'used',
     width: 220,
-    render: ({ coreTotal, coreUsed, coreUsedKnown, isExternal, unconfigured, nodeAllocationComplete }) => {
-      if (isExternal || unconfigured || nodeAllocationComplete === false || coreUsedKnown === false || !coreTotal) return <span>--</span>;
+    render: ({ mode, coreTotal, coreUsed, coreUsedKnown, isExternal, unconfigured, nodeAllocationComplete }) => {
+      if (mode === 'mig' || isExternal || unconfigured || nodeAllocationComplete === false || coreUsedKnown === false || !coreTotal) return <span>--</span>;
       const stats = getRemainingTotalText({ total: coreTotal, used: coreUsed, divisor: 100, digits: 2 });
       if (!stats) return <span>--</span>;
       return (

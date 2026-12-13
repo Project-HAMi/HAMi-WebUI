@@ -103,6 +103,7 @@ type Allocation struct {
 	AllocationMode *string
 	RawMode        string // retain unrecognized ENPU/aliases verbatim
 	Template       *string
+	PlacementMask  uint32 // bitmask of occupied hardware placement slots (e.g. MIG)
 	States         map[string]*viewv1.FieldState
 }
 

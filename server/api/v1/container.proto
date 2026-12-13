@@ -101,6 +101,9 @@ message ContainerDevice {
   string allocation_shape_reason = 10;
   // Why allocated_cores is unknown.
   string allocated_cores_reason = 11;
+  // Verified MIG compute slice count (n) and whole-card slice total (D).
+  optional int32 mig_compute_slices = 12;
+  optional int32 mig_total_compute_slices = 13;
 }
 
 // The current regular container and its Pod context, without inferring health

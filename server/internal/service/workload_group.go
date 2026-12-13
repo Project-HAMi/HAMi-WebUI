@@ -17,6 +17,7 @@ import (
 
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
+	"vgpu/internal/resourceview"
 )
 
 const (
@@ -82,8 +83,9 @@ func (s *WorkloadService) ListWorkloadGroups(ctx context.Context, req *pb.ListWo
 		return nil, err
 	}
 	if filters.nodeUID == "" {
-		reply.NamespaceAllocations = buildNamespaceAllocations(groups)
-		reply.ClusterCapacity = s.clusterCapacity(ctx)
+		var excludedMIG *excludedCardSet
+		reply.ClusterCapacity, excludedMIG = s.clusterCapacity(ctx)
+		reply.NamespaceAllocations = buildNamespaceAllocations(groups, excludedMIG)
 	}
 
 	var deviceNodes map[string]bool
@@ -871,7 +873,85 @@ func workloadGroupLess(left, right *pb.WorkloadGroupSummary) bool {
 	return left.Owner.GetUid() < right.Owner.GetUid()
 }
 
-func buildNamespaceAllocations(groups []*workloadGroupAccum) []*pb.WorkloadNamespaceAllocation {
+type excludedCardSet struct {
+	byNodeUID  map[string]struct{}
+	byNodeName map[string]struct{}
+}
+
+func (s *excludedCardSet) add(d *resourceview.Device) {
+	if s == nil || d == nil {
+		return
+	}
+	ids := make([]string, 0, 1+len(d.BindingAliases))
+	if d.Identity.DeviceID != "" {
+		ids = append(ids, d.Identity.DeviceID)
+	}
+	ids = append(ids, d.BindingAliases...)
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if d.Identity.NodeUID != "" {
+			if s.byNodeUID == nil {
+				s.byNodeUID = make(map[string]struct{})
+			}
+			s.byNodeUID[string(d.Identity.NodeUID)+"|"+id] = struct{}{}
+		}
+		if d.Identity.Node != "" {
+			if s.byNodeName == nil {
+				s.byNodeName = make(map[string]struct{})
+			}
+			s.byNodeName[d.Identity.Node+"|"+id] = struct{}{}
+		}
+	}
+}
+
+func (s *excludedCardSet) contains(nodeUID, nodeName, deviceID string) bool {
+	if s == nil || deviceID == "" {
+		return false
+	}
+	if nodeUID != "" && s.byNodeUID != nil {
+		if _, ok := s.byNodeUID[nodeUID+"|"+deviceID]; ok {
+			return true
+		}
+	}
+	if nodeName != "" && s.byNodeName != nil {
+		if _, ok := s.byNodeName[nodeName+"|"+deviceID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func migGroupComputeExcluded(group resourceview.PhysicalGroup) bool {
+	if len(group.Members) != 1 {
+		return false
+	}
+	d := &group.Members[0]
+	if d.Configured == nil || !*d.Configured {
+		return false
+	}
+	if d.Mode != "mig" || d.States["mode"].GetState() != resourceview.Known {
+		return false
+	}
+	if d.ComputeSlicesTotal <= 0 {
+		return true
+	}
+	totals, valid := group.Occupancy()
+	return !valid || totals.Compute.Unknown > 0
+}
+
+func exactCoresValue(entry *pb.WorkloadNamespaceAllocation) float64 {
+	if entry == nil {
+		return 0
+	}
+	if entry.ComputeCoresExact != nil {
+		return *entry.ComputeCoresExact
+	}
+	return float64(entry.ComputeCores)
+}
+
+func buildNamespaceAllocations(groups []*workloadGroupAccum, excludedMIG *excludedCardSet) []*pb.WorkloadNamespaceAllocation {
 	byNS := make(map[string]*pb.WorkloadNamespaceAllocation, 8)
 	coresByNS := make(map[string]*big.Rat, 8)
 	hasAlloc := make(map[string]bool, 8)
@@ -908,16 +988,18 @@ func buildNamespaceAllocations(groups []*workloadGroupAccum) []*pb.WorkloadNames
 		entry.MemoryMib += alloc.MemoryMib
 		for _, p := range g.effectivePods {
 			for _, a := range p.cardAllocs {
-				if rat := allocCoreRat(a); rat.Sign() > 0 {
-					acc := coresByNS[g.namespace]
-					if acc == nil {
-						acc = new(big.Rat)
-						coresByNS[g.namespace] = acc
+				if !excludedMIG.contains(a.nodeUID, a.nodeName, a.deviceID) && (!a.mig || a.known) {
+					if rat := allocCoreRat(a); rat.Sign() > 0 {
+						acc := coresByNS[g.namespace]
+						if acc == nil {
+							acc = new(big.Rat)
+							coresByNS[g.namespace] = acc
+						}
+						acc.Add(acc, rat)
 					}
-					acc.Add(acc, rat)
-				}
-				if !a.known {
-					entry.CoresKnown = false
+					if !a.known {
+						entry.CoresKnown = false
+					}
 				}
 				if a.memUnknown {
 					entry.MemoryKnown = false
@@ -932,6 +1014,8 @@ func buildNamespaceAllocations(groups []*workloadGroupAccum) []*pb.WorkloadNames
 		}
 		if rat := coresByNS[ns]; rat != nil {
 			entry.ComputeCores = biz.RoundRatHalfUpInt32(rat)
+			exact, _ := rat.Float64()
+			entry.ComputeCoresExact = proto.Float64(exact)
 		}
 		out = append(out, entry)
 	}
@@ -939,8 +1023,8 @@ func buildNamespaceAllocations(groups []*workloadGroupAccum) []*pb.WorkloadNames
 		if out[i].MemoryMib != out[j].MemoryMib {
 			return out[i].MemoryMib > out[j].MemoryMib
 		}
-		if out[i].ComputeCores != out[j].ComputeCores {
-			return out[i].ComputeCores > out[j].ComputeCores
+		if ci, cj := exactCoresValue(out[i]), exactCoresValue(out[j]); ci != cj {
+			return ci > cj
 		}
 		return out[i].Namespace < out[j].Namespace
 	})
@@ -950,25 +1034,34 @@ func buildNamespaceAllocations(groups []*workloadGroupAccum) []*pb.WorkloadNames
 // clusterCapacity returns cluster-wide allocatable memory and compute capacity across
 // all configured physical devices, withholding a dimension whenever any node, device,
 // or configured card lacks complete known capacity so denominators never shrink.
-func (s *WorkloadService) clusterCapacity(ctx context.Context) *pb.WorkloadClusterCapacity {
+// It also returns the set of configured MIG cards excluded from compute aggregation
+// (unverified profiles, incomplete occupancy, or placement conflicts) so namespace
+// numerators and cluster denominators always pair over the exact same verified cards.
+func (s *WorkloadService) clusterCapacity(ctx context.Context) (*pb.WorkloadClusterCapacity, *excludedCardSet) {
 	if s.source == nil {
-		return nil
+		return nil, nil
 	}
 	snapshot, err := s.source.Snapshot(ctx)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	inv := makeInventory(snapshot)
+	excludedMIG := &excludedCardSet{}
+	for _, group := range inv.physical.Groups {
+		if migGroupComputeExcluded(group) {
+			excludedMIG.add(&group.Members[0])
+		}
+	}
 	if !newOverviewCoverage(inv.nodeCoverage, "node", inv.physical.IncompleteNodes).Complete {
-		return nil
+		return nil, excludedMIG
 	}
 	if !newOverviewCoverage(inv.deviceCoverage, "device", inv.physical.IncompleteDevices).Complete {
-		return nil
+		return nil, excludedMIG
 	}
 	for i := range inv.physical.AcceleratorNodes {
 		n := &inv.physical.AcceleratorNodes[i]
 		if !newOverviewCoverage(n.DeviceCoverage, "device", inv.physical.UnresolvedOnNode[n.UID]).Complete {
-			return nil
+			return nil, excludedMIG
 		}
 	}
 	var (
@@ -983,11 +1076,11 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) *pb.WorkloadClust
 		// multi-member or unconfirmed board must withhold cluster capacity rather than
 		// shrinking the denominator and fabricating overcommit percentages.
 		if len(group.Members) != 1 {
-			return nil
+			return nil, excludedMIG
 		}
 		d := &group.Members[0]
 		if d.Configured == nil {
-			return nil
+			return nil, excludedMIG
 		}
 		if !*d.Configured {
 			continue
@@ -998,14 +1091,16 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) *pb.WorkloadClust
 		} else {
 			memComplete = false
 		}
-		if r, ok := d.ComputeCapacityShare.Rat(); ok && r.Sign() > 0 {
-			computeShareRat.Add(computeShareRat, r)
-		} else {
-			computeComplete = false
+		if !migGroupComputeExcluded(group) {
+			if r, ok := d.ComputeCapacityShare.Rat(); ok && r.Sign() > 0 {
+				computeShareRat.Add(computeShareRat, r)
+			} else {
+				computeComplete = false
+			}
 		}
 	}
 	if configuredCards == 0 {
-		return nil
+		return nil, excludedMIG
 	}
 	out := &pb.WorkloadClusterCapacity{}
 	if memComplete && memBytes.Sign() > 0 {
@@ -1019,9 +1114,9 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) *pb.WorkloadClust
 		}
 	}
 	if out.MemoryMib == nil && out.ComputeCores == nil {
-		return nil
+		return nil, excludedMIG
 	}
-	return out
+	return out, excludedMIG
 }
 
 func wholeInt64(value resource.Quantity, divide int64) *int64 {

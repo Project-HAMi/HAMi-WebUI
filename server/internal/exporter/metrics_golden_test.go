@@ -80,6 +80,28 @@ func TestMetricsContractGoldens(t *testing.T) {
 					"mode":     {State: resourceview.Known},
 				},
 			},
+			{
+				Identity:             resourceview.DeviceIdentity{Node: "node-1", NodeUID: "node-uid-1", Provider: biz.NvidiaGPUDevice, DeviceID: "GPU-mig-1"},
+				Kind:                 "physical",
+				Vendor:               "nvidia",
+				Model:                "NVIDIA A100",
+				UUID:                 proto.String("GPU-mig-1"),
+				Resource:             "nvidia.com/gpu",
+				Mode:                 "mig",
+				Configured:           proto.Bool(true),
+				SlotsCapacity:        knownResource("7", "slots"),
+				ComputeCapacityShare: knownResource("1", "share"),
+				ComputeSlicesTotal:   7,
+				MemoryCapacityBytes:  knownResource("42949672960", "bytes"),
+				AllocationCoverage:   completeCoverage("occupancy", "hami", 0),
+				States: map[string]*viewv1.FieldState{
+					"kind":     {State: resourceview.Known},
+					"model":    {State: resourceview.Known},
+					"uuid":     {State: resourceview.Known},
+					"resource": {State: resourceview.Known},
+					"mode":     {State: resourceview.Known},
+				},
+			},
 		},
 	}
 

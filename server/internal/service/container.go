@@ -404,6 +404,10 @@ func containerDevices(devices biz.ContainerDevices, ids []string) []*pb.Containe
 			start, size := device.MigPlacement.Start, device.MigPlacement.Size
 			item.MigStart, item.MigSize = &start, &size
 		}
+		if device.MigComputeSlices > 0 && device.MigTotalComputeSlices > 0 {
+			n, d := device.MigComputeSlices, device.MigTotalComputeSlices
+			item.MigComputeSlices, item.MigTotalComputeSlices = &n, &d
+		}
 		result = append(result, item)
 	}
 	return result

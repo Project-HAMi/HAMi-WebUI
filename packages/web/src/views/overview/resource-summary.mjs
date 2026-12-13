@@ -82,6 +82,12 @@ function readUtilizationGauge(base, ratio, inventoryStatus) {
 }
 
 export function readOverviewGauges(summary, inventoryStatus = 'ready') {
+  const computeAllocDevices = Number.isSafeInteger(summary?.computeAllocationDevices)
+    ? summary.computeAllocationDevices
+    : undefined;
+  const computeAllocMigExcluded = Number.isSafeInteger(summary?.computeAllocationMigExcluded) && summary.computeAllocationMigExcluded > 0
+    ? summary.computeAllocationMigExcluded
+    : 0;
   return [
     readPairedGauge(
       {
@@ -90,6 +96,8 @@ export function readOverviewGauges(summary, inventoryStatus = 'ready') {
         titleKey: 'dashboard.computeAllocRate',
         descriptionKey: 'dashboard.computeAllocRateDescription',
         detailMode: 'value',
+        includedDevices: computeAllocDevices,
+        migExcluded: computeAllocMigExcluded,
       },
       summary?.computeAllocatedRatio,
       summary?.computeCapacityRatio,

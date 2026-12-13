@@ -58,6 +58,14 @@ message GPUReply {
   optional MigInstanceMemory mig_instance_memory = 26;
   // Original node-registration ID before a legacy provider (e.g. DCU) rewrites uuid to physical serial.
   optional string registration_id = 27;
+  // Whether the hosting node is both Ready and schedulable (not cordoned).
+  optional bool node_schedulable = 28;
+  // Exact compute allocation percentage when fractional slices (e.g. MIG n/D)
+  // would otherwise lose precision in integer core_used.
+  optional double core_used_exact = 29;
+  // Verified MIG compute slice allocation numerator (n) and denominator (D).
+  optional int32 mig_compute_slices_used = 30;
+  optional int32 mig_compute_slices_total = 31;
 }
 
 message MigInstanceMemory {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"math/big"
 	"slices"
 	"sort"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 	"vgpu/internal/provider/metax"
+	"vgpu/internal/provider/nvidia"
 	"vgpu/internal/resourceview"
 )
 
@@ -143,6 +145,7 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 	}
 	snapshot, inv := s.loadOptionalSnapshot(ctx)
 	obsMeta := observedDeviceMetaByKey(snapshot, inv)
+	nodeSchedulable := s.nodeSchedulableLookup(ctx, snapshot)
 
 	lookup := newCardReservationLookup(s.pod, deviceInfos)
 	if filters.NodeUid != "" {
@@ -204,6 +207,7 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 			regID := device.RegistrationID
 			gpu.RegistrationId = &regID
 		}
+		gpu.NodeSchedulable = nodeSchedulable(device)
 
 		reservation, complete, hasInit, err := lookup.resolve(ctx, device, filters.NodeUid != "")
 		if err != nil {
@@ -214,6 +218,7 @@ func (s *CardService) GetAllGPUs(ctx context.Context, req *pb.GetAllGpusReq) (*p
 			complete = &incomplete
 		}
 		applyCardReservation(gpu, reservation, complete, hasInit, false)
+		applyMigComputeAllocation(gpu, device, reservation)
 
 		res.List = append(res.List, gpu)
 	}
@@ -271,12 +276,14 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 		MigProfiles:       migProfiles(device.MigProfiles),
 		TelemetryDeviceId: phys.telemetryDeviceID,
 	}
+	var res biz.DeviceReservation
 	if device.AliasId != "" {
 		lookup := newCardReservationLookup(s.pod, devices)
 		reservation, complete, hasInit, err := lookup.resolve(ctx, device, true)
 		if err != nil {
 			return nil, err
 		}
+		res = reservation
 		applyCardReservation(reply, reservation, complete, hasInit, true)
 	} else {
 		coreKnown := false
@@ -288,10 +295,12 @@ func (s *CardService) getDevice(ctx context.Context, deviceID, nodeUID string, r
 		complete := false
 		reply.NodeAllocationComplete = &complete
 	}
+	applyMigComputeAllocation(reply, device, res)
 	if device.RegistrationID != "" && device.RegistrationID != device.Id {
 		regID := device.RegistrationID
 		reply.RegistrationId = &regID
 	}
+	reply.NodeSchedulable = s.nodeSchedulableLookup(ctx, snapshot)(device)
 	if phys.found {
 		obs := phys.obs
 		if util, ok := obs.UtilizationRatio.KnownValue(); ok {
@@ -344,6 +353,49 @@ type observedDeviceMeta struct {
 	model                string
 	healthy              *bool
 	allocationIncomplete bool
+}
+
+func (s *CardService) nodeSchedulableLookup(ctx context.Context, snapshot *resourceview.Snapshot) func(*biz.DeviceInfo) *bool {
+	byUID, byName := map[string]*bool{}, map[string]*bool{}
+	if snapshot != nil {
+		for i := range snapshot.Nodes {
+			n := &snapshot.Nodes[i]
+			sched := n.Schedulable != nil && *n.Schedulable && n.Ready != nil && *n.Ready
+			if n.UID != "" {
+				byUID[string(n.UID)] = &sched
+			}
+			if n.Name != "" {
+				byName[n.Name] = &sched
+			}
+		}
+	} else if s.node != nil {
+		if nodes, err := s.node.ListAllNodes(ctx); err == nil {
+			for _, n := range nodes {
+				if n == nil {
+					continue
+				}
+				sched := n.IsSchedulable && n.IsReady
+				if n.Uid != "" {
+					byUID[n.Uid] = &sched
+				}
+				if n.Name != "" {
+					byName[n.Name] = &sched
+				}
+			}
+		}
+	}
+	return func(device *biz.DeviceInfo) *bool {
+		if device == nil {
+			return nil
+		}
+		if device.NodeUid != "" {
+			return byUID[device.NodeUid]
+		}
+		if device.NodeName != "" {
+			return byName[device.NodeName]
+		}
+		return nil
+	}
 }
 
 type observedDeviceMetaIndex map[resourceview.DeviceIdentity]observedDeviceMeta
@@ -591,6 +643,49 @@ func (s *CardService) devicePhysicalSnapshot(snapshot *resourceview.Snapshot, in
 		}
 	}
 	return devicePhysicalSnapshotResult{}
+}
+
+func applyMigComputeAllocation(gpu *pb.GPUReply, device *biz.DeviceInfo, res biz.DeviceReservation) {
+	if gpu == nil || device == nil || device.Mode != "mig" {
+		return
+	}
+	markUnknown := func() {
+		known := false
+		gpu.CoreUsed = 0
+		gpu.CoreUsedKnown = &known
+	}
+	spec, verified := nvidia.VerifiedBizMigComputeSlices(device.MigProfiles, device.Count)
+	if !verified {
+		gpu.CoreTotal = 0
+		markUnknown()
+		return
+	}
+	total := spec.TotalSlices
+	gpu.MigComputeSlicesTotal = &total
+	gpu.CoreTotal = 100
+	if !gpu.GetCoreUsedKnown() || res.CoreUnknown || res.MigPlacementConflict {
+		markUnknown()
+		return
+	}
+	rat := res.CoreRat
+	if rat == nil {
+		if res.Slots == 0 {
+			rat = big.NewRat(0, 1)
+		} else {
+			markUnknown()
+			return
+		}
+	}
+	slicesRat := new(big.Rat).Mul(rat, big.NewRat(int64(total), 100))
+	if !slicesRat.IsInt() || slicesRat.Sign() < 0 || slicesRat.Num().Int64() > int64(total) {
+		markUnknown()
+		return
+	}
+	usedSlices := int32(slicesRat.Num().Int64())
+	exactPct, _ := rat.Float64()
+	gpu.MigComputeSlicesUsed = &usedSlices
+	gpu.CoreUsedExact = &exactPct
+	gpu.CoreUsed = biz.RoundRatHalfUpInt32(rat)
 }
 
 func migProfiles(profiles []biz.MigProfile) []*pb.MigProfile {

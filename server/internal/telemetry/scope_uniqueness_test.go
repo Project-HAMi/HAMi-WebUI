@@ -109,3 +109,25 @@ func TestContainerMemoryTrendQueryStaysCompactUnderLargeExternalScope(t *testing
 		}
 	}
 }
+
+func TestPhysicalComputeAllocationTrendRequiresSameSourceMigMarker(t *testing.T) {
+	specs := buildPhysicalTrendSpecs(nil)
+	var computeQuery string
+	for _, spec := range specs {
+		if spec.metric == "compute_allocation_percent" {
+			rendered, err := spec.query.Render(prom.Scope{})
+			if err != nil {
+				t.Fatalf("render compute_allocation_percent: %v", err)
+			}
+			computeQuery = rendered
+			break
+		}
+	}
+	if computeQuery == "" {
+		t.Fatal("compute_allocation_percent spec not found")
+	}
+	wantClause := `(hami_webui_device_info{device_kind="physical",configured="true",mode="mig"}) and ignoring (configured, mode, resource, device_no, driver_version) (((hami_webui_device_compute_slices_capacity`
+	if !strings.Contains(computeQuery, wantClause) {
+		t.Fatalf("compute_allocation_percent query must gate MIG info against compute_slices_capacity with same-source ignoring(...), got:\n%s", computeQuery)
+	}
+}

@@ -823,8 +823,19 @@ func buildPhysicalTrendSpecs(extraMatchers []prom.Matcher) []namedTrendSpec {
 
 	unknownOcc := metricSeries("compute_unknown_occupancies")
 	allInfo := metricSeries("info")
+	nonMigInfo := metricSeries("info", prom.Eq("configured", "true"), prom.Neq("mode", "mig"))
+	// Legacy schema-2 MIG compute series before verified slice fractions lack
+	// hami_webui_device_compute_slices_capacity, so gating mode="mig" on it
+	// excludes historical rounded 15%/29%/43% points at the exact timestamp boundary.
+	// Match via ignoring the info-only labels so scrape-producer labels (job, instance,
+	// external labels) must match the same source.
+	verifiedMigInfo := prom.And(
+		metricSeries("info", prom.Eq("configured", "true"), prom.Eq("mode", "mig")),
+		prom.Cmp(prom.CmpGt, uniqueSeries(metricSeries("compute_slices_capacity")), prom.Scalar(0)),
+		prom.Ignoring("configured", "mode", "resource", "device_no", "driver_version"),
+	)
 	configuredInfo := prom.And(
-		metricSeries("info", prom.Eq("configured", "true")),
+		prom.Or(nonMigInfo, verifiedMigInfo),
 		prom.Cmp(prom.CmpEq, prom.Count(allInfo, groupLabels...), prom.Scalar(1)),
 		prom.On(groupLabels...),
 	)

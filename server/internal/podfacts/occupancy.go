@@ -15,6 +15,8 @@ type Occupancy struct {
 	PodUID                           types.UID
 	Source, Node, Resource, DeviceID string
 	Quantities                       map[string]Quantity
+	PlacementMask                    uint32
+	PlacementConflict                bool
 	Complete                         bool
 }
 type occupancyKey struct {
@@ -190,6 +192,56 @@ func EffectiveOccupancies(f *Facts) []Occupancy {
 			}
 			row.Quantities[field] = Quantity{Value: &peak, Unit: unit, State: known(key.source, "pod")}
 		}
+		// Track concurrent hardware placement masks (e.g. MIG) per active Pod phase
+		// so overlapping placements invalidate discrete-slice totals while sequential
+		// init-to-app reuse does not create false conflicts.
+		cMasks := make(map[string]uint32, len(containers))
+		var initPhase []Container
+		var sidecarMask, appMask, unionMask uint32
+		for _, c := range containers {
+			var cm uint32
+			for _, set := range c.Allocations {
+				if set.Source.Source != key.source {
+					continue
+				}
+				for _, r := range set.Records {
+					if r.NodeUID != key.nodeUID || r.Node != key.node || r.Resource != key.resource || r.DeviceID != key.device || r.PlacementMask == 0 {
+						continue
+					}
+					if cm&r.PlacementMask != 0 {
+						row.PlacementConflict = true
+					}
+					cm |= r.PlacementMask
+				}
+			}
+			cMasks[c.Key.Name] = cm
+			unionMask |= cm
+			switch c.Kind {
+			case Init, NativeSidecar:
+				initPhase = append(initPhase, c)
+			case Regular:
+				if appMask&cm != 0 {
+					row.PlacementConflict = true
+				}
+				appMask |= cm
+			}
+		}
+		sort.Slice(initPhase, func(i, j int) bool { return initPhase[i].Index < initPhase[j].Index })
+		for _, c := range initPhase {
+			cm := cMasks[c.Key.Name]
+			if c.Kind == NativeSidecar {
+				if sidecarMask&cm != 0 {
+					row.PlacementConflict = true
+				}
+				sidecarMask |= cm
+			} else if sidecarMask&cm != 0 {
+				row.PlacementConflict = true
+			}
+		}
+		if sidecarMask&appMask != 0 {
+			row.PlacementConflict = true
+		}
+		row.PlacementMask = unionMask
 		result = append(result, row)
 	}
 	return result

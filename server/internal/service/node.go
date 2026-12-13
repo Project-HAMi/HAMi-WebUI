@@ -12,6 +12,7 @@ import (
 
 	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
+	"vgpu/internal/provider/nvidia"
 	"vgpu/internal/resourceview"
 )
 
@@ -130,21 +131,31 @@ func (s *NodeService) buildNodeReply(node *biz.Node, reservations map[biz.Device
 	coreRat := new(big.Rat)
 	for _, device := range node.Devices {
 		nodeReply.Type = append(nodeReply.Type, device.Type)
+		isMIG := device.Mode == "mig"
+		migComputeVerified := false
+		if isMIG {
+			_, migComputeVerified = nvidia.VerifiedBizMigComputeSlices(device.MigProfiles, device.Count)
+		}
+		includeCompute := !isMIG || migComputeVerified
 		if !device.Unconfigured {
 			vgpuTotal += device.Count
-			coreTotal += device.EffectiveCoreTotal()
+			if includeCompute {
+				coreTotal += device.EffectiveCoreTotal()
+			}
 			memoryTotal += device.Devmem
 		}
 		key := biz.DeviceReservationKey{NodeUID: device.NodeUid, DeviceID: device.AliasId}
 		reservation := reservations[key]
 		vgpuUsed += reservation.Slots
-		if reservation.CoreRat != nil {
-			coreRat.Add(coreRat, reservation.CoreRat)
-		} else {
-			coreRat.Add(coreRat, big.NewRat(int64(reservation.Cores), 1))
-		}
-		if reservation.CoreUnknown {
-			coreUsedKnown = false
+		if includeCompute {
+			if reservation.CoreRat != nil {
+				coreRat.Add(coreRat, reservation.CoreRat)
+			} else {
+				coreRat.Add(coreRat, big.NewRat(int64(reservation.Cores), 1))
+			}
+			if reservation.CoreUnknown || reservation.MigPlacementConflict {
+				coreUsedKnown = false
+			}
 		}
 		memoryUsed += reservation.MemoryMiB
 	}

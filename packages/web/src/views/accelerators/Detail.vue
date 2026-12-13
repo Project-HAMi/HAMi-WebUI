@@ -247,6 +247,7 @@
         :containers="cardContainers"
         :total-containers="splitTotal"
         :truncated="splitTruncated"
+        :health-status="headerHealthStatus"
         :status="splitStatus"
         :show-chart="hasKnownSplitMode"
         :show-shared-count="false"
@@ -352,7 +353,7 @@ import { deviceWording, isNpuVendor } from '@/components/device-copy.mjs';
 import { getSplitIcon, getSplitModeKey } from '@/components/split-mode.mjs';
 import { buildAllocationOptions, findAscendModel, getDeviceConfigStateKey } from './device-config-display.mjs';
 import NpuAllocationOption from './components/NpuAllocationOption.vue';
-import { cardHealthDisplay } from './card-health.mjs';
+import { cardHealth, cardHealthDisplay } from './card-health.mjs';
 import DeviceSplit from '@/components/DeviceSplit.vue';
 import { parseDeviceSplitPage } from '@/components/device-split.mjs';
 
@@ -490,6 +491,9 @@ watch(detail, async (card, _, onCleanup) => {
     if (!controller.signal.aborted) headerHealth.value = {};
   }
 });
+const headerHealthStatus = computed(() => (
+  isDetailReady.value && headerHealth.value ? cardHealth(headerHealth.value) : ''
+));
 const headerStatusDisplay = computed(() =>
   isDetailReady.value && headerHealth.value
     ? cardHealthDisplay(headerHealth.value, t)
@@ -561,8 +565,26 @@ const toFiniteNumber = (value) => {
   return Number.isFinite(num) ? num : undefined;
 };
 
+const isMigDevice = computed(() => isDetailReady.value && detail.value?.mode === 'mig');
+const migComputeSlicesTotal = computed(() => {
+  if (!isMigDevice.value || detail.value?.unconfigured) return undefined;
+  const total = toFiniteNumber(detail.value?.migComputeSlicesTotal);
+  return total !== undefined && total > 0 ? Math.trunc(total) : undefined;
+});
+const migComputeSlicesUsed = computed(() => {
+  if (!migComputeSlicesTotal.value || detail.value?.isExternal || detail.value?.nodeAllocationComplete === false || detail.value?.coreUsedKnown === false) {
+    return undefined;
+  }
+  const used = toFiniteNumber(detail.value?.migComputeSlicesUsed);
+  return used !== undefined && used >= 0 ? Math.trunc(used) : undefined;
+});
 const computeTotalText = computed(() => {
   if (!isDetailReady.value || detail.value?.unconfigured) return '--';
+  if (isMigDevice.value) {
+    return migComputeSlicesTotal.value
+      ? t('card.split.sliceCountTotal', { total: migComputeSlicesTotal.value }, migComputeSlicesTotal.value)
+      : '--';
+  }
   const total = toFiniteNumber(detail.value?.coreTotal);
   return total === undefined || total <= 0 ? '--' : `${roundToDecimal(total / 100, 2)}`;
 });
@@ -589,21 +611,35 @@ const computeAllocUncounted = computed(() => {
   return detail.value.coreUsedKnown === false ? null : 0;
 });
 
-const computeAllocUsedRaw = computed(() => (
-  !isDetailReady.value || detail.value?.isExternal || detail.value?.unconfigured || detail.value?.nodeAllocationComplete === false
-    ? undefined
-    : toFiniteNumber(detail.value?.coreUsed)
-));
+const computeAllocUsedRaw = computed(() => {
+  if (!isDetailReady.value || detail.value?.isExternal || detail.value?.unconfigured || detail.value?.nodeAllocationComplete === false) {
+    return undefined;
+  }
+  if (isMigDevice.value) {
+    if (!migComputeSlicesTotal.value || detail.value?.coreUsedKnown === false) return undefined;
+    const exact = toFiniteNumber(detail.value?.coreUsedExact);
+    if (exact !== undefined) return exact;
+    return migComputeSlicesUsed.value !== undefined
+      ? (migComputeSlicesUsed.value / migComputeSlicesTotal.value) * 100
+      : undefined;
+  }
+  return toFiniteNumber(detail.value?.coreUsed);
+});
 
 const computeAllocNothingCounted = computed(() =>
-  isNothingCounted(computeAllocUsedRaw.value, computeAllocUncounted.value),
+  !isMigDevice.value && isNothingCounted(computeAllocUsedRaw.value, computeAllocUncounted.value),
 );
 
-const computeAllocUsedText = computed(() =>
-  computeAllocNothingCounted.value
+const computeAllocUsedText = computed(() => {
+  if (isMigDevice.value) {
+    return migComputeSlicesTotal.value && migComputeSlicesUsed.value !== undefined
+      ? t('card.split.migSliceFraction', { used: migComputeSlicesUsed.value, total: migComputeSlicesTotal.value })
+      : '--';
+  }
+  return computeAllocNothingCounted.value
     ? '--'
-    : formatUsedValue(computeAllocUsedRaw.value, '', 100, 2),
-);
+    : formatUsedValue(computeAllocUsedRaw.value, '', 100, 2);
+});
 
 const computeUsageRatioRaw = computed(() => (
   isDetailReady.value ? toFiniteNumber(detail.value?.utilizationRatio) : undefined
@@ -698,6 +734,9 @@ const memoryAllocPercentProgressRounded = computed(() => roundPercentForProgress
 const memoryUsagePercentProgressRounded = computed(() => roundPercentForProgress(memoryUsagePercentProgress.value));
 
 const computeAllocNote = computed(() => {
+  if (isMigDevice.value) {
+    return migComputeSlicesTotal.value ? '' : t('card.detail.migComputeNotSoftQuota');
+  }
   if (computeAllocNothingCounted.value) return nothingCountedMessage(t, computeAllocUncounted.value);
   return isLowerBound(computeAllocUncounted.value) ? lowerBoundMessage(t, computeAllocUncounted.value) : '';
 });

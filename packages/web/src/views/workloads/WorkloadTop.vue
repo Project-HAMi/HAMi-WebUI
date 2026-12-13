@@ -116,7 +116,7 @@
           </div>
         </template>
         <div v-else class="ns-dist__empty">
-          {{ rankStatus === 'error' ? $t('dashboard.metricQueryFailed') : $t('task.group.noAllocation') }}
+          {{ emptyStateText }}
         </div>
       </div>
     </block-box>
@@ -293,6 +293,15 @@ const isOvercommitted = computed(() => allocationProjection.value.isOvercommitte
 const hasPartial = computed(() => allocationProjection.value.hasPartial);
 const partialNote = computed(() => t(nsMetric.value === 'memory' ? 'task.group.namespacePartialMemory' : 'task.group.namespacePartialCompute'));
 const nsRows = computed(() => allocationProjection.value.rows);
+const emptyStateText = computed(() => {
+  if (rankStatus.value === REQUEST_STATUS.ERROR) {
+    return t('dashboard.metricQueryFailed');
+  }
+  if (allocationProjection.value.emptyReason === 'no_reportable_compute') {
+    return t('task.group.noComputeAllocationData');
+  }
+  return t('task.group.noAllocation');
+});
 const unallocatedValue = computed(() => allocationProjection.value.unallocatedValue);
 const unknownRemainderValue = computed(() => allocationProjection.value.unknownRemainderValue);
 const unallocatedText = computed(() => (

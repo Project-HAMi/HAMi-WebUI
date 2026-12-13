@@ -65,6 +65,7 @@ type DeviceReservation struct {
 	Slots, Cores, MemoryMiB, CoreUnknownCount int32
 	CoreRat                                   *big.Rat
 	CoreUnknown, HasInit                      bool
+	MigPlacementConflict                      bool
 }
 
 // NodeHolders contains only allocations attributable to the requested Node UID.
@@ -246,11 +247,24 @@ type DeviceReservationKey struct {
 	DeviceID string
 }
 
+// MigPlacementMask encodes [start, start+size) into a 32-bit slot mask.
+func MigPlacementMask(start, size int32) (uint32, bool) {
+	const maxSlots = 32
+	if start < 0 || size <= 0 || start+size > maxSlots {
+		return 0, false
+	}
+	if size == maxSlots {
+		return ^uint32(0), true
+	}
+	return ((uint32(1) << uint(size)) - 1) << uint(start), true
+}
+
 // AggregateDeviceReservations totals container allocations across all device
 // aliases in a single O(C) pass, retaining exact rational compute sums on each
 // entry before rounding.
 func AggregateDeviceReservations(containers []*Container) map[DeviceReservationKey]DeviceReservation {
 	res := make(map[DeviceReservationKey]DeviceReservation)
+	usedMasks := make(map[DeviceReservationKey]uint32)
 	for _, ctr := range containers {
 		if ctr == nil {
 			continue
@@ -266,19 +280,30 @@ func AggregateDeviceReservations(containers []*Container) map[DeviceReservationK
 			if cd.CoreAllocationUnknown || cd.ComputeUnlimited {
 				entry.CoreUnknown = true
 				entry.CoreUnknownCount++
+			} else {
+				if entry.CoreRat == nil {
+					entry.CoreRat = new(big.Rat)
+				}
+				entry.CoreRat.Add(entry.CoreRat, ExactDeviceCoreRat(cd))
 			}
-			if entry.CoreRat == nil {
-				entry.CoreRat = new(big.Rat)
+			if cd.Shape == SplitShapeMig {
+				if mask, ok := MigPlacementMask(cd.MigPlacement.Start, cd.MigPlacement.Size); ok {
+					if usedMasks[key]&mask != 0 {
+						entry.MigPlacementConflict = true
+						entry.CoreUnknown = true
+					}
+					usedMasks[key] |= mask
+				}
 			}
-			entry.CoreRat.Add(entry.CoreRat, ExactDeviceCoreRat(cd))
 			res[key] = entry
 		}
 	}
 	for key, entry := range res {
-		if entry.CoreRat != nil {
-			entry.Cores = RoundRatHalfUpInt32(entry.CoreRat)
-			res[key] = entry
+		if entry.CoreRat == nil {
+			entry.CoreRat = new(big.Rat)
 		}
+		entry.Cores = RoundRatHalfUpInt32(entry.CoreRat)
+		res[key] = entry
 	}
 	return res
 }

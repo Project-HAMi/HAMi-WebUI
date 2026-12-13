@@ -49,6 +49,8 @@ type ContainerDevice struct {
 	Template    string
 	// Where a MIG device sits in the GPU's placement space; Size 0 when absent.
 	MigPlacement          MigPlacement
+	MigComputeSlices      int32 // verified hardware compute slice count n for MIG, 0 when absent/unverified
+	MigTotalComputeSlices int32 // verified card compute slice denominator D for MIG, 0 when absent/unverified
 	ComputeUnlimited      bool
 	CoreAllocationUnknown bool
 	CoreReason            string

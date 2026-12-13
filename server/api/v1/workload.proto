@@ -71,6 +71,9 @@ message WorkloadNamespaceAllocation {
   int32 compute_cores = 4;
   bool cores_known = 5;
   bool memory_known = 6;
+  // Exact sum of allocated compute cores (100 = 1 whole card) before integer rounding,
+  // preserving fractional MIG slice shares across namespace totals.
+  optional double compute_cores_exact = 7;
 }
 
 // Cluster-wide allocatable capacity across all configured physical devices when

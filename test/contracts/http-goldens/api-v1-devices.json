@@ -17,7 +17,8 @@
       "unconfigured": false,
       "vendor": "NVIDIA",
       "migProfiles": [],
-      "telemetryDeviceId": ""
+      "telemetryDeviceId": "",
+      "nodeSchedulable": true
     }
   ]
 }

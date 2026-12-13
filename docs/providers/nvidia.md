@@ -40,10 +40,13 @@ The accelerator and workload pages draw how a GPU is divided right now. A MIG
 GPU is drawn in the placement space its plugin registered in `migProfiles`: a
 dashed slice can still take an instance of some profile, a hatched one fits
 none, and the summary lists how many instances of each profile would still fit
-if only that profile were placed. When an allocation on the GPU has no
-placement, such as one recorded before HAMi v2.10 or one whose record is
-unusable, the GPU is drawn by memory instead. A HAMi-core GPU shows its memory
-and compute quotas, since nothing is carved out.
+if only that profile were placed. When registered `migProfiles` or at least one
+known placement is available but another allocation lacks a usable placement
+(such as one recorded before HAMi v2.10 or one whose record is unusable), WebUI
+keeps the known placements visible, notes the unplaced occupancy, and hides
+remaining fit estimates rather than guessing. Only when neither `migProfiles`
+nor any placement is available does the GPU fall back to drawing by memory. A
+HAMi-core GPU shows its memory and compute quotas, since nothing is carved out.
 
 The layout is built from the workload list, so it has that list's limits:
 

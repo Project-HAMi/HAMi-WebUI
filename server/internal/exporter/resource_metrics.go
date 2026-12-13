@@ -38,6 +38,7 @@ func newResourceMetricCollector(generator *MetricsGenerator) *resourceMetricColl
 	for name, help := range map[string]string{
 		"device_slots_capacity":              "Known device allocation slot capacity; not a physical device count.",
 		"device_compute_capacity_ratio":      "Known configured compute capacity in normalized whole-device shares.",
+		"device_compute_slices_capacity":     "Verified discrete hardware compute slice count for a MIG device.",
 		"device_memory_capacity_bytes":       "Known registered schedulable memory capacity in bytes.",
 		"device_slots_allocated":             "Known observed effective HAMi Pod occupancy in slots; empty incomplete inventory is omitted, not zero.",
 		"device_compute_allocated_ratio":     "Effective HAMi Pod compute occupancy for a device with complete allocation evidence, in whole-device shares.",
@@ -94,14 +95,26 @@ func (c *resourceMetricCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 		resource, mode, configured := registrationLabels(group.Members)
 		emit("device_info", 1, resource, mode, configured, "", "")
+		isMIG := mode == "mig"
+		migComputeVerified := isMIG && device.ComputeSlicesTotal > 0
 		// Several registrations can identify the same physical hardware while
 		// exposing independent scheduling capacities. Their reservations cannot be
 		// added, or attributed to an arbitrary representative.
 		if len(group.Members) == 1 {
-			for name, quantity := range map[string]resourceview.Quantity{"device_slots_capacity": device.SlotsCapacity, "device_compute_capacity_ratio": device.ComputeCapacityShare, "device_memory_capacity_bytes": device.MemoryCapacityBytes} {
+			capacities := map[string]resourceview.Quantity{
+				"device_slots_capacity":        device.SlotsCapacity,
+				"device_memory_capacity_bytes": device.MemoryCapacityBytes,
+			}
+			if !isMIG || migComputeVerified {
+				capacities["device_compute_capacity_ratio"] = device.ComputeCapacityShare
+			}
+			for name, quantity := range capacities {
 				if value, known := quantity.KnownValue(); known {
 					emit(name, value)
 				}
+			}
+			if migComputeVerified {
+				emit("device_compute_slices_capacity", float64(device.ComputeSlicesTotal))
 			}
 		}
 		observation := group.Observation(func(member resourceview.Device) resourceview.DeviceObservation {
@@ -125,13 +138,15 @@ func (c *resourceMetricCollector) Collect(ch chan<- prometheus.Metric) {
 		if totals.Slots.Unknown == 0 {
 			emit("device_slots_allocated", totals.Slots.Sum.AsApproximateFloat64())
 		}
-		if totals.Compute.Unknown == 0 {
+		if (!isMIG || migComputeVerified) && totals.Compute.Unknown == 0 {
 			emit("device_compute_allocated_ratio", totals.Compute.Float64())
 		}
 		if totals.Memory.Unknown == 0 {
 			emit("device_memory_allocated_bytes", totals.Memory.Sum.AsApproximateFloat64())
 		}
-		emit("device_compute_unknown_occupancies", float64(totals.Compute.Unknown))
+		if !isMIG || migComputeVerified {
+			emit("device_compute_unknown_occupancies", float64(totals.Compute.Unknown))
+		}
 	}
 }
 

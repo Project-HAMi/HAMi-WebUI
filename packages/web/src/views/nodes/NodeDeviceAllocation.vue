@@ -30,16 +30,18 @@
             class="node-device__split"
             :device="entry.device"
             :containers="entry.containers"
+            :split="entry.split"
             show-device
             :health-status="entry.health"
+            :node-schedulable="nodeSchedulable"
             stack-summary
             :show-holders="false"
             :show-shared-count="false"
-            :show-chart="entry.allocationStatus === 'complete'"
-            :show-summary="entry.allocationStatus === 'complete'"
+            :show-chart="Boolean(entry.split)"
+            :show-summary="Boolean(entry.split)"
             strict-values
           >
-            <template v-if="entry.allocationStatus !== 'complete'" #chart>
+            <template v-if="!entry.split" #chart>
               <div class="node-device__state" role="status">
                 <dl v-if="knownAllocation(entry).length" class="node-device__known-values">
                   <div v-for="value in knownAllocation(entry)" :key="value.key">
@@ -53,7 +55,7 @@
               </div>
             </template>
             <template #footer>
-              <span v-if="entry.allocationStatus !== 'initReservation' || entry.containerCount">{{ occupancyText(entry) }}</span>
+              <span v-if="showOccupancyFooter(entry)">{{ occupancyText(entry) }}</span>
               <button
                 v-if="entry.containerCount > 0"
                 type="button"
@@ -103,15 +105,17 @@
         <DeviceSplit
           :device="selected.device"
           :containers="selected.containers"
+          :split="selected.split"
           show-device
           :health-status="selected.health"
+          :node-schedulable="nodeSchedulable"
           stack-summary
-          :show-chart="selected.allocationStatus === 'complete'"
-          :show-summary="selected.allocationStatus === 'complete'"
+          :show-chart="Boolean(selected.split)"
+          :show-summary="Boolean(selected.split)"
           :show-shared-count="false"
           strict-values
         >
-          <template v-if="selected.allocationStatus !== 'complete'" #chart>
+          <template v-if="!selected.split" #chart>
             <p class="node-occupancy__count">{{ occupancyText(selected) }}</p>
             <p class="node-occupancy__notice" role="status">{{ t(`node.allocation.${selected.allocationStatus}`) }}</p>
           </template>
@@ -128,9 +132,10 @@ import { ChevronDownIcon, ChevronRightIcon, CloseIcon } from 'tdesign-icons-vue-
 import RefreshButton from '@/components/RefreshButton.vue';
 import DeviceSplit from '@/components/DeviceSplit.vue';
 import useNodeDeviceAllocation from './useNodeDeviceAllocation';
-import { readAllocationNumber } from './node-device-allocation.mjs';
+import { readAllocationNumber, resolveNodeSchedulable } from './node-device-allocation.mjs';
 
 const props = defineProps({ node: { type: Object, default: null } });
+const nodeSchedulable = computed(() => resolveNodeSchedulable(props.node));
 const { t } = useI18n();
 const { entries, status, retry } = useNodeDeviceAllocation(computed(() => props.node));
 const expanded = ref(false);
@@ -159,13 +164,18 @@ const knownAllocation = (entry) => {
   if (partial && !(readAllocationNumber(entry.device.vgpuUsed) > 0)) return [];
   const values = [];
   if (memory !== undefined) values.push({ key: 'memory', label: partial ? 'node.allocation.knownMemory' : 'node.allocation.allocatedMemory', text: memoryText(memory) });
-  if (entry.device.coreUsedKnown === true && compute !== undefined) {
+  if (entry.device.mode !== 'mig' && entry.device.coreUsedKnown === true && compute !== undefined) {
     const occupied = readAllocationNumber(entry.device.vgpuUsed) !== 0 || entry.containerCount > 0;
-    const unlimited = compute === 0 && occupied && allocationsOf(entry).some((allocation) =>
+    const unlimitedCount = allocationsOf(entry).filter((allocation) =>
       allocation.allocationShape === 'soft' && allocation.allocatedCoresKnown === true
-        && readAllocationNumber(allocation.allocatedCores) === 0);
-    if (compute > 0 || !occupied || unlimited) {
-      values.push({ key: 'compute', label: partial ? 'node.allocation.knownCompute' : 'node.allocation.allocatedCompute', text: unlimited ? t('common.notLimited') : `${numberText(compute)}%` });
+        && readAllocationNumber(allocation.allocatedCores) === 0).length;
+    const unlimitedOnly = compute === 0 && occupied && unlimitedCount > 0;
+    if (compute > 0 || !occupied || unlimitedOnly) {
+      let text = unlimitedOnly ? t('common.notLimited') : `${numberText(compute)}%`;
+      if (compute > 0 && unlimitedCount > 0) {
+        text = `${text}${t('card.split.separator')}${t('card.split.unlimitedCount', { count: unlimitedCount })}`;
+      }
+      values.push({ key: 'compute', label: partial ? 'node.allocation.knownCompute' : 'node.allocation.allocatedCompute', text });
     }
   }
   return values;
@@ -173,6 +183,11 @@ const knownAllocation = (entry) => {
 const profiles = (entry) => [...new Set(allocationsOf(entry)
   .map((allocation) => allocation.template)
   .filter((name) => typeof name === 'string' && name.trim()))];
+const showOccupancyFooter = (entry) => {
+  if (entry.allocationStatus === 'initReservation' && !entry.containerCount) return false;
+  if (entry.split?.kind === 'mig' && entry.allocationStatus === 'complete' && entry.containerCount === 0) return false;
+  return true;
+};
 const occupancyText = (entry) => {
   if (entry.containerCount === undefined) return t('node.allocation.occupancyUnknown');
   if (entry.allocationStatus !== 'complete') return t('node.allocation.knownWorkloads', { count: entry.containerCount }, entry.containerCount);

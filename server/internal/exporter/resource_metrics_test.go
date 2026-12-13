@@ -365,3 +365,46 @@ func TestPhysicalMetricSeriesDistinguishNodeRecreation(t *testing.T) {
 		}
 	}
 }
+
+func TestMIGDeviceOmitsSoftQuotaComputeMetrics(t *testing.T) {
+	known := &viewv1.FieldState{State: resourceview.Known}
+	id := resourceview.DeviceIdentity{Node: "n", NodeUID: "u", Provider: "NVIDIA", DeviceID: "GPU-M"}
+	migCard := resourceview.Device{
+		Identity:             id,
+		Kind:                 "physical",
+		Vendor:               "nvidia",
+		UUID:                 proto.String("GPU-M"),
+		Mode:                 "mig",
+		Resource:             "nvidia.com/gpu",
+		Configured:           proto.Bool(true),
+		SlotsCapacity:        knownResource("7", "slots"),
+		ComputeCapacityShare: knownResource("1", "share"),
+		MemoryCapacityBytes:  knownResource("80Gi", "bytes"),
+		AllocationCoverage:   completeCoverage("occupancy", "hami", 1),
+		EffectiveOccupancies: []resourceview.EffectiveOccupancy{{
+			Device:                id,
+			PodUID:                "p1",
+			Source:                "hami",
+			SlotsAllocated:        knownResource("7", "slots"),
+			ComputeAllocatedShare: knownResource("1.05", "share"),
+			MemoryAllocatedBytes:  knownResource("70Gi", "bytes"),
+		}},
+		States: map[string]*viewv1.FieldState{
+			"kind": known, "mode": known, "resource": known, "uuid": known, "allocations": known,
+		},
+	}
+	metrics := scrapePhysicalLabels(t, migCard)
+	if metrics["hami_webui_device_info"]["mode"] != "mig" {
+		t.Fatalf("device_info mode = %q, want mig", metrics["hami_webui_device_info"]["mode"])
+	}
+	for _, kept := range []string{"hami_webui_device_slots_capacity", "hami_webui_device_memory_capacity_bytes", "hami_webui_device_memory_allocated_bytes", "hami_webui_device_slots_allocated"} {
+		if _, ok := metrics[kept]; !ok {
+			t.Fatalf("expected MIG metric %s to remain emitted", kept)
+		}
+	}
+	for _, omitted := range []string{"hami_webui_device_compute_capacity_ratio", "hami_webui_device_compute_allocated_ratio", "hami_webui_device_compute_unknown_occupancies"} {
+		if _, ok := metrics[omitted]; ok {
+			t.Fatalf("MIG device must not emit soft-quota compute metric %s", omitted)
+		}
+	}
+}

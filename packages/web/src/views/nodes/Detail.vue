@@ -317,7 +317,12 @@ const {
     }),
 });
 const allocationNode = computed(() => detailStatus.value === REQUEST_STATUS.READY
-  ? { uid: detail.value.uid, name: detail.value.name }
+  ? {
+      uid: detail.value.uid,
+      name: detail.value.name,
+      schedulable: detail.value.isSchedulable,
+      ready: detail.value.isReady,
+    }
   : null);
 const nodeVendor = computed(() => (
   detailStatus.value === REQUEST_STATUS.READY ? confirmedNodeVendor(detail.value) : ''

@@ -124,14 +124,23 @@ const workloadState = useInventorySource(
 );
 
 const cardGaugeConfig = computed(() =>
-  readOverviewGauges(inventoryState.value.data?.resourceSummary, inventoryState.value.status).map((item) => ({
-    ...item,
-    title: t(item.titleKey),
-    description: t(item.descriptionKey),
-    metricHelpLabel: t('dashboard.metricHelpLabel', {
-      metric: t(item.titleKey),
-    }),
-  })),
+  readOverviewGauges(inventoryState.value.data?.resourceSummary, inventoryState.value.status).map((item) => {
+    let asideNote = '';
+    if (item.id === 'compute-allocation' && item.migExcluded > 0) {
+      asideNote = item.includedDevices > 0
+        ? t('dashboard.computeAllocMigExcluded', { included: item.includedDevices, mig: item.migExcluded })
+        : t('dashboard.computeAllocMigOnly', { mig: item.migExcluded });
+    }
+    return {
+      ...item,
+      title: t(item.titleKey),
+      description: t(item.descriptionKey),
+      asideNote,
+      metricHelpLabel: t('dashboard.metricHelpLabel', {
+        metric: t(item.titleKey),
+      }),
+    };
+  }),
 );
 
 // Only detail links need the device registration list. Inventory totals and graphs can render on their own.

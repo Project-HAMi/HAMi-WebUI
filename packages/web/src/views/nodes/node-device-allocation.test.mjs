@@ -6,7 +6,7 @@ import {
   readAllocationNumber,
 } from './node-device-allocation.mjs';
 
-const node = { uid: 'node-uid', name: 'node-a' };
+const node = { uid: 'node-uid', name: 'node-a', schedulable: true, ready: true };
 const device = (overrides = {}) => ({
   uuid: 'gpu-a', nodeUid: node.uid, nodeName: node.name, mode: 'hami-core',
   memoryTotal: 81920, coreTotal: 100, memoryUsed: 4096, coreUsed: 20,
@@ -524,4 +524,80 @@ test('Hygon, MetaX, and MLU devices without a split mode reach complete allocati
   assert.equal(nvidiaMissingMode.allocationStatus, 'partial');
   const [unknownMode] = build([device({ vendor: 'HCU', mode: 'bogus' })], [container()]);
   assert.equal(unknownMode.allocationStatus, 'partial');
+});
+
+test('MIG cards on node detail do not depend on soft compute reconciliation and suppress fits when unschedulable or unhealthy', () => {
+  const migDev = device({
+    uuid: 'gpu-mig', vendor: 'NVIDIA', mode: 'mig',
+    memoryTotal: 81920, memoryUsed: 71680, coreTotal: 100, coreUsed: 105, coreUsedKnown: false, vgpuUsed: 7,
+    migProfiles: [{ name: '1g.10gb', placements: [0, 1, 2, 3, 4, 5, 6].map((start) => ({ start, size: 1 })) }],
+  });
+  const holders = [0, 1, 2, 3, 4, 5, 6].map((start) => container({
+    podUid: `pod-${start}`,
+    devices: [allocation({ id: 'gpu-mig', allocationShape: 'mig', template: '1g.10gb', allocatedMem: 10240, allocatedCores: 15, migStart: start, migSize: 1 })],
+  }));
+  const [fullMig] = build([migDev], holders);
+  assert.equal(fullMig.allocationStatus, 'complete');
+  assert.equal(fullMig.split.kind, 'mig');
+  assert.deepEqual(fullMig.split.fits, []);
+
+  const idleMig = device({
+    uuid: 'gpu-mig', vendor: 'NVIDIA', mode: 'mig',
+    memoryTotal: 81920, memoryUsed: 0, coreTotal: 0, coreUsed: 0, vgpuUsed: 0,
+    migProfiles: [{ name: '1g.10gb', placements: [0, 1, 2, 3, 4, 5, 6].map((start) => ({ start, size: 1 })) }],
+  });
+  const [cordoned] = buildNodeDeviceAllocations({
+    node: { ...node, schedulable: false, ready: true },
+    devices: [idleMig],
+    containers: [],
+  });
+  assert.equal(cordoned.allocationStatus, 'complete');
+  assert.equal(cordoned.split.fits, undefined);
+
+  // Unreachable node (schedulable=true, ready=undefined) must not advertise fits.
+  const [unreachable] = buildNodeDeviceAllocations({
+    node: { uid: node.uid, name: node.name, schedulable: true, ready: undefined },
+    devices: [idleMig],
+    containers: [],
+  });
+  assert.equal(unreachable.allocationStatus, 'complete');
+  assert.equal(unreachable.split.fits, undefined);
+  assert.ok(unreachable.split.cells.every((cell) => cell.state === 'unknown'));
+
+  const [unhealthy] = buildNodeDeviceAllocations({
+    node: { ...node, schedulable: true, ready: true },
+    devices: [idleMig],
+    containers: [],
+    physicalInventory: {
+      nodes: [{ name: node.name, uid: node.uid }],
+      devices: [{ node: node.name, provider: 'NVIDIA', deviceId: 'gpu-mig', healthy: false }],
+    },
+  });
+  assert.equal(unhealthy.allocationStatus, 'complete');
+  assert.equal(unhealthy.health, 'unhealthy');
+  assert.equal(unhealthy.split.fits, undefined);
+
+  // Mixed placed and unplaced MIG reservations keep the known placement block while suppressing fits.
+  const partialMigDev = device({
+    uuid: 'gpu-mig-partial', vendor: 'NVIDIA', mode: 'mig',
+    memoryTotal: 81920, memoryUsed: 20480, coreTotal: 100, coreUsed: 30, coreUsedKnown: false, vgpuUsed: 2,
+    migProfiles: [{ name: '1g.10gb', placements: [0, 1, 2, 3, 4, 5, 6].map((start) => ({ start, size: 1 })) }],
+  });
+  const [partialMig] = build([partialMigDev], [
+    container({
+      podUid: 'pod-placed',
+      devices: [allocation({ id: 'gpu-mig-partial', allocationShape: 'mig', template: '1g.10gb', allocatedMem: 10240, allocatedCores: 15, migStart: 0, migSize: 1 })],
+    }),
+    container({
+      podUid: 'pod-unplaced',
+      devices: [allocation({ id: 'gpu-mig-partial', allocationShape: 'unknown', allocationShapeReason: 'mig_reservation_missing', allocatedMem: 10240, allocatedCores: 15 })],
+    }),
+  ]);
+  assert.equal(partialMig.allocationStatus, 'partial');
+  assert.equal(partialMig.split?.kind, 'mig');
+  assert.equal(partialMig.split.blocks.length, 1);
+  assert.equal(partialMig.split.blocks[0].placement.start, 0);
+  assert.equal(partialMig.split.unplacedCount, 1);
+  assert.equal(partialMig.split.fits, undefined);
+  assert.ok(partialMig.split.cells.slice(1).every((cell) => cell.state === 'unknown'));
 });

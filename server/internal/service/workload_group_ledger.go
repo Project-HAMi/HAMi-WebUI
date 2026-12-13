@@ -35,6 +35,7 @@ type podCardAlloc struct {
 	cores      int32
 	coresRat   *big.Rat
 	known      bool
+	mig        bool
 }
 
 type containerFallback struct {
@@ -110,6 +111,11 @@ func (idx *deviceCatalogIndex) lookup(nodeUID, rawID string) *biz.DeviceInfo {
 		return idx.byNodeKey[nodeUID+"|"+rawID]
 	}
 	return idx.byAnyKey[rawID]
+}
+
+func (idx *deviceCatalogIndex) isMIG(nodeUID, rawID string) bool {
+	d := idx.lookup(nodeUID, rawID)
+	return d != nil && d.Mode == "mig"
 }
 
 func (idx *deviceCatalogIndex) resolveDevice(nodeUID, rawID, fallbackVendor, fallbackModel string) (deviceID, vendor, model string) {
@@ -375,7 +381,11 @@ func attachAllocatedFromRow(ctr *pb.WorkloadPodContainer, row *pb.ContainerReply
 		if isDeviceUnconfirmed(unconfirmed, cd.Id, cid) {
 			continue
 		}
+		isMig := cd.AllocationShape == biz.SplitShapeMig || devIndex.isMIG(nodeUID, cd.Id)
 		known := cd.AllocatedCoresKnown == nil || *cd.AllocatedCoresKnown
+		if isMig && (cd.MigComputeSlices == nil || cd.MigTotalComputeSlices == nil || *cd.MigTotalComputeSlices <= 0) {
+			known = false
+		}
 		if known {
 			cores += cd.AllocatedCores
 		} else {
@@ -421,13 +431,16 @@ func attachAllocatedFromBizDevices(ctr *pb.WorkloadPodContainer, bizDevs biz.Con
 		if isDeviceUnconfirmed(unconfirmed, d.UUID, cid) {
 			continue
 		}
-		known := !d.CoreAllocationUnknown
+		isMig := d.Shape == biz.SplitShapeMig || devIndex.isMIG(nodeUID, d.UUID)
+		migVerified := d.MigComputeSlices > 0 && d.MigTotalComputeSlices > 0
+		known := !d.CoreAllocationUnknown && (!isMig || migVerified)
 		var devRat *big.Rat
 		if known {
 			devRat = biz.ExactDeviceCoreRat(d)
 			coresRat.Add(coresRat, devRat)
 		} else {
 			coresKnown = false
+			d.CoreAllocationUnknown = true
 		}
 		mem += d.Usedmem
 		vendors = append(vendors, vendor)
@@ -566,6 +579,7 @@ func effectivePodCardAllocations(
 		appMem     int64
 		appCoreRat *big.Rat
 		known      bool
+		mig        bool
 		memUnknown bool
 	}
 	byCard := map[string]*cardAccum{}
@@ -601,14 +615,24 @@ func effectivePodCardAllocations(
 			if cd.AllocationShape == biz.SplitShapeWhole && cd.AllocatedMem == 0 {
 				cur.memUnknown = true
 			}
+			isMig := cd.AllocationShape == biz.SplitShapeMig || devIndex.isMIG(nodeUID, cd.Id)
+			if isMig {
+				cur.mig = true
+			}
 			if cd.AllocatedCoresKnown == nil || *cd.AllocatedCoresKnown {
 				var devRat *big.Rat
 				if idx < len(fb.deviceCoreRats) && fb.deviceCoreRats[idx] != nil {
 					devRat = fb.deviceCoreRats[idx]
-				} else {
+				} else if cd.MigComputeSlices != nil && cd.MigTotalComputeSlices != nil && *cd.MigTotalComputeSlices > 0 {
+					devRat = big.NewRat(100*int64(*cd.MigComputeSlices), int64(*cd.MigTotalComputeSlices))
+				} else if !isMig {
 					devRat = big.NewRat(int64(cd.AllocatedCores), 1)
 				}
-				cur.coresRat.Add(cur.coresRat, devRat)
+				if devRat != nil {
+					cur.coresRat.Add(cur.coresRat, devRat)
+				} else {
+					cur.known = false
+				}
 			} else {
 				cur.known = false
 			}
@@ -623,6 +647,7 @@ func effectivePodCardAllocations(
 				order = append(order, ck)
 			}
 			acc.known = acc.known && cur.known
+			acc.mig = acc.mig || cur.mig
 			acc.memUnknown = acc.memUnknown || cur.memUnknown
 			switch c.Kind {
 			case "init", "sidecar":
@@ -684,6 +709,7 @@ func effectivePodCardAllocations(
 		res.coresRat = peakCoreRat
 		res.cores = biz.RoundRatHalfUpInt32(peakCoreRat)
 		res.known = acc.known
+		res.mig = acc.mig
 		res.memUnknown = acc.memUnknown
 		out = append(out, res)
 	}
@@ -697,11 +723,16 @@ func totalsFromCardAllocs(allocs []podCardAlloc) *pb.WorkloadAllocatedTotals {
 	}
 	cards := make(map[string]struct{}, len(allocs))
 	coresRat := new(big.Rat)
+	hasCountedCore := false
 	for _, a := range allocs {
 		totals.HasAllocation = true
 		cards[cardKey(a.nodeUID, a.nodeName, a.deviceID)] = struct{}{}
 		totals.VgpuCount += a.vgpuCount
 		totals.MemoryMib += a.memMiB
+		if a.mig && !a.known {
+			continue
+		}
+		hasCountedCore = true
 		if a.known {
 			coresRat.Add(coresRat, allocCoreRat(a))
 		} else {
@@ -709,7 +740,9 @@ func totalsFromCardAllocs(allocs []podCardAlloc) *pb.WorkloadAllocatedTotals {
 		}
 	}
 	totals.CardCount = int32(len(cards))
-	if totals.CoresKnown {
+	if !hasCountedCore {
+		totals.CoresKnown = false
+	} else if totals.CoresKnown {
 		c := biz.RoundRatHalfUpInt32(coresRat)
 		totals.ComputeCores = &c
 	}

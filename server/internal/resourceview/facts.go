@@ -41,16 +41,17 @@ type Device struct {
 	RequireVerifiedRawBinding                bool
 	SlotsCapacity                            Quantity
 	ComputeCapacityShare                     Quantity
+	ComputeSlicesTotal                       int32 // verified discrete compute slice count (e.g. MIG D=7/4), 0 when absent/unverified
 	MemoryCapacityBytes, MemoryPhysicalBytes Quantity
 	// Telemetry is separate from registration capacity. Missing never becomes 0.
-	MemoryUsedBytes, UtilizationRatio                  Quantity
-	TemperatureCelsius, PowerWatts                     Quantity
-	MigMemoryUsedBytes, MigMemoryTotalBytes            Quantity
-	EffectiveOccupancies                               []EffectiveOccupancy
-	States                            map[string]*viewv1.FieldState
-	Sources                           []*viewv1.SourceState
-	Coverage                          *viewv1.Coverage
-	AllocationCoverage                *viewv1.Coverage // effective physical occupancy scope, independent of device inventory
+	MemoryUsedBytes, UtilizationRatio       Quantity
+	TemperatureCelsius, PowerWatts          Quantity
+	MigMemoryUsedBytes, MigMemoryTotalBytes Quantity
+	EffectiveOccupancies                    []EffectiveOccupancy
+	States                                  map[string]*viewv1.FieldState
+	Sources                                 []*viewv1.SourceState
+	Coverage                                *viewv1.Coverage
+	AllocationCoverage                      *viewv1.Coverage // effective physical occupancy scope, independent of device inventory
 }
 
 // EffectiveOccupancy is the source-specific physical-accounting input. HAMi
@@ -61,6 +62,8 @@ type EffectiveOccupancy struct {
 	Device                                                      DeviceIdentity
 	Resource                                                    string
 	SlotsAllocated, ComputeAllocatedShare, MemoryAllocatedBytes Quantity
+	PlacementMask                                               uint32
+	PlacementConflict                                           bool
 	Complete                                                    bool
 }
 
