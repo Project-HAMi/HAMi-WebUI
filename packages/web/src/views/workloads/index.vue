@@ -135,6 +135,7 @@ import {
   resolveAllocatedMemoryMiB,
 } from './allocation-display.mjs';
 import { getSplitIcon } from '@/components/split-mode.mjs';
+import InlineTooltip from '@/components/InlineTooltip.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
 import { optionCountOf, readOptionCounts } from './option-counts.mjs';
 import { buildNodeDetailLocation } from '@/views/nodes/detail-location.mjs';
@@ -142,9 +143,12 @@ import {
   buildOptionListWithCounts,
   buildResourcePillData,
   buildWorkloadGroupLocation,
+  decodeCardFacetValue,
+  encodeCardFacetValue,
   formatCreateTime,
   getActiveAllocated,
   renderResourceSummaryPill,
+  resolveCardFacetActiveValue,
   resolveGroupDeviceNodeUid,
   workloadKindIcon,
 } from './workload-group-display.mjs';
@@ -223,12 +227,17 @@ const cardFacetOptions = computed(() => {
     ? rawCards.value.filter((card) => card.nodeName === filters.nodeName)
     : rawCards.value;
   return cards.map((card) => ({
-    value: card.uuid,
+    value: encodeCardFacetValue(card.nodeName, card.uuid),
     label: card.uuid,
     hints: [card.type, filters.nodeName ? undefined : card.nodeName].filter(Boolean),
-    ...optionCount(deviceCounts.value, card.uuid),
+    // Server deviceCounts are only node-scoped once the response for the active filters.nodeName
+    // has resolved; omit stale counts while in-flight or after a failed refresh.
+    ...(filters.nodeName && filters.nodeName === appliedFilters.nodeName
+      ? optionCount(deviceCounts.value, card.uuid)
+      : {}),
   }));
 });
+const activeCardFacetValue = computed(() => resolveCardFacetActiveValue(filters.nodeName, filters.deviceId));
 const filterFacets = computed(() => [
   {
     key: 'namespace',
@@ -247,7 +256,7 @@ const filterFacets = computed(() => [
   {
     key: 'deviceId',
     label: t('task.group.deviceFilterLabel'),
-    value: filters.deviceId,
+    value: activeCardFacetValue.value,
     allLabel: t('task.allCards'),
     options: cardFacetOptions.value,
   },
@@ -258,6 +267,21 @@ const filterTags = computed(() => [
   filters.deviceId && { key: 'deviceId', label: t('task.group.deviceFilterLabel'), value: filters.deviceId },
 ].filter(Boolean));
 const onFilterSelect = ({ key, value }) => {
+  if (key === 'deviceId') {
+    if (!value) {
+      filters.deviceId = undefined;
+    } else {
+      const { nodeName, uuid } = decodeCardFacetValue(value);
+      filters.deviceId = uuid || undefined;
+      // Preserve the selected card's node scope explicitly so unregistered nodes
+      // with identical device IDs never merge into the list or diverge from detail links.
+      if (nodeName) {
+        filters.nodeName = nodeName;
+      }
+    }
+    applyFilters();
+    return;
+  }
   filters[key] = value || undefined;
   if (key === 'nodeName') {
     onNodeNameChange();
@@ -605,12 +629,12 @@ const groupColumns = computed(() => [
     render: (group) => {
       const owner = group?.owner || {};
       const nodeUid = resolveGroupDeviceNodeUid(group, {
-        deviceId: filters.deviceId,
-        nodeName: filters.nodeName,
+        deviceId: appliedFilters.deviceId,
+        nodeName: appliedFilters.nodeName,
         rawCards: rawCards.value,
         rawNodes: rawNodes.value,
       });
-      const to = buildWorkloadGroupLocation(group, { deviceId: filters.deviceId, nodeUid });
+      const to = buildWorkloadGroupLocation(group, { deviceId: appliedFilters.deviceId, nodeUid });
       const name = <EllipsisText text={owner.name || '--'} mode="end" tooltip="overflow" />;
       return (
         <span class="vgpu-table-name-cell">
@@ -652,9 +676,12 @@ const groupColumns = computed(() => [
     title: t('task.resourceConfiguration'),
     dataIndex: 'allocated',
     render: (group) => {
-      const totals = getActiveAllocated(group, { deviceId: filters.deviceId });
+      const totals = getActiveAllocated(group, { deviceId: appliedFilters.deviceId });
       if (!totals?.hasAllocation) {
-        if (!filters.deviceId && Number(group?.pods || 0) === 1 && group?.scheduling?.requests?.length) {
+        if (totals?.hasUnconfirmed) {
+          return <span class="workload-group-muted">{t('task.group.allocationUnconfirmed')}</span>;
+        }
+        if (!appliedFilters.deviceId && Number(group?.pods || 0) === 1 && group?.scheduling?.requests?.length) {
           const req = summarizePodRequestsForPill(group.scheduling.requests);
           if (req) {
             return renderResourceSummaryPill(buildResourcePillData({ requested: true, ...req }, t));
@@ -667,9 +694,14 @@ const groupColumns = computed(() => [
         cardCount: totals.cardCount,
         compute: totals.coresKnown && totals.computeCores != null ? Number(totals.computeCores) : null,
         memoryMiB: totals.memoryMib,
-        pendingPods: !filters.deviceId ? Number(group?.pendingPods || 0) : 0,
+        pendingPods: !appliedFilters.deviceId ? Number(group?.pendingPods || 0) : 0,
+        unconfirmed: Boolean(totals.hasUnconfirmed),
       }, t);
-      return renderResourceSummaryPill(pill);
+      const pillNode = renderResourceSummaryPill(pill);
+      if (totals.hasUnconfirmed) {
+        return <InlineTooltip content={t('task.group.allocationUnconfirmedPartialTooltip')}>{pillNode}</InlineTooltip>;
+      }
+      return pillNode;
     },
   },
   {
@@ -761,6 +793,10 @@ const syncRouteQuery = () => {
   if (!sameQuery(query, route.query)) router.replace({ query }).catch(() => {});
 };
 const displayedFiltered = ref(false);
+const appliedFilters = reactive({
+  deviceId: undefined,
+  nodeName: undefined,
+});
 const clearFilters = () => {
   filters.keyword = '';
   filters.namespace = undefined;
@@ -776,6 +812,7 @@ const applyTablePageResult = async ({
   requestId,
   hasResolved,
   filtered,
+  queryContext,
   rowKeyOf,
   invalidMessage,
   includeNamespaceCounts = false,
@@ -806,6 +843,8 @@ const applyTablePageResult = async ({
     return;
   }
   displayedFiltered.value = filtered;
+  appliedFilters.deviceId = queryContext?.deviceId;
+  appliedFilters.nodeName = queryContext?.nodeName;
   resolveRequest(tableState, {
     requestId,
     data: result.items.map((item) => ({
@@ -849,6 +888,7 @@ const fetchTableData = async () => {
         requestId,
         hasResolved,
         filtered,
+        queryContext: { deviceId: sharedQuery.deviceId, nodeName: sharedQuery.nodeName },
         includeNamespaceCounts: true,
         invalidMessage: 'Expected workload group items and a nonnegative total',
         rowKeyOf: (item) => item?.owner?.uid || `${item?.namespace || ''}/${item?.owner?.kind || 'Pod'}/${item?.owner?.name || ''}`,
@@ -874,6 +914,7 @@ const fetchTableData = async () => {
       requestId,
       hasResolved,
       filtered,
+      queryContext: { deviceId: sharedQuery.deviceId, nodeName: sharedQuery.nodeName },
       invalidMessage: 'Expected workload items and a nonnegative total',
       rowKeyOf: (item) => `${createWorkloadRowKey(item)}/${item.containerKind || 'regular'}`,
     });

@@ -8,7 +8,9 @@ import {
   buildOptionListWithCounts,
   buildResourcePillData,
   buildWorkloadGroupLocation,
+  decodeCardFacetValue,
   describePodResourceSummary,
+  encodeCardFacetValue,
   formatComputeEquivalent,
   formatCreateTime,
   formatDeviceModeDisplay,
@@ -21,6 +23,7 @@ import {
   projectNamespaceAllocation,
   readClusterCapacity,
   renderResourceSummaryPill,
+  resolveCardFacetActiveValue,
   resolveGroupDeviceNodeUid,
   workloadKindIcon,
 } from './workload-group-display.mjs';
@@ -365,10 +368,10 @@ test('resolveGroupDeviceNodeUid resolves nodeUid only when deviceId is active an
     'uid-n3',
   );
 
-  // Active deviceId without nodeName uses unique card nodeUid or narrows via group.nodes; ambiguous stays omitted.
+  // Active deviceId without nodeName uses only unambiguous group.nodes (never infers uniqueness from rawCards).
   assert.equal(
     resolveGroupDeviceNodeUid({ nodes: [] }, { deviceId: 'GPU-1', rawCards: cards, rawNodes: nodes }),
-    'uid-n1',
+    '',
   );
   assert.equal(
     resolveGroupDeviceNodeUid(groupOneNode, { deviceId: 'GPU-shared', rawCards: cards, rawNodes: nodes }),
@@ -568,4 +571,66 @@ test('projectNamespaceAllocation uses exact fractional MIG compute totals withou
   });
   assert.equal(trulyEmpty.rows.length, 0);
   assert.equal(trulyEmpty.emptyReason, 'no_allocation');
+});
+
+test('describePodResourceSummary and resource pills distinguish unconfirmed allocations from no accelerator', () => {
+  assert.deepEqual(
+    describePodResourceSummary({ pending: false, hasAllocation: false, hasUnconfirmed: true }, tEnReal),
+    { kind: 'empty', text: 'Allocation unconfirmed' },
+  );
+  assert.deepEqual(
+    describePodResourceSummary({ pending: false, hasAllocation: false, hasUnconfirmed: true }, tZhReal),
+    { kind: 'empty', text: '分配未确认' },
+  );
+
+  const partialRes = describePodResourceSummary(
+    { pending: false, hasAllocation: true, hasUnconfirmed: true, cardCount: 1, coresKnown: true, cores: 20, memoryMiB: 4096 },
+    tEnReal,
+  );
+  assert.equal(partialRes.kind, 'pill');
+  assert.equal(partialRes.pill.unconfirmed, true);
+  assert.equal(
+    partialRes.pill.title,
+    'Allocated: 1 card, 0.2 card-equiv compute, 4 GiB memory (confirmed only; unconfirmed allocations exist)',
+  );
+  const partialVNode = renderResourceSummaryPill(partialRes.pill);
+  assert.equal(partialVNode.props.class, 'task-gpu-cell task-gpu-cell--partial');
+});
+
+test('card facet option encoding separates identical device IDs across nodes while preserving legacy URLs', () => {
+  const valA = encodeCardFacetValue('node-a', 'NPU-0');
+  const valB = encodeCardFacetValue('node-b', 'NPU-0');
+  assert.notEqual(valA, valB);
+  assert.deepEqual(decodeCardFacetValue(valA), { nodeName: 'node-a', uuid: 'NPU-0' });
+  assert.deepEqual(decodeCardFacetValue('NPU-0'), { nodeName: '', uuid: 'NPU-0' });
+
+  assert.equal(resolveCardFacetActiveValue('node-a', 'NPU-0'), valA);
+  assert.equal(resolveCardFacetActiveValue('node-b', 'NPU-0'), valB);
+  // Legacy bare deviceId URL stays cross-node and never infers a single node from registered inventory.
+  assert.equal(resolveCardFacetActiveValue('', 'NPU-0'), 'NPU-0');
+  assert.notEqual(resolveCardFacetActiveValue('', 'NPU-0'), valA);
+  assert.notEqual(resolveCardFacetActiveValue('', 'NPU-0'), valB);
+  assert.equal(resolveCardFacetActiveValue('', 'GPU-unique'), 'GPU-unique');
+
+  // Detail nodeUid resolution uses explicit nodeName when present, and keeps legacy bare URLs
+  // cross-node when a workload spans multiple nodes even if only one node is currently registered.
+  const multiNodeGroup = {
+    nodes: [
+      { name: 'node-a', uid: 'uid-a' },
+      { name: 'node-b', uid: 'uid-b' },
+    ],
+  };
+  const onlyNodeBRegistered = [{ nodeName: 'node-b', nodeUid: 'uid-b', uuid: 'NPU-0' }];
+  assert.equal(
+    resolveGroupDeviceNodeUid(multiNodeGroup, { deviceId: 'NPU-0', nodeName: 'node-b', rawCards: onlyNodeBRegistered }),
+    'uid-b',
+  );
+  assert.equal(
+    resolveGroupDeviceNodeUid(multiNodeGroup, { deviceId: 'NPU-0', nodeName: '', rawCards: onlyNodeBRegistered }),
+    '',
+  );
+  assert.equal(
+    resolveGroupDeviceNodeUid({ nodes: [{ name: 'node-b', uid: 'uid-b' }] }, { deviceId: 'NPU-0', nodeName: '', rawCards: onlyNodeBRegistered }),
+    'uid-b',
+  );
 });

@@ -240,6 +240,12 @@
   }
 }
 
+.task-gpu-cell--partial {
+  padding: 3px 11px 3px 3px;
+  border: 1px dashed #94a3b8;
+  cursor: help;
+}
+
 // Shared by the pod-row and group-row scheduling triggers. Scoped copies cannot
 // see each other's classes, so the chevron, hover, and focus ring live here.
 .scheduling-reason-trigger {

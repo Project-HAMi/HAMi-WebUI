@@ -1030,3 +1030,54 @@ test('workload detail keeps unknown whole-card memory as -- across placement and
     await waitUntil(async() => (await visiblePopupCount()) === 0)
   })
 })
+
+test('workload detail renders unconfirmed allocations as unknown instead of zero or no accelerator', async() => {
+  const target = await suite.getTarget()
+  await suite.withPage({ locale: 'zh', viewport: { width: 1280, height: 900 } }, async(page) => {
+    const unconfirmedDetail = {
+      summary: {
+        owner: { apiVersion: 'v1', kind: 'Pod', name: 'unconfirmed-only', uid: 'pod-unc-1' },
+        namespace: 'unc',
+        status: 'success',
+        pods: 1,
+        readyPods: 1,
+        pendingPods: 0,
+        abnormalPods: 0,
+        allocated: { hasAllocation: false, hasUnconfirmed: true, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+        nodes: [{ uid: 'n1-uid', name: 'n1' }],
+      },
+      groups: [{ key: 'all', kind: 'all', name: 'all', podUids: ['pod-unc-1'], pendingPods: 0, abnormalPods: 0 }],
+      pods: [
+        {
+          podUid: 'pod-unc-1',
+          name: 'unconfirmed-only',
+          namespace: 'unc',
+          nodeName: 'n1',
+          nodeUid: 'n1-uid',
+          ready: true,
+          pending: false,
+          status: 'success',
+          allocated: { hasAllocation: false, hasUnconfirmed: true, cardCount: 0, vgpuCount: 0, coresKnown: true, memoryMib: '0' },
+          containers: [
+            { name: 'app', kind: 'regular', image: 'nvcr.io/demo:1', status: 'success', allocationState: 'requested_unobserved', detailSupported: false },
+          ],
+        },
+      ],
+      cards: [],
+    }
+
+    await page.route('**/api/v1/workloads/pod-unc-1*', (route) => route.fulfill({ json: unconfirmedDetail }))
+    await page.goto(`${target}${basePath}workloads/pod-unc-1`, { waitUntil: 'domcontentloaded' })
+    const rootSummary = page.locator('.topology-root__summary dd')
+    await rootSummary.first().waitFor()
+    assert.deepEqual(await rootSummary.allInnerTexts(), ['--', '--', '--'])
+    assert.equal((await page.locator('.topology-empty').innerText()).trim(), '分配未确认')
+
+    await page.getByRole('button', { name: '成员', exact: true }).click()
+    const memberRow = page.locator('.workload-members-table tbody tr').first()
+    await memberRow.waitFor()
+    const memberText = await memberRow.innerText()
+    assert.match(memberText, /分配未确认/)
+    assert.doesNotMatch(memberText, /不占卡/)
+  })
+})

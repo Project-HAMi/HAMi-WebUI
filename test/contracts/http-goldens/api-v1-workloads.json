@@ -18,7 +18,8 @@
         "cardCount": 0,
         "vgpuCount": 0,
         "coresKnown": true,
-        "memoryMib": "0"
+        "memoryMib": "0",
+        "hasUnconfirmed": false
       },
       "nodes": [],
       "resolutionNote": "",
@@ -105,7 +106,8 @@
         "vgpuCount": 1,
         "computeCores": 50,
         "coresKnown": true,
-        "memoryMib": "20480"
+        "memoryMib": "20480",
+        "hasUnconfirmed": false
       },
       "nodes": [
         {
@@ -141,7 +143,8 @@
         "vgpuCount": 1,
         "computeCores": 25,
         "coresKnown": true,
-        "memoryMib": "10240"
+        "memoryMib": "10240",
+        "hasUnconfirmed": false
       },
       "nodes": [
         {

@@ -403,6 +403,7 @@ export interface WorkloadAllocatedTotals {
   computeCores?: number | null;
   coresKnown: boolean;
   memoryMib: string | number;
+  hasUnconfirmed?: boolean | null;
 }
 
 export interface WorkloadCardSummary {

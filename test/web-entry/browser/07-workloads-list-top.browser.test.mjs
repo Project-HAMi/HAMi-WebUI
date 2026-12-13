@@ -1566,3 +1566,104 @@ test('partial GPU model constraint action navigates to accelerators keyword sear
     })
   }
 })
+
+test('workloads list distinguishes unconfirmed allocations, node-scoped duplicate device IDs, and keeps detail links aligned on 503', async() => {
+  const target = await suite.getTarget()
+  await suite.withPage({ locale: 'zh', viewport: { width: 1280, height: 900 } }, async(page) => {
+    const requestedQueries = []
+    let failNodeB = false
+    const nodesFixture = {
+      list: [
+        { name: 'node-a', uid: 'node-a-uid', ip: '10.0.0.1' },
+        { name: 'node-b', uid: 'node-b-uid', ip: '10.0.0.2' },
+      ],
+    }
+    const devicesFixture = {
+      list: [
+        { uuid: 'NPU-0', nodeName: 'node-a', nodeUid: 'node-a-uid', type: 'Ascend910B', vendor: 'Ascend', health: true },
+        { uuid: 'NPU-0', nodeName: 'node-b', nodeUid: 'node-b-uid', type: 'Ascend910B', vendor: 'Ascend', health: true },
+      ],
+    }
+    const makeRow = ({ nodeName, nodeUid, memMib, hasAllocation = true, hasUnconfirmed = false, name = 'train', uid = 'train-uid' }) => ({
+      ...workloadGroupFixture({ uid, name, namespace: 'ml', kind: 'Deployment', status: 'success', memoryMib: String(memMib), computeCores: 0 }),
+      pods: 1,
+      readyPods: 1,
+      pendingPods: 0,
+      abnormalPods: 0,
+      nodes: [{ uid: nodeUid, name: nodeName }],
+      allocated: { hasAllocation, hasUnconfirmed, cardCount: hasAllocation ? 1 : 0, vgpuCount: hasAllocation ? 1 : 0, coresKnown: true, computeCores: 0, memoryMib: String(memMib) },
+      scopedAllocated: hasAllocation ? { hasAllocation: true, hasUnconfirmed, cardCount: 1, vgpuCount: 1, coresKnown: true, computeCores: 0, memoryMib: String(memMib) } : null,
+    })
+
+    await page.route((url) => url.pathname.endsWith('/api/v1/nodes'), (route) => route.fulfill({ json: nodesFixture }))
+    await page.route((url) => url.pathname.endsWith('/api/v1/devices'), (route) => route.fulfill({ json: devicesFixture }))
+    await page.route(workloadGroupListPattern, (route) => {
+      const url = new URL(route.request().url())
+      const nodeName = url.searchParams.get('node_name') || ''
+      const deviceId = url.searchParams.get('device_id') || ''
+      requestedQueries.push({ nodeName, deviceId })
+      if (failNodeB && nodeName === 'node-b') {
+        return route.fulfill({ status: 503, json: { code: 503, reason: 'UNAVAILABLE', message: 'temporarily unavailable' } })
+      }
+      if (nodeName === 'node-a' && deviceId === 'NPU-0') {
+        return route.fulfill({
+          json: makeWorkloadListResponse([makeRow({ nodeName: 'node-a', nodeUid: 'node-a-uid', memMib: 1024 })], {
+            nodeCounts: { 'node-a': 1, 'node-b': 1 },
+            deviceCounts: { 'NPU-0': 1 },
+          }),
+        })
+      }
+      if (nodeName === 'node-b' && deviceId === 'NPU-0') {
+        return route.fulfill({
+          json: makeWorkloadListResponse([makeRow({ nodeName: 'node-b', nodeUid: 'node-b-uid', memMib: 2048 })], {
+            nodeCounts: { 'node-a': 1, 'node-b': 1 },
+            deviceCounts: { 'NPU-0': 1 },
+          }),
+        })
+      }
+      return route.fulfill({
+        json: makeWorkloadListResponse([
+          makeRow({ nodeName: 'node-a', nodeUid: 'node-a-uid', memMib: 3072, name: 'train', uid: 'train-uid' }),
+          makeRow({ nodeName: 'node-a', nodeUid: 'node-a-uid', memMib: 0, hasAllocation: false, hasUnconfirmed: true, name: 'unconfirmed-only', uid: 'unc-uid' }),
+        ], {
+          nodeCounts: { 'node-a': 2, 'node-b': 1 },
+          deviceCounts: { 'NPU-0': 1 },
+        }),
+      })
+    })
+
+    await page.goto(`${target}${basePath}workloads`, { waitUntil: 'domcontentloaded' })
+    const unconfRow = page.locator('tbody tr', { hasText: 'unconfirmed-only' })
+    await unconfRow.waitFor()
+    assert.match(await unconfRow.innerText(), /分配未确认/)
+    assert.doesNotMatch(await unconfRow.innerText(), /暂未分配算力卡/)
+
+    // Select node-a's NPU-0 from the card facet without selecting node-b's NPU-0.
+    const filterButton = page.locator('.workload-filters .filter-popover-trigger')
+    const popover = page.locator('.filter-popover')
+    await filterButton.click()
+    await popover.waitFor()
+    await popover.locator('.filter-rail-item', { hasText: '算力卡' }).click()
+    const nodeAOpt = popover.locator('.filter-option', { hasText: 'node-a' })
+    await nodeAOpt.waitFor()
+    // Duplicate UUID across nodes must not copy cross-node count onto per-node options.
+    assert.equal(await nodeAOpt.locator('.select-option-label__count').count(), 0)
+    await nodeAOpt.click()
+
+    await waitUntil(async() => {
+      const href = await page.locator('tbody tr', { hasText: 'train' }).locator('a.workload-group-name').getAttribute('href')
+      return Boolean(href && href.includes('deviceId=NPU-0') && href.includes('nodeUid=node-a-uid'))
+    }, 'Clicking node-a NPU-0 did not apply node-a scoped query and detail link')
+    assert.match(await page.locator('tbody tr', { hasText: 'train' }).innerText(), /1 GiB/)
+    assert.equal(requestedQueries.some((q) => q.nodeName === 'node-a' && q.deviceId === 'NPU-0'), true)
+
+    // Switch node to node-b while backend returns 503: displayed rows and detail link must remain pinned to node-a.
+    failNodeB = true
+    await popover.locator('.filter-rail-item', { hasText: '节点' }).click()
+    await popover.locator('.filter-option', { hasText: 'node-b' }).click()
+    await page.locator('[role="alert"]', { hasText: /刷新失败/ }).waitFor()
+    const staleHref = await page.locator('tbody tr', { hasText: 'train' }).locator('a.workload-group-name').getAttribute('href')
+    assert.equal(staleHref.includes('nodeUid=node-a-uid'), true, `Detail link drifted to node-b after 503: ${staleHref}`)
+    assert.equal(staleHref.includes('nodeUid=node-b-uid'), false)
+  })
+})

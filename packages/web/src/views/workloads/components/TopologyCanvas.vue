@@ -49,9 +49,27 @@
               </div>
             </div>
             <dl class="topology-root__summary">
-              <div><dt>{{ $t('task.group.gpuCount') }}</dt><dd>{{ allocated.cardCount || 0 }}</dd></div>
-              <div><dt>{{ $t('task.group.allocatedMemory') }}</dt><dd>{{ rootMemoryText }}</dd></div>
-              <div><dt>{{ $t('task.group.allocatedCompute') }}</dt><dd>{{ computeText }}</dd></div>
+              <div>
+                <dt>{{ $t('task.group.gpuCount') }}</dt>
+                <dd>
+                  <InlineTooltip v-if="hasPartialUnconfirmed" :content="$t('task.group.allocationUnconfirmedPartialTooltip')">{{ rootCardCountText }}</InlineTooltip>
+                  <template v-else>{{ rootCardCountText }}</template>
+                </dd>
+              </div>
+              <div>
+                <dt>{{ $t('task.group.allocatedMemory') }}</dt>
+                <dd>
+                  <InlineTooltip v-if="hasPartialUnconfirmed" :content="$t('task.group.allocationUnconfirmedPartialTooltip')">{{ rootMemoryText }}</InlineTooltip>
+                  <template v-else>{{ rootMemoryText }}</template>
+                </dd>
+              </div>
+              <div>
+                <dt>{{ $t('task.group.allocatedCompute') }}</dt>
+                <dd>
+                  <InlineTooltip v-if="hasPartialUnconfirmed" :content="$t('task.group.allocationUnconfirmedPartialTooltip')">{{ computeText }}</InlineTooltip>
+                  <template v-else>{{ computeText }}</template>
+                </dd>
+              </div>
             </dl>
             <p v-if="summary.source?.name" class="topology-root__source">
               {{ $t('task.group.startedBy', { kind: summary.source.kind, name: summary.source.name }) }}
@@ -109,7 +127,7 @@
                   <span class="topology-pod__name" :title="podTooltip(pod)" aria-hidden="true">
                     <span class="topology-pod__name-head">{{ splitPodDisplayName(pod.name).head }}</span><span v-if="splitPodDisplayName(pod.name).tail" class="topology-pod__name-tail">{{ splitPodDisplayName(pod.name).tail }}</span>
                   </span>
-                  <span v-if="!podSubtitle(pod)" class="topology-pod__resource" :class="{ 'is-muted': !isActivePendingPod(pod) && !pod.cardKeys.length }">{{ podResource(pod) }}</span>
+                  <span v-if="!podSubtitle(pod)" class="topology-pod__resource" :class="{ 'is-muted': !isActivePendingPod(pod) && !pod.cardKeys.length }" :title="podResourceTitle(pod)">{{ podResource(pod) }}</span>
                 </span>
                 <span v-if="podSubtitle(pod)" class="topology-pod__meta">
                   <span
@@ -123,6 +141,7 @@
                   <span
                     class="topology-pod__resource"
                     :class="{ 'is-warning': isActivePendingPod(pod), 'is-muted': !isActivePendingPod(pod) && !pod.cardKeys.length }"
+                    :title="podResourceTitle(pod)"
                   >{{ podResource(pod) }}</span>
                 </span>
               </button>
@@ -169,7 +188,7 @@
           </div>
         </div>
         <div v-else class="topology-col__body">
-          <div class="topology-empty">{{ $t('task.group.noAllocation') }}</div>
+          <div class="topology-empty">{{ hasUnconfirmed ? $t('task.group.allocationUnconfirmed') : $t('task.group.noAllocation') }}</div>
         </div>
       </section>
     </div>
@@ -180,6 +199,7 @@
 import { computed, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
+import InlineTooltip from '@/components/InlineTooltip.vue';
 import MetricHelp from '@/components/MetricHelp.vue';
 import { buildNodeDetailLocation } from '@/views/nodes/detail-location.mjs';
 import {
@@ -243,10 +263,23 @@ const barePod = computed(() => getBarePod(graph.value));
 const isBarePod = computed(() => Boolean(barePod.value));
 const rootNodeId = computed(() => barePod.value?.id || graph.value.root.id);
 const allocated = computed(() => summary.value.allocated || {});
+const hasUnconfirmed = computed(() => (
+  allocated.value.hasUnconfirmed !== undefined && allocated.value.hasUnconfirmed !== null
+    ? Boolean(allocated.value.hasUnconfirmed)
+    : graph.value.groups.some((g) => g.members.some((p) => p.hasUnconfirmed))
+));
+const isUnconfirmedOnly = computed(() => !allocated.value.hasAllocation && hasUnconfirmed.value);
+const hasPartialUnconfirmed = computed(() => Boolean(allocated.value.hasAllocation) && hasUnconfirmed.value);
 const kindIcon = computed(() => workloadKindIcon(owner.value));
 const noteKey = computed(() => getResolutionNoteKey(summary.value.resolutionNote));
-const computeText = computed(() => formatComputeEquivalent(allocated.value.computeCores, allocated.value.coresKnown, t));
+const rootCardCountText = computed(() => (isUnconfirmedOnly.value ? '--' : String(allocated.value.cardCount || 0)));
+const computeText = computed(() => (
+  isUnconfirmedOnly.value
+    ? '--'
+    : formatComputeEquivalent(allocated.value.computeCores, allocated.value.coresKnown, t)
+));
 const rootMemoryText = computed(() => {
+  if (isUnconfirmedOnly.value) return '--';
   const memMiB = Number(allocated.value.memoryMib || 0);
   const hasUnknownOwn = graph.value.cards.some((card) => card.ownMemoryComplete === false);
   if (hasUnknownOwn && memMiB === 0) return '--';
@@ -366,10 +399,17 @@ const podTooltip = (pod) => {
 };
 const podResource = (pod) => {
   if (isActivePendingPod(pod)) return requestText(pod, t);
-  if (!pod.cardKeys.length) return t('task.group.noGpu');
+  if (!pod.cardKeys.length) {
+    return pod.hasUnconfirmed ? t('task.group.allocationUnconfirmed') : t('task.group.noGpu');
+  }
   if (pod.memoryComplete === false && Number(pod.memoryMiB || 0) === 0) return '--';
   return formatMemoryGiB(pod.memoryMiB);
 };
+const podResourceTitle = (pod) => (
+  !isActivePendingPod(pod) && pod.cardKeys.length && pod.hasUnconfirmed
+    ? t('task.group.allocationUnconfirmedPartialTooltip')
+    : undefined
+);
 </script>
 
 <style scoped lang="scss">

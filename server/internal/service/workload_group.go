@@ -78,14 +78,14 @@ func (s *WorkloadService) ListWorkloadGroups(ctx context.Context, req *pb.ListWo
 	if err != nil {
 		return nil, err
 	}
-	groups, _, err := s.buildWorkloadGroups(ctx, unscopedRows, filters)
+	groups, devIndex, err := s.buildWorkloadGroups(ctx, unscopedRows, filters)
 	if err != nil {
 		return nil, err
 	}
 	if filters.nodeUID == "" {
-		var excludedMIG *excludedCardSet
-		reply.ClusterCapacity, excludedMIG = s.clusterCapacity(ctx)
-		reply.NamespaceAllocations = buildNamespaceAllocations(groups, excludedMIG)
+		capState := s.clusterCapacity(ctx)
+		reply.ClusterCapacity = alignClusterCapacityWithAllocations(capState, groups, devIndex)
+		reply.NamespaceAllocations = buildNamespaceAllocations(groups, capState.excludedMIG)
 	}
 
 	var deviceNodes map[string]bool
@@ -456,6 +456,9 @@ func (s *WorkloadService) buildWorkloadGroups(
 			return
 		}
 		res := buildPodResult(podUID, meta, rowsByPod[podUID], devIndex)
+		for _, a := range res.cardAllocs {
+			devIndex.recordAllocatedDevice(a.nodeUID, a.nodeName, a.deviceID)
+		}
 		g.rawPods[podUID] = res
 		if chain.direct != nil {
 			g.directOwners[podUID] = toProtoOwner(*chain.direct)
@@ -568,17 +571,19 @@ func (s *WorkloadService) buildWorkloadGroups(
 		if len(g.effectivePods) == 0 {
 			continue
 		}
-		g.summary = finalizeGroupSummary(g, filters)
+		g.summary = finalizeGroupSummary(g, filters, devIndex)
 		out = append(out, g)
 	}
 	return out, devIndex, nil
 }
 
-func finalizeGroupSummary(g *workloadGroupAccum, filters groupFilters) *pb.WorkloadGroupSummary {
+func finalizeGroupSummary(g *workloadGroupAccum, filters groupFilters, devIndex *deviceCatalogIndex) *pb.WorkloadGroupSummary {
 	status, explain := evaluateGroupStatus(g.effectivePods)
 	var readyCount, pendingCount, abnormalCount int32
 	allCardAllocs := make([]podCardAlloc, 0, len(g.effectivePods))
 	var scopedCardAllocs []podCardAlloc
+	groupUnconfirmed := false
+	scopedUnconfirmed := false
 	for _, p := range g.effectivePods {
 		if p.summary.Ready {
 			readyCount++
@@ -589,11 +594,19 @@ func finalizeGroupSummary(g *workloadGroupAccum, filters groupFilters) *pb.Workl
 		if isPodStatusAbnormal(p.summary.Status) {
 			abnormalCount++
 		}
+		if p.summary.GetAllocated().GetHasUnconfirmed() {
+			groupUnconfirmed = true
+		}
 		allCardAllocs = append(allCardAllocs, p.cardAllocs...)
-		if filters.deviceID != "" && filters.matchesNode(p.summary.NodeName, p.summary.NodeUid) {
-			for _, a := range p.cardAllocs {
-				if a.deviceID == filters.deviceID {
-					scopedCardAllocs = append(scopedCardAllocs, a)
+		if filters.deviceID != "" {
+			if podHasScopedUnconfirmedAllocation(p, filters, devIndex) {
+				scopedUnconfirmed = true
+			}
+			if filters.matchesNode(p.summary.NodeName, p.summary.NodeUid) {
+				for _, a := range p.cardAllocs {
+					if a.deviceID == filters.deviceID {
+						scopedCardAllocs = append(scopedCardAllocs, a)
+					}
 				}
 			}
 		}
@@ -613,7 +626,7 @@ func finalizeGroupSummary(g *workloadGroupAccum, filters groupFilters) *pb.Workl
 		ReadyPods:      readyCount,
 		PendingPods:    pendingCount,
 		AbnormalPods:   abnormalCount,
-		Allocated:      totalsFromCardAllocs(allCardAllocs),
+		Allocated:      totalsFromCardAllocs(allCardAllocs, groupUnconfirmed),
 		Nodes:          collectGroupNodes(g.effectivePods),
 		ResolutionNote: g.resolutionNote,
 		CreateTime:     createTime,
@@ -646,7 +659,7 @@ func finalizeGroupSummary(g *workloadGroupAccum, filters groupFilters) *pb.Workl
 		}
 	}
 	if filters.deviceID != "" {
-		summary.ScopedAllocated = totalsFromCardAllocs(scopedCardAllocs)
+		summary.ScopedAllocated = totalsFromCardAllocs(scopedCardAllocs, scopedUnconfirmed)
 	}
 	return summary
 }
@@ -972,9 +985,7 @@ func buildNamespaceAllocations(groups []*workloadGroupAccum, excludedMIG *exclud
 		// the exact workload count listed under that namespace filter.
 		entry.Workloads++
 		for _, p := range g.effectivePods {
-			if !p.terminal && !p.summary.Pending && p.summary.NodeName != "" &&
-				(p.meta.AllocationUnconfirmed || len(p.meta.UnconfirmedDevices) > 0) &&
-				podHasGPUCandidate(p) {
+			if podHasUnconfirmedAllocation(p) {
 				entry.MemoryKnown = false
 				entry.CoresKnown = false
 				hasAlloc[g.namespace] = true
@@ -1031,37 +1042,137 @@ func buildNamespaceAllocations(groups []*workloadGroupAccum, excludedMIG *exclud
 	return out
 }
 
+type clusterCapacityState struct {
+	capacity          *pb.WorkloadClusterCapacity
+	excludedMIG       *excludedCardSet
+	unconfigured      *excludedCardSet
+	unconfiguredNodes map[string]struct{}
+}
+
+func (s *clusterCapacityState) recordUnconfiguredNode(nodeUID, nodeName string) {
+	if s.unconfiguredNodes == nil {
+		s.unconfiguredNodes = make(map[string]struct{})
+	}
+	if nodeUID != "" {
+		s.unconfiguredNodes["uid:"+nodeUID] = struct{}{}
+	}
+	if nodeName != "" {
+		s.unconfiguredNodes["name:"+nodeName] = struct{}{}
+	}
+}
+
+func (s *clusterCapacityState) hasUnconfiguredNode(nodeUID, nodeName string) bool {
+	if len(s.unconfiguredNodes) == 0 {
+		return false
+	}
+	if nodeUID != "" {
+		if _, ok := s.unconfiguredNodes["uid:"+nodeUID]; ok {
+			return true
+		}
+	}
+	if nodeName != "" {
+		if _, ok := s.unconfiguredNodes["name:"+nodeName]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// alignClusterCapacityWithAllocations withholds a capacity dimension whenever effective
+// workload allocations land on unconfigured physical cards excluded from the denominator,
+// keeping workload numerators intact while preventing fabricated overcommit percentages.
+func alignClusterCapacityWithAllocations(state clusterCapacityState, groups []*workloadGroupAccum, devIndex *deviceCatalogIndex) *pb.WorkloadClusterCapacity {
+	cap := state.capacity
+	if cap == nil || state.unconfigured == nil {
+		return cap
+	}
+	for _, g := range groups {
+		for _, p := range g.effectivePods {
+			if p.terminal || p.summary.Pending || p.summary.NodeName == "" {
+				continue
+			}
+			for _, a := range p.cardAllocs {
+				if !state.unconfigured.contains(a.nodeUID, a.nodeName, a.deviceID) {
+					continue
+				}
+				if a.memMiB > 0 || a.memUnknown {
+					cap.MemoryMib = nil
+				}
+				if !state.excludedMIG.contains(a.nodeUID, a.nodeName, a.deviceID) && (!a.mig || a.known) &&
+					(allocCoreRat(a).Sign() > 0 || !a.known) {
+					cap.ComputeCores = nil
+				}
+			}
+			if podHasUnlocalizedUnconfirmedAllocation(p) &&
+				state.hasUnconfiguredNode(p.summary.NodeUid, p.summary.NodeName) {
+				cap.MemoryMib = nil
+				cap.ComputeCores = nil
+			} else if len(p.meta.UnconfirmedDevices) > 0 && podHasActiveNonReleasedGPU(p) {
+				nodeUID := p.summary.NodeUid
+				if nodeUID == "" && devIndex != nil {
+					nodeUID = devIndex.nodeUIDs[p.summary.NodeName]
+				}
+				for rawID := range p.meta.UnconfirmedDevices {
+					if rawID == "" {
+						continue
+					}
+					cid := rawID
+					if devIndex != nil {
+						cid, _, _ = devIndex.resolveDevice(nodeUID, rawID, "", "")
+					}
+					if state.unconfigured.contains(nodeUID, p.summary.NodeName, rawID) ||
+						state.unconfigured.contains(nodeUID, p.summary.NodeName, cid) {
+						cap.MemoryMib = nil
+						cap.ComputeCores = nil
+						break
+					}
+				}
+			}
+			if cap.MemoryMib == nil && cap.ComputeCores == nil {
+				return nil
+			}
+		}
+	}
+	if cap.MemoryMib == nil && cap.ComputeCores == nil {
+		return nil
+	}
+	return cap
+}
+
 // clusterCapacity returns cluster-wide allocatable memory and compute capacity across
 // all configured physical devices, withholding a dimension whenever any node, device,
 // or configured card lacks complete known capacity so denominators never shrink.
 // It also returns the set of configured MIG cards excluded from compute aggregation
-// (unverified profiles, incomplete occupancy, or placement conflicts) so namespace
-// numerators and cluster denominators always pair over the exact same verified cards.
-func (s *WorkloadService) clusterCapacity(ctx context.Context) (*pb.WorkloadClusterCapacity, *excludedCardSet) {
+// (unverified profiles, incomplete occupancy, or placement conflicts) and the set of
+// unconfigured physical cards so namespace numerators and cluster denominators stay comparable.
+func (s *WorkloadService) clusterCapacity(ctx context.Context) clusterCapacityState {
 	if s.source == nil {
-		return nil, nil
+		return clusterCapacityState{}
 	}
 	snapshot, err := s.source.Snapshot(ctx)
 	if err != nil {
-		return nil, nil
+		return clusterCapacityState{}
 	}
 	inv := makeInventory(snapshot)
-	excludedMIG := &excludedCardSet{}
+	state := clusterCapacityState{
+		excludedMIG:  &excludedCardSet{},
+		unconfigured: &excludedCardSet{},
+	}
 	for _, group := range inv.physical.Groups {
 		if migGroupComputeExcluded(group) {
-			excludedMIG.add(&group.Members[0])
+			state.excludedMIG.add(&group.Members[0])
 		}
 	}
 	if !newOverviewCoverage(inv.nodeCoverage, "node", inv.physical.IncompleteNodes).Complete {
-		return nil, excludedMIG
+		return state
 	}
 	if !newOverviewCoverage(inv.deviceCoverage, "device", inv.physical.IncompleteDevices).Complete {
-		return nil, excludedMIG
+		return state
 	}
 	for i := range inv.physical.AcceleratorNodes {
 		n := &inv.physical.AcceleratorNodes[i]
 		if !newOverviewCoverage(n.DeviceCoverage, "device", inv.physical.UnresolvedOnNode[n.UID]).Complete {
-			return nil, excludedMIG
+			return state
 		}
 	}
 	var (
@@ -1076,13 +1187,15 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) (*pb.WorkloadClus
 		// multi-member or unconfirmed board must withhold cluster capacity rather than
 		// shrinking the denominator and fabricating overcommit percentages.
 		if len(group.Members) != 1 {
-			return nil, excludedMIG
+			return state
 		}
 		d := &group.Members[0]
 		if d.Configured == nil {
-			return nil, excludedMIG
+			return state
 		}
 		if !*d.Configured {
+			state.unconfigured.add(d)
+			state.recordUnconfiguredNode(string(d.Identity.NodeUID), d.Identity.Node)
 			continue
 		}
 		configuredCards++
@@ -1100,7 +1213,7 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) (*pb.WorkloadClus
 		}
 	}
 	if configuredCards == 0 {
-		return nil, excludedMIG
+		return state
 	}
 	out := &pb.WorkloadClusterCapacity{}
 	if memComplete && memBytes.Sign() > 0 {
@@ -1114,9 +1227,10 @@ func (s *WorkloadService) clusterCapacity(ctx context.Context) (*pb.WorkloadClus
 		}
 	}
 	if out.MemoryMib == nil && out.ComputeCores == nil {
-		return nil, excludedMIG
+		return state
 	}
-	return out, excludedMIG
+	state.capacity = out
+	return state
 }
 
 func wholeInt64(value resource.Quantity, divide int64) *int64 {

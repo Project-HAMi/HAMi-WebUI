@@ -18,7 +18,8 @@
       "vgpuCount": 1,
       "computeCores": 50,
       "coresKnown": true,
-      "memoryMib": "20480"
+      "memoryMib": "20480",
+      "hasUnconfirmed": false
     },
     "nodes": [
       {
@@ -54,7 +55,8 @@
         "vgpuCount": 1,
         "computeCores": 50,
         "coresKnown": true,
-        "memoryMib": "20480"
+        "memoryMib": "20480",
+        "hasUnconfirmed": false
       },
       "scheduling": null,
       "containers": [

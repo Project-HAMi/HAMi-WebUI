@@ -91,6 +91,9 @@ message WorkloadAllocatedTotals {
   bool cores_known = 5;
   // Confirmed effective memory subtotal in MiB across allocations with verified card memory.
   int64 memory_mib = 6;
+  // True when at least one bound, non-released effective GPU member has unconfirmed
+  // or unobserved allocations, so zero or partial totals must not be shown as complete.
+  optional bool has_unconfirmed = 7;
 }
 
 message WorkloadCardSummary {

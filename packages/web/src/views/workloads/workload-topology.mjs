@@ -649,6 +649,10 @@ export function collectPods(rawPods = []) {
     const totalRestarts = restartedContainers.reduce((sum, c) => sum + containerRestartCount(c), 0);
     const hasOomRestart = restartedContainers.some((c) => containerLastTerminationReason(c) === 'OOMKilled');
 
+    const hasUnconfirmed = allocated.hasUnconfirmed !== undefined && allocated.hasUnconfirmed !== null
+      ? Boolean(allocated.hasUnconfirmed)
+      : (!raw.pending && containers.some((c) => c?.allocationState === 'requested_unobserved'));
+
     pods.set(raw.podUid, {
       uid: raw.podUid,
       name: raw.name || raw.podUid,
@@ -672,6 +676,7 @@ export function collectPods(rawPods = []) {
       cardCount,
       vgpu: Number(allocated.vgpuCount || 0),
       hasAllocation: Boolean(allocated.hasAllocation),
+      hasUnconfirmed,
       requestMemoryMiB,
       requestCount,
       requestCores,

@@ -151,9 +151,14 @@ test('FilterPopover caps >100 options, scopes facets, resets search on reopen, a
     let counts = { nodeCounts: { 'node-a': 3, 'node-b': 1 }, deviceCounts: { 'GPU-000': 2 } }
     await page.route('**/api/v1/nodes', (route) => route.fulfill({ json: { list: nodes } }))
     await page.route('**/api/v1/devices', (route) => route.fulfill({ json: { list: gpus } }))
+    let failNextGroupList = false
     await page.route(workloadGroupListPattern, (route) => {
       const query = readWorkloadQuery(route)
       if (query.isSummaryRead) return route.fulfill({ json: { items: [], total: 0 } })
+      if (failNextGroupList) {
+        failNextGroupList = false
+        return route.fulfill({ status: 503, json: { message: 'unavailable' } })
+      }
       return route.fulfill({ json: { items: [], total: 0, ...counts } })
     })
 
@@ -179,39 +184,59 @@ test('FilterPopover caps >100 options, scopes facets, resets search on reopen, a
     assert.deepEqual(await countOf('node-b'), { text: '1', title: '1 workload' })
     assert.deepEqual(await countOf('node-c'), { text: '0', title: '0 workloads' })
 
-    // Node IP fragment search -> apply node-b -> scopes Accelerator facet to its 50 devices + All.
+    // Node IP fragment search -> apply node-a -> scopes Accelerator facet to its 50 devices + All with node-scoped counts.
+    await searchInput.fill('10.0.0')
+    await waitUntil(async() => await options.count() === 1)
+    await options.first().click()
+    await waitUntil(() => new URL(page.url()).searchParams.get('nodeName') === 'node-a')
+    await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
+    await waitUntil(async() => await options.count() === 51)
+    assert.deepEqual(await countOf('GPU-000'), { text: '2', title: '2 workloads' })
+    assert.deepEqual(await countOf('GPU-001'), { text: '0', title: '0 workloads' })
+
+    // Clear node -> Accelerator facet caps at All + 100 with "50 more" hint and omits cross-node counts -> typing finds item beyond 100.
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
+    await options.filter({ hasText: 'All Nodes' }).click()
+    await waitUntil(() => !new URL(page.url()).searchParams.has('nodeName'))
+    await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
+    await waitUntil(async() => await options.count() === 101)
+    assert.equal(await options.locator('.select-option-label__count').count(), 0)
+    assert.equal((await hint.textContent()).trim(), '50 more not shown. Keep typing to narrow the list.')
+    // Selecting a node whose request fails with 503 must not paste stale cross-node deviceCounts onto that node's cards.
+    failNextGroupList = true
+    await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
     await searchInput.fill('10.0.1')
     await waitUntil(async() => await options.count() === 1)
     await options.first().click()
     await waitUntil(() => new URL(page.url()).searchParams.get('nodeName') === 'node-b')
     await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
     await waitUntil(async() => await options.count() === 51)
-
-    // Clear node -> Accelerator facet caps at All + 100 with "50 more" hint -> typing finds item beyond 100.
+    assert.equal(await options.locator('.select-option-label__count').count(), 0)
     await popover.locator('.filter-rail-item', { hasText: 'Node' }).click()
     await options.filter({ hasText: 'All Nodes' }).click()
     await waitUntil(() => !new URL(page.url()).searchParams.has('nodeName'))
     await popover.locator('.filter-rail-item', { hasText: 'Accelerator' }).click()
     await waitUntil(async() => await options.count() === 101)
-    assert.deepEqual(await countOf('GPU-000'), { text: '2', title: '2 workloads' })
-    assert.deepEqual(await countOf('GPU-001'), { text: '0', title: '0 workloads' })
-    assert.equal((await hint.textContent()).trim(), '50 more not shown. Keep typing to narrow the list.')
     await searchInput.fill('GPU-120')
     await waitUntil(async() => await options.count() === 1 && await hint.count() === 0)
     await options.first().click()
-    await waitUntil(() => new URL(page.url()).searchParams.get('deviceId') === 'GPU-120')
+    await waitUntil(() => (
+      new URL(page.url()).searchParams.get('deviceId') === 'GPU-120'
+      && new URL(page.url()).searchParams.get('nodeName') === 'node-c'
+    ))
 
-    // Closing with no matches keeps deviceId; reopening clears search and restores all options.
+    // Closing with no matches keeps node-scoped deviceId; reopening clears search and restores node-scoped options.
     await searchInput.fill('no-such-device')
     await popover.locator('.filter-popover__empty').waitFor()
     await page.keyboard.press('Escape')
     await popover.waitFor({ state: 'hidden' })
     assert.equal(new URL(page.url()).searchParams.get('deviceId'), 'GPU-120')
+    assert.equal(new URL(page.url()).searchParams.get('nodeName'), 'node-c')
 
     await filterButton.click()
     await popover.waitFor()
     assert.equal(await searchInput.inputValue(), '')
-    await waitUntil(async() => await options.count() === 101)
+    await waitUntil(async() => await options.count() === 51)
     await page.keyboard.press('Escape')
     await popover.waitFor({ state: 'hidden' })
 
