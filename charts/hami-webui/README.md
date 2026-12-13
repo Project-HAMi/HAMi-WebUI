@@ -25,25 +25,32 @@ helm show values hami-webui/hami-webui \
   --version "${CHART_VERSION}" > values.yaml
 # Review and edit values.yaml for your cluster before installing it.
 PROMETHEUS_ADDRESS="http://prometheus.monitoring.svc.cluster.local:9090"
+PROMETHEUS_RELEASE="<kube-prometheus-stack-release>"
 helm install my-hami-webui hami-webui/hami-webui \
   --version "${CHART_VERSION}" \
   --create-namespace \
   --namespace hami \
   --values values.yaml \
   --set externalPrometheus.enabled=true \
-  --set-string externalPrometheus.address="${PROMETHEUS_ADDRESS}"
+  --set-string externalPrometheus.address="${PROMETHEUS_ADDRESS}" \
+  --set-string serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
+  --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
+  --set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
 ```
 
 Using `helm show values` and `helm install` with the same explicit version keeps
 the configuration schema and the installed templates together. For the selected
 release, treat the comments in the retrieved values file as authoritative. The
-[configuration guide below](#configuration-guide-for-hamiwebui-helm-chart)
+[configuration guide below](#configuration-guide-for-hami-webui-helm-chart)
 describes the Chart version shown at the top of this README.
 
-The command above assumes an existing Prometheus and Prometheus Operator. Its
-Prometheus resource must select the ServiceMonitors created by this Chart. See
-[Prometheus modes](#2-about-prometheus) before installing into a new cluster or
-one that uses raw scrape configuration.
+The command above assumes an existing `kube-prometheus-stack` release whose
+default `serviceMonitorSelector` matches `release=<Helm release>` (replace or
+adjust the label flags to match your Prometheus Operator selector). The
+DCGM label only applies when the bundled exporter is enabled (by default
+in 1.3.0, optional in Chart 2). The Prometheus resource must also
+select the HAMi-WebUI namespace. See [Prometheus modes](#2-about-prometheus)
+before installing into a new cluster or one that uses raw scrape configuration.
 
 Chart 2 deploys one `projecthami/hami-webui` image and one container. When
 upgrading from Chart 1.3, create a fresh Chart 2 values file and use

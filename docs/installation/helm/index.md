@@ -19,22 +19,15 @@ in the [HAMi-WebUI repository](https://github.com/Project-HAMi/HAMi-WebUI/issues
 
 To install HAMi-WebUI using Helm, ensure you meet these requirements:
 
-1. Kubectl on your localhost
+1. `kubectl` on your localhost.
 
-2. [HAMi](https://github.com/Project-HAMi/HAMi?tab=readme-ov-file#quick-start) (see version compatibility below)
-   WebUI reads HAMi's device configuration ConfigMap for Ascend models and
-   templates. If HAMi is not the `hami` release in `kube-system`, set
-   `hami.deviceConfig`; see the [Ascend guide](../../providers/ascend.md).
-
-### Version compatibility
-
-> _**Important**_: HAMi-WebUI v1.2.0+ uses the HAMi 2.9.0 metrics schema (renamed metrics/labels). If you upgrade HAMi-WebUI without upgrading HAMi, dashboards may break.
-
-| HAMi-WebUI version | Supported HAMi version | Metrics schema | Notes |
-| --- | --- | --- | --- |
-| <= v1.1.0 | >= 2.4.0, < 2.9.0 | old labels: `deviceuuid`, `devicetype`, `podnamespace`, `podname`, `ctrname` | For existing HAMi deployments before the metrics rename |
-| >= v1.2.0, < v2.0.0 | >= 2.9.0 | new labels: `device_uuid`, `device_type`, `namespace`, `pod`, `container` | Required after the HAMi 2.9.0 metrics rename |
-| v2.0.0 | 2.10.x, 2.11.x (verified with v2.11.1) | schema-2 `hami_webui_*` + HAMi 2.9.0+ labels | Metrics labels follow HAMi 2.9.0+, while About recognizes 2.10.x and 2.11.x; adds scoped shared-monitoring, pure-K8s MLU/MetaX inventory, MIG layouts, dual-view NVIDIA compute, and Ascend ENPU |
+2. [HAMi](https://github.com/Project-HAMi/HAMi#documentation) (see version
+   compatibility below). WebUI reads HAMi's device configuration ConfigMap for
+   vendor resource keys and Ascend models/templates, and queries Prometheus for
+   metrics scraped from HAMi's device-plugin monitor Service. If HAMi is not the
+   `hami` release in `kube-system`, set both `hami.deviceConfig` (`name` and
+   `namespace`) and `hamiServiceMonitor.svcNamespace`; see the
+   [Ascend guide](../../providers/ascend.md).
 
 3. External mode requires a reachable Prometheus-compatible HTTP API
    (Prometheus > 2.8.0 or VictoriaMetrics). Using the Chart's `ServiceMonitor`
@@ -45,6 +38,16 @@ To install HAMi-WebUI using Helm, ensure you meet these requirements:
 4. Kubernetes >= 1.19 and Helm > 3.0. The Kubernetes minimum matches the
    bundled monitoring dependencies and guarantees the stable Ingress
    `pathType: Prefix` contract.
+
+### Version compatibility
+
+> _**Important**_: HAMi-WebUI v1.2.0+ uses the HAMi 2.9.0 metrics schema (renamed metrics/labels). If you upgrade HAMi-WebUI without upgrading HAMi, dashboards may break.
+
+| HAMi-WebUI version | Supported HAMi version | Metrics schema | Notes |
+| --- | --- | --- | --- |
+| <= v1.1.0 | >= 2.4.0, < 2.9.0 | old labels: `deviceuuid`, `devicetype`, `podnamespace`, `podname`, `ctrname` | For existing HAMi deployments before the metrics rename |
+| >= v1.2.0, < v2.0.0 | >= 2.9.0 | new labels: `device_uuid`, `device_type`, `namespace`, `pod`, `container` | Required after the HAMi 2.9.0 metrics rename |
+| v2.0.0 | 2.10.x, 2.11.x (verified with v2.11.1) | schema-2 `hami_webui_*` + HAMi 2.9.0+ labels | Metrics labels follow HAMi 2.9.0+, while About recognizes 2.10.x and 2.11.x; adds scoped shared-monitoring, pure-K8s MLU/MetaX inventory, MIG layouts, dual-view NVIDIA compute, and Ascend ENPU |
 
 ## Install HAMi-WebUI using Helm
 
@@ -83,7 +86,8 @@ To set up the HAMi-WebUI Helm repository so that you download the correct HAMi-W
      --set externalPrometheus.enabled=true \
      --set-string externalPrometheus.address="${PROMETHEUS_ADDRESS}" \
      --set-string serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
-     --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
+     --set-string hamiServiceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}" \
+     --set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"
    ```
 
    Replace both placeholders. This example uses an existing
@@ -91,10 +95,9 @@ To set up the HAMi-WebUI Helm repository so that you download the correct HAMi-W
    `release=<Helm release>`. If your Prometheus uses another selector, apply its
    labels to the enabled ServiceMonitors instead. Its
    `serviceMonitorNamespaceSelector` must include the HAMi-WebUI namespace.
-   The bundled `dcgm-exporter` subchart is disabled by default; on NVIDIA
-   clusters that do not already deploy a `dcgm-exporter`, also add
-   `--set dcgm-exporter.enabled=true` and
-   `--set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"`.
+   The label does not enable `dcgm-exporter`. Chart 2 disables it by default,
+   while 1.3.0 enables it. Set `--set dcgm-exporter.enabled=true` only if you
+   need the bundled exporter. Use `false` if another exporter already runs.
    Do not copy the `main` values file into an older Chart release.
 
 3. Verify both the workload and the scrape contract:
@@ -467,12 +470,15 @@ DCGM exporter, apply the same label to its ServiceMonitor as shown above.
 HAMi's vgpu-monitor exposes workload identity as `namespace`, `pod`, and
 `container`. When Prometheus adds scrape-target labels with the same names and
 source labels are not honored, it renames the workload labels to `exported_*`.
-HAMi-WebUI's queries then return no series, and task utilization is reported as
-`0`.
+HAMi-WebUI's queries then return no series, and workload utilization is displayed
+as unavailable (`--`) rather than a valid reading.
 
-The included ServiceMonitor sets `hamiServiceMonitor.honorLabels: true`. If an
-external Prometheus discovers this ServiceMonitor, no additional scrape job is
-needed. For a separately managed scrape, set `honorLabels: true` on its
+The included ServiceMonitor sets `hamiServiceMonitor.honorLabels: true` and
+targets `hamiServiceMonitor.svcNamespace` (default `kube-system`). If HAMi is
+installed in another namespace, set `hamiServiceMonitor.svcNamespace` to that
+namespace so the ServiceMonitor discovers HAMi's device-plugin monitor Service.
+If an external Prometheus discovers this ServiceMonitor, no additional scrape
+job is needed. For a separately managed scrape, set `honorLabels: true` on its
 ServiceMonitor or use the equivalent raw Prometheus setting:
 
 ```yaml
@@ -574,20 +580,24 @@ and optionally `{__name__=~"DCGM_FI_PROF_GR_ENGINE_(ACTIVE|UTIL_RATIO)",GPU_I_ID
 when external DCGM profiling is enabled for MIG container utilization and
 slice-weighted whole-card MIG utilization.
 
+#### Enable bundled DCGM exporter (optional)
+
 The bundled `dcgm-exporter` subchart stays on `3.5.0` for broad baseline
 compatibility and is **disabled by default** (`dcgm-exporter.enabled=false`). If
 the cluster already runs an NVIDIA GPU Operator `dcgm-exporter`, leave the
 bundled subchart disabled and reuse that exporter rather than installing a
 second collector. On NVIDIA clusters without an existing `dcgm-exporter`, enable
-the bundled subchart with `--set dcgm-exporter.enabled=true` (and confirm it is
-scraped by the selected Prometheus). On MIG clusters that also want whole-card
-parent temperature and power sensors alongside MIG metrics, leave
-`dcgm-exporter.enabled=false`, deploy a standalone external `dcgm-exporter`
-`4.10.0+`, and verify that the selected Prometheus scrapes that target. If a
-**custom** counter CSV is configured on `dcgm-exporter` `4.8.3` or `4.8.4`,
-select `DCGM_FI_DEV_GPU_UTIL` instead of `DCGM_FI_DEV_GPU_UTIL_RATIO`: those two
-releases map the `_RATIO` name to the legacy percentage field, so a ratio-based
-decoder cannot distinguish `1%` from `100%`.
+the bundled subchart with `--set dcgm-exporter.enabled=true` and match your
+Prometheus Operator's ServiceMonitor selector (for example
+`--set-string dcgm-exporter.serviceMonitor.additionalLabels.release="${PROMETHEUS_RELEASE}"`
+on kube-prometheus-stack, then confirm the target is scraped). On MIG clusters
+that also want whole-card parent temperature and power sensors alongside MIG
+metrics, leave `dcgm-exporter.enabled=false`, deploy a standalone external
+`dcgm-exporter` `4.10.0+`, and verify that the selected Prometheus scrapes that
+target. If a **custom** counter CSV is configured on `dcgm-exporter` `4.8.3` or
+`4.8.4`, select `DCGM_FI_DEV_GPU_UTIL` instead of `DCGM_FI_DEV_GPU_UTIL_RATIO`:
+those two releases map the `_RATIO` name to the legacy percentage field, so a
+ratio-based decoder cannot distinguish `1%` from `100%`.
 
 For HAMi-core NVIDIA workloads, also query `hami_container_device_utilization_ratio`
 while a workload is active (for MIG workloads, container compute utilization comes
@@ -643,6 +653,13 @@ all namespaces and tune from observed peak CPU and memory:
 | Medium | `1,000 - 5,000` Pods | `cpu: 500m`, `memory: 1Gi` |
 | Large | `5,000 - 10,000` Pods | `cpu: 1000m`, `memory: 2Gi` |
 
+On clusters with hundreds of distinct GPU controllers (for example, hundreds of
+independent Deployments or Jobs), controller-owner resolution issues on-demand
+metadata `GET` requests when the owner cache is cold or expires. If that adds
+unwanted API server load or slow initial `/workloads` responses, set
+`workloads.ownerLookup=false` to group Pods by their immediate owner reference
+without additional Kubernetes API lookups.
+
 ### Serve from a URL prefix or embed in a platform
 
 To host HAMi-WebUI below a path such as `/hami/` or embed the whole application
@@ -664,6 +681,12 @@ kubectl logs --namespace=kube-system deployment/my-hami-webui
 ```
 
 For more information about accessing Kubernetes application logs, refer to [Pods](https://kubernetes.io/docs/reference/kubectl/cheatsheet/#interacting-with-running-pods) and [Deployments](https://kubernetes.io/docs/reference/kubectl/cheatsheet/#interacting-with-deployments-and-services).
+
+### Workloads return HTTP 503 (`POD_SOURCE_UNAVAILABLE`)
+
+The `/api/v1/workloads` group list and `/api/v1/workloads/{uid}` detail endpoints fail closed with HTTP `503` (error reason `POD_SOURCE_UNAVAILABLE`) whenever the shared Kubernetes Pod informer experiences an explicit LIST or WATCH failure (reported in the error message detail as `list_*`, `watch_*`, or `watch_deadline_exceeded`) so stale cached allocations are not shown as current. Routine `410 Gone` / `Expired` relists and clean watch stream EOFs continue returning HTTP `200`. After connectivity recovers, requests continue to return HTTP `503` with reason `POD_SOURCE_UNAVAILABLE` (message detail `consumer_pending`) until the local informer index catches up to the completed relist and watch stream.
+
+Check Kubernetes API server reachability, RBAC permissions (`list` and `watch` on `pods`), and HAMi-WebUI server logs. Recovery is automatic once LIST and WATCH succeed and the local index catches up; restart the `hami-webui` Deployment only as a last resort if a proxy or network interruption leaves the watch permanently wedged.
 
 
 ## Uninstall the HAMi-WebUI deployment

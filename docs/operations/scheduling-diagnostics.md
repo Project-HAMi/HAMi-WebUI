@@ -1,15 +1,19 @@
 # GPU workload scheduling information
 
-The Workloads page uses one table for HAMi-allocated containers and containers
-with recognized GPU requests, including those without a HAMi allocation record.
-Pending scheduling, starting,
-running, and abnormal workloads share the same identity column, filters, sorting,
-and pagination. Each row is a Pod/container pair. Containers from the same Pod
-share its scheduling diagnosis because Kubernetes schedules them together.
+The Workloads page opens in the **workload group view** (default), grouping
+accelerator Pods under their controlling owner (Deployment, StatefulSet, Job,
+Ray, Kubeflow, or standalone Pod) with topology and member drill-downs. It also
+provides a **container view** (`?view=containers`) listing individual
+Pod/container pairs. Both views cover HAMi-allocated workloads and workloads
+with recognized GPU requests without a HAMi allocation record. Pending
+scheduling, starting, running, and abnormal workloads share the same filters,
+sorting, and pagination; containers from the same Pod share its scheduling
+diagnosis because Kubernetes schedules them together.
 
-Open a workload without an allocation record to inspect its requests, scheduling feedback, and
-recorded events. The view is read-only. It does not submit a scheduling attempt,
-invoke HAMi's filter endpoint, or modify the Pod.
+Open a pending status pill or member in the group view, or an unallocated
+workload row in the container view, to inspect its requests, scheduling
+feedback, and recorded events. The view is read-only. It does not submit a
+scheduling attempt, invoke HAMi's filter endpoint, or modify the Pod.
 
 The scheduling information opens with a conclusion: the stage, how long the Pod
 has waited, and each unmet condition the scheduler reported. Suggested checks
@@ -54,14 +58,21 @@ events stay collapsed at the end.
   points to the original records. It suggests checking the scheduler only when no
   scheduling feedback exists.
 
-All rows use three compact values: GPU count, compute in card equivalents, and
-total memory in GiB. The workload status provides the lifecycle context without
-extra request/allocation labels. Quantities without allocation records come from the container's
-explicit requests; known per-GPU amounts are multiplied by the GPU count.
-Missing defaults, device-dependent memory percentages, zero absolute memory
-requests, and unknown resource units display `--` rather than a guessed total.
+The container view shows GPU count, compute in card equivalents, and memory
+when known. Without an allocation record, the row shows the container's request.
+For example, two GPUs at 40% memory each display `80%`, with no conversion to GiB.
+Unknown dimensions display `--`. Requests with only untyped keys show their
+original names and quantities.
 Original per-GPU requests remain available in the scheduling information.
 Requests do not become allocations, and rankings continue to describe allocation records.
+In the default workload group view, allocation subtotals include only confirmed HAMi
+allocations: running GPU containers without confirmed HAMi records are marked as
+`Allocation unconfirmed` (flagging partial subtotals as incomplete rather than reporting
+`0`). Selecting a card scopes the allocation to its node and device ID.
+Older links specifying only a device ID can match multiple nodes. Namespace
+share bars omit affected capacity denominators when allocations fall outside
+the configured inventory. The `/api/v1/workloads` group list and detail endpoints
+return HTTP `503` (`POD_SOURCE_UNAVAILABLE`) during Pod informer LIST/WATCH outages.
 Existing HAMi reservations before node binding remain in the allocation
 accounting and metrics without appearing as a second row for the same container.
 A reservation that no pending request represents, for example because its
@@ -75,12 +86,16 @@ and page are kept in the page address, so returning from a workload restores
 them.
 
 The list orders abnormal states first. A state that cannot be confirmed, such as
-after a node is lost, is shown and filtered as abnormal. Pending scheduling
-follows with the longest wait first, and its status explanation includes the
-wait time. Starting, terminating, running, and completed states come next.
-Otherwise, namespace, Pod, container identity, and UID keep the order stable.
-Name filters search both Pod and container names. Node and GPU filters match actual placement, so they exclude
-unbound requests even if a request names a preferred node or GPU.
+after a node is lost, is shown and filtered as abnormal. In the container view,
+pending scheduling follows with the longest wait first, and its status explanation
+includes the wait time; starting, terminating, running, and completed states come
+next, and namespace, Pod, container identity, and UID keep the order stable. In
+the workload group view, groups are ordered by status, namespace, owner kind,
+owner name, and UID.
+Name filters search Pod and container names. In group view, they also match
+the owner name, kind, or namespace. Node and GPU filters match actual
+placement. In the container view they exclude unbound requests. A matching
+group can still include unbound members and show their pending status.
 
 GPU containers without HAMi allocation records remain visible after node
 assignment. Their status comes from the observed container state, not inferred
@@ -89,18 +104,24 @@ checking scheduler integration and the device plugin when HAMi is expected.
 Real allocation records take precedence for the same Pod/container identity.
 These additional rows never enter allocation rankings or GPU-specific filters
 without a device allocation. Node filters use the observed node assignment.
-GPU init containers are labeled; ordinary CPU containers remain outside this view.
-HAMi can also allocate GPUs to init and sidecar containers. Those allocations are
-not yet part of the allocation records, so the list shows such a container as a
-request and its diagnosis can report that no allocation record was found.
+GPU init containers are labeled; ordinary CPU containers stay out of the
+container view (and collapse under a toggle in workload group details unless
+abnormal or restarted). In the default workload group view, HAMi reservations on
+active init and sidecar containers are accounted for in the Pod peak allocation
+ledger, and an active Pod's ordinary init reservations are shown as `released`
+once all ordinary init containers in that Pod have succeeded. In the container
+view, unallocated init/sidecar rows continue to display their requests and
+scheduling context.
 
-The list covers workloads that currently wait for, hold, or fail to use a GPU.
-Finished Pods, whose phase is Succeeded or Failed, are not listed: they hold no
-HAMi allocation and no longer wait for scheduling, and their retention depends on
-cluster cleanup. A container without an allocation record that has completed
-normally, such as a finished GPU init container, is not listed either. A
-completed container with an allocation record stays visible, because HAMi keeps
-a Pod's allocation until the Pod ends.
+The container view normally excludes finished Pods. A failed Pod with a GPU
+request can still appear as `allocation_failed` after `UnexpectedAdmissionError`
+or `hami.io/bind-phase=failed`. A completed container stays visible while its
+Pod retains an active allocation for it.
+
+The group view also shows completed (`closed`) batch and standalone workloads
+(such as a `Job` or bare Pod) when terminal GPU Pods are still retained in the
+cluster (long-lived controllers such as `Deployment` exclude terminated-only
+Pods), with zero active reservation once the Pod terminates.
 
 ## Configure request discovery
 
@@ -136,12 +157,10 @@ still list a Pod requesting a recognized prefix resource (such as
 `nvidia.com/mig-*`) without scheduling details unless that exact key is also
 configured.
 
-Default NVIDIA resource quantities have known display units. Custom keys keep
-their original names and quantities; their values are not guessed to mean a
-percentage or bytes. Requests from regular and init containers remain separate.
-The UI does not sum them into a purported Kubernetes effective request.
-The NVIDIA MiB mapping assumes HAMi's default memory factor of one; this WebUI
-does not currently read a customized HAMi memory factor.
+Scheduling details keep requests separate by container. A single-Pod group
+without an allocation can show the peak request across startup and runtime.
+The default NVIDIA `nvidia.com/gpumem` key uses the configured `memoryFactor`
+when available. Keys without known units retain their raw quantities.
 
 Native DRA claims, unknown resource keys, and submissions rejected before a Pod
 exists are outside this discovery path. No absence of a row or event proves the

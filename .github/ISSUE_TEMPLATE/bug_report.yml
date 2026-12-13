@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a bug or inaccurate reading in HAMi-WebUI
+labels: ["kind/bug"]
+body:
+  - type: textarea
+    id: webui-summary
+    attributes:
+      label: HAMi-WebUI environment summary (optional)
+      description: Paste the desensitized summary copied from About -> Report Issue in HAMi-WebUI if available. Remove any private cluster details before submitting.
+      placeholder: |
+        HAMi-WebUI: v2.0.0
+        HAMi: v2.11.1
+        ...
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the page or API route, filters, and workload/device setup needed to reproduce the issue.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: HAMi-WebUI version, HAMi version, Kubernetes version, accelerator vendor(s), and Prometheus setup (external vs bundled).
+      placeholder: "HAMi-WebUI v2.0.0, HAMi v2.11.1, K8s v1.30, NVIDIA A100, kube-prometheus-stack"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots (optional)
+      description: Sanitized server logs, browser console errors, or screenshots.

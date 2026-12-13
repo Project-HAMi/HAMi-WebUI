@@ -67,10 +67,11 @@ equal.
 ## Phase 1: candidate image
 
 Leave `charts/hami-webui/Chart.yaml` and `values.yaml` on the prior released
-version until the candidate image digests exist (so `main` never points a
-bumped Chart version at an older image digest). Candidate preflight validates
-the target `release_version` (`X.Y.Z`, major `>= 2`), builds the unified binary
-with `VERSION=vX.Y.Z` (while keeping `COMMIT=<source_sha>`), and seals
+version (or the existing `2.0.0` baseline for the initial 2.0 release) until
+the candidate image digests exist, so `main` never points a bumped Chart
+version at an older image digest. Candidate preflight validates the target
+`release_version` (`X.Y.Z`, major `>= 2`), builds the unified binary with
+`VERSION=vX.Y.Z` (while keeping `COMMIT=<source_sha>`), and seals
 `buildVersion: "vX.Y.Z"` into `candidate.json`.
 
 Run **Verified Stable Release** with:
@@ -99,11 +100,12 @@ BuildKit cache entry (for example a hanging `buildkit-blob-*` download in the
 `gh cache delete <id>` before dispatching a fresh `phase=candidate` run.
 
 Create a small release-metadata PR that atomically sets `Chart.yaml` `version`
-and `appVersion` (`X.Y.Z`), updates `charts/hami-webui/README.md` badges, pins
-`image.tag` (`vX.Y.Z`) and the Docker Hub `image.digest` from the candidate in
-`charts/hami-webui/values.yaml`, and adds curated release notes under
-`docs/releases/vX.Y.Z.md` (plus `CHANGELOG.md` if applicable). After the
-candidate source, only these paths may change:
+and `appVersion` (`X.Y.Z`), updates `charts/hami-webui/README.md` badges and
+default `image.tag` / `image.digest` rows, pins `image.tag` (`vX.Y.Z`) and the
+Docker Hub `image.digest` from the candidate in `charts/hami-webui/values.yaml`
+(only the Docker Hub digest is pinned in `values.yaml`), and adds curated
+release notes under `docs/releases/vX.Y.Z.md` (plus `CHANGELOG.md` if
+applicable). After the candidate source, only these paths may change:
 
 - `charts/hami-webui/Chart.yaml`
 - `charts/hami-webui/values.yaml`
@@ -156,12 +158,16 @@ acceptance.
 
 The acceptance matrix must cover installation and lifecycle safety on a
 representative supported GPU/Kubernetes environment, plus device discovery,
-allocation, workload metrics, and ordinary WebUI use. During soak verification,
+allocation, workload metrics, and ordinary WebUI use. Confirm that
+`/api/v1/about` reports `webui.version` matching `release-manifest.json`'s
+`buildVersion` and `webui.commit` matching the manifest's top-level `sourceSha`
+(the candidate build commit, not `release.sourceSha`). During soak verification,
 confirm zero unexpected `503 POD_SOURCE_UNAVAILABLE` responses under steady
-operation and verify prompt recovery to HTTP 200 (without serving deleted
-allocations) after a transient Pod informer disruption. An authorized maintainer
-must inspect the running WebUI for this exact bundle and explicitly record
-approval. Automated checks, silence, or approval of another run do not count.
+operation and verify recovery to HTTP 200 within a bounded target (for example
+`<= 30s`, without serving deleted allocations) after a transient Pod informer
+disruption. An authorized maintainer must inspect the running WebUI for this
+exact bundle and explicitly record approval. Automated checks, silence, or
+approval of another run do not count.
 
 Only after that approval may `STABLE_RELEASES_ENABLED` be changed to `true` and
 the pending protected deployment be approved. Keep `main` frozen and the

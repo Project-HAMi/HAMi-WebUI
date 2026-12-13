@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability report (private)
+    url: https://github.com/Project-HAMi/HAMi-WebUI/security/advisories/new
+    about: Report security issues privately instead of opening a public issue.
