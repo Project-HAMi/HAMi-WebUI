@@ -106,6 +106,22 @@ if grep -Eq '^[[:space:]]+(command|args):' <<<"${application_container}"; then
   exit 1
 fi
 
+container_security_context="$(awk '
+  $0 == "          securityContext:" { in_sc = 1; print; next }
+  in_sc && /^          [[:alpha:]][[:alnum:]]*:/ { exit }
+  in_sc { print }
+' <<<"${application_container}")"
+if ! grep -Fq 'allowPrivilegeEscalation: false' <<<"${container_security_context}" ||
+  ! grep -Fq 'readOnlyRootFilesystem: true' <<<"${container_security_context}" ||
+  ! grep -Fq 'runAsNonRoot: true' <<<"${container_security_context}" ||
+  ! grep -Fq -- '- ALL' <<<"${container_security_context}" ||
+  ! grep -Fq 'type: RuntimeDefault' <<<"${container_security_context}" ||
+  grep -Fq 'runAsUser:' <<<"${container_security_context}"; then
+  echo "Default application container securityContext must enforce container-level hardening without pinning runAsUser" >&2
+  echo "${container_security_context}" >&2
+  exit 1
+fi
+
 probe_block() {
   local probe_name="$1"
   awk -v probe="${probe_name}" '

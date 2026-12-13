@@ -63,12 +63,20 @@ podAnnotations: {}
 podSecurityContext: {}
 # fsGroup: 2000
 
-securityContext: {}
-  # capabilities:
-  #   drop:
-  #   - ALL
-  # readOnlyRootFilesystem: true
-  # runAsNonRoot: true
+# Container-level hardening for the hami-webui application container itself.
+# This does not make the whole Chart PodSecurity Restricted when privileged
+# monitoring subcharts such as dcgm-exporter are enabled. Leave runAsUser unset
+# by default (the scratch image already sets USER 65532:65532) so clusters with
+# dynamic UID ranges (for example, OpenShift) keep working without overrides.
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
 # runAsUser: 1000
 
 service:

@@ -129,9 +129,11 @@ yq -e '
 # Build a minimal two-commit repository so the contract test exercises the
 # candidate-to-release comparison rather than relying on this checkout's history.
 contract_repo="${work_dir}/contract-repo"
-mkdir -p "${contract_repo}/charts/hami-webui"
+mkdir -p "${contract_repo}/charts/hami-webui/templates"
 cp "${fixture_dir}/Chart.yaml" "${fixture_dir}/Chart.lock" "${fixture_dir}/values.yaml" \
   "${contract_repo}/charts/hami-webui/"
+printf 'kind: Deployment\nmetadata:\n  name: hami-webui\n' \
+  >"${contract_repo}/charts/hami-webui/templates/deployment.yaml"
 git -C "${contract_repo}" init -q
 git -C "${contract_repo}" config user.name release-test
 git -C "${contract_repo}" config user.email release-test@example.invalid
@@ -278,6 +280,69 @@ git -C "${work_dir}/bad-chart" commit -qm 'forbidden chart metadata'
 bad_chart_sha="$(git -C "${work_dir}/bad-chart" rev-parse HEAD)"
 require_failure "Chart.yaml non-version change" \
   verify_contract_in_repo "${work_dir}/bad-chart" "${bad_chart_sha}"
+
+# Moving a non-release file into an allowed path must still fail instead of
+# hiding behind Git rename detection.
+cp -R "${contract_repo}" "${work_dir}/bad-rename"
+mkdir -p "${work_dir}/bad-rename/docs/releases"
+git -C "${work_dir}/bad-rename" mv \
+  charts/hami-webui/templates/deployment.yaml \
+  docs/releases/moved-deployment.yaml
+git -C "${work_dir}/bad-rename" commit -qm 'rename template into docs/releases'
+bad_rename_sha="$(git -C "${work_dir}/bad-rename" rev-parse HEAD)"
+require_failure "renamed non-release template into allowed path" \
+  verify_contract_in_repo "${work_dir}/bad-rename" "${bad_rename_sha}"
+
+# Removing --version from helm install while keeping it on helm show values in
+# the same fenced code block must fail install documentation validation.
+cp -R "${contract_repo}" "${work_dir}/bad-install-doc"
+awk '
+  /helm install fixture hami-webui\/hami-webui/ { in_install = 1; print; next }
+  in_install && /--version "\$\{CHART_VERSION\}"/ { in_install = 0; next }
+  { print }
+' "${work_dir}/bad-install-doc/charts/hami-webui/README.md" >"${work_dir}/bad-install-doc/README.tmp"
+mv "${work_dir}/bad-install-doc/README.tmp" "${work_dir}/bad-install-doc/charts/hami-webui/README.md"
+require_failure "unversioned helm install sharing code block with versioned show values" \
+  bash "${release_dir}/../verify-install-docs.sh" \
+    "${work_dir}/bad-install-doc/charts/hami-webui" \
+    "${release_dir}/../../docs/installation/helm/index.md"
+
+# Piping helm show values into an unversioned helm install must fail, and an
+# inline shell comment must not satisfy --version.
+cp -R "${contract_repo}" "${work_dir}/bad-install-pipe"
+cat >"${work_dir}/bad-install-pipe/charts/hami-webui/README.md" <<'EOF'
+# HAMi-WebUI release fixture
+
+![Version: 2.0.1](https://img.shields.io/badge/Version-2.0.1-informational?style=flat-square)
+![AppVersion: 2.0.1](https://img.shields.io/badge/AppVersion-2.0.1-informational?style=flat-square)
+
+```console
+CHART_VERSION="X.Y.Z"
+helm show values hami-webui/hami-webui --version "${CHART_VERSION}" | helm install fixture hami-webui/hami-webui --values - --set externalPrometheus.enabled=true --set-string externalPrometheus.address="http://prometheus.example.invalid:9090"
+```
+EOF
+require_failure "piped unversioned helm install" \
+  bash "${release_dir}/../verify-install-docs.sh" \
+    "${work_dir}/bad-install-pipe/charts/hami-webui" \
+    "${release_dir}/../../docs/installation/helm/index.md"
+
+cp -R "${contract_repo}" "${work_dir}/bad-install-comment"
+cat >"${work_dir}/bad-install-comment/charts/hami-webui/README.md" <<'EOF'
+# HAMi-WebUI release fixture
+
+![Version: 2.0.1](https://img.shields.io/badge/Version-2.0.1-informational?style=flat-square)
+![AppVersion: 2.0.1](https://img.shields.io/badge/AppVersion-2.0.1-informational?style=flat-square)
+
+```console
+CHART_VERSION="X.Y.Z"
+helm show values hami-webui/hami-webui --version "${CHART_VERSION}" > values.yaml
+helm install fixture hami-webui/hami-webui --values values.yaml --set externalPrometheus.enabled=true --set-string externalPrometheus.address="http://prometheus.example.invalid:9090" # --version "${CHART_VERSION}"
+```
+EOF
+require_failure "inline comment spoofing helm install version" \
+  bash "${release_dir}/../verify-install-docs.sh" \
+    "${work_dir}/bad-install-comment/charts/hami-webui" \
+    "${release_dir}/../../docs/installation/helm/index.md"
 
 # Verify the canonical bundle accepts exact bytes and rejects tampering.
 bundle="${work_dir}/bundle"

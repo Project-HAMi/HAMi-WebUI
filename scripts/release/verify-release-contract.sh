@@ -53,7 +53,11 @@ git cat-file -e "${release_sha}^{commit}"
 git merge-base --is-ancestor "${candidate_sha}" "${release_sha}" || \
   release_die "candidate source is not an ancestor of the release commit"
 
-while IFS= read -r changed_path; do
+changed_paths_file="$(mktemp)"
+trap 'rm -f "${changed_paths_file}"' EXIT
+git diff --no-renames --name-only -z "${candidate_sha}..${release_sha}" >"${changed_paths_file}" || \
+  release_die "failed to diff candidate and release commits"
+while IFS= read -r -d '' changed_path; do
   case "${changed_path}" in
     charts/hami-webui/Chart.yaml | charts/hami-webui/values.yaml | charts/hami-webui/README.md | CHANGELOG.md | docs/releases/*)
       ;;
@@ -61,7 +65,7 @@ while IFS= read -r changed_path; do
       release_die "non-release input changed after the candidate build: ${changed_path}"
       ;;
   esac
-done < <(git diff --name-only "${candidate_sha}..${release_sha}")
+done <"${changed_paths_file}"
 
 # The two YAML files are release metadata only for the fields below. Allowing a
 # whole-file path must not permit dependency, repository, or runtime defaults to
