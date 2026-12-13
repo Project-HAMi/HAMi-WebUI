@@ -349,6 +349,119 @@ configuration.
 {{- end -}}
 
 {{/*
+Validate cluster-level external label matchers and Secret-backed custom HTTP
+headers for an external Prometheus endpoint. Header values are mounted as files
+via a projected Secret volume (without subPath) so Secret rotation is picked up
+automatically and values never enter ConfigMaps or logs.
+*/}}
+{{- define "hami-webui.validatePrometheusScope" -}}
+{{- $external := default (dict) .Values.externalPrometheus -}}
+{{- $enabled := default false (get $external "enabled") -}}
+{{- $rawMatchers := get $external "externalLabelMatchers" -}}
+{{- if and $rawMatchers (not (kindIs "map" $rawMatchers)) -}}
+{{- fail "externalPrometheus.externalLabelMatchers must be a map" -}}
+{{- end -}}
+{{- $matchers := default (dict) $rawMatchers -}}
+{{- if and (gt (len $matchers) 0) (not $enabled) -}}
+{{- fail "externalPrometheus.externalLabelMatchers requires externalPrometheus.enabled=true" -}}
+{{- end -}}
+{{- range $label, $val := $matchers -}}
+{{- if or (not (regexMatch "^[A-Za-z_][A-Za-z0-9_]*$" $label)) (hasPrefix "__" $label) -}}
+{{- fail (printf "externalPrometheus.externalLabelMatchers label %q is invalid; use a non-reserved Prometheus label name" $label) -}}
+{{- end -}}
+{{- if not (kindIs "string" $val) -}}
+{{- fail (printf "externalPrometheus.externalLabelMatchers.%s must be a string" $label) -}}
+{{- end -}}
+{{- if empty $val -}}
+{{- fail (printf "externalPrometheus.externalLabelMatchers.%s must not be empty" $label) -}}
+{{- end -}}
+{{- end -}}
+{{- $rawHeaders := get $external "headers" -}}
+{{- if and $rawHeaders (not (kindIs "map" $rawHeaders)) -}}
+{{- fail "externalPrometheus.headers must be a map" -}}
+{{- end -}}
+{{- $headers := default (dict) $rawHeaders -}}
+{{- if and (gt (len $headers) 0) (not $enabled) -}}
+{{- fail "externalPrometheus.headers requires externalPrometheus.enabled=true" -}}
+{{- end -}}
+{{- $reserved := list
+      "authorization" "host" "content-encoding" "content-length" "content-type"
+      "user-agent" "connection" "keep-alive" "proxy-authenticate" "proxy-authorization"
+      "www-authenticate" "accept-encoding" "transfer-encoding" "te" "trailer" "upgrade"
+      "x-prometheus-remote-write-version" "x-prometheus-remote-read-version"
+      "x-prometheus-scrape-timeout-seconds"
+      "x-amz-date" "x-amz-security-token" "x-amz-content-sha256" -}}
+{{- $seenLower := dict -}}
+{{- range $name := sortAlpha (keys $headers) -}}
+{{- if ne $name (trim $name) -}}
+{{- fail (printf "externalPrometheus.headers key %q must not contain surrounding whitespace" $name) -}}
+{{- end -}}
+{{- if not (regexMatch "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$" $name) -}}
+{{- fail (printf "externalPrometheus.headers key %q is not a valid HTTP header name" $name) -}}
+{{- end -}}
+{{- $lower := lower $name -}}
+{{- if hasKey $seenLower $lower -}}
+{{- fail (printf "externalPrometheus.headers contains duplicate header %q (conflicts with %q)" $name (get $seenLower $lower)) -}}
+{{- end -}}
+{{- $_ := set $seenLower $lower $name -}}
+{{- if has $lower $reserved -}}
+{{- fail (printf "externalPrometheus.headers key %q is reserved and cannot be configured as a custom header" $name) -}}
+{{- end -}}
+{{- $entry := get $headers $name -}}
+{{- if not (kindIs "map" $entry) -}}
+{{- fail (printf "externalPrometheus.headers.%s must be a map with existingSecret and key" $name) -}}
+{{- end -}}
+{{- range $k := keys $entry -}}
+{{- if not (has $k (list "existingSecret" "key")) -}}
+{{- fail (printf "externalPrometheus.headers.%s has unsupported field %q" $name $k) -}}
+{{- end -}}
+{{- end -}}
+{{- range $field := list "existingSecret" "key" -}}
+{{- if not (and (hasKey $entry $field) (kindIs "string" (get $entry $field))) -}}
+{{- fail (printf "externalPrometheus.headers.%s.%s must be a non-empty string" $name $field) -}}
+{{- end -}}
+{{- $v := get $entry $field -}}
+{{- if or (empty $v) (ne $v (trim $v)) -}}
+{{- fail (printf "externalPrometheus.headers.%s.%s must be a non-empty string without surrounding whitespace" $name $field) -}}
+{{- end -}}
+{{- end -}}
+{{- $key := get $entry "key" -}}
+{{- if not (regexMatch "^[A-Za-z0-9._-]+$" $key) -}}
+{{- fail (printf "externalPrometheus.headers.%s Secret key %q is invalid" $name $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Build a deterministic mount plan for Secret-backed Prometheus custom headers.
+Returns JSON: {"files": [{"name": ..., "path": ...}], "secrets": [{"name": ..., "items": [{"key": ..., "path": ...}]}]}
+*/}}
+{{- define "hami-webui.prometheusHeaderPlan" -}}
+{{- $external := default (dict) .Values.externalPrometheus -}}
+{{- $enabled := default false (get $external "enabled") -}}
+{{- $headers := default (dict) (get $external "headers") -}}
+{{- $files := list -}}
+{{- $bySecret := dict -}}
+{{- if and $enabled (gt (len $headers) 0) -}}
+{{- range $idx, $name := sortAlpha (keys $headers) -}}
+{{- $entry := get $headers $name -}}
+{{- $secret := get $entry "existingSecret" -}}
+{{- $key := get $entry "key" -}}
+{{- $path := printf "header-%d" $idx -}}
+{{- $files = append $files (dict "name" $name "path" $path) -}}
+{{- $items := default (list) (get $bySecret $secret) -}}
+{{- $items = append $items (dict "key" $key "path" $path) -}}
+{{- $_ := set $bySecret $secret $items -}}
+{{- end -}}
+{{- end -}}
+{{- $secrets := list -}}
+{{- range $secretName := sortAlpha (keys $bySecret) -}}
+{{- $secrets = append $secrets (dict "name" $secretName "items" (get $bySecret $secretName)) -}}
+{{- end -}}
+{{- dict "files" $files "secrets" $secrets | toJson -}}
+{{- end -}}
+
+{{/*
 Create chart name and version as used by the chart label.
 */}}
 {{- define "hami-webui.chart" -}}

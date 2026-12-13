@@ -348,6 +348,91 @@ silently skipped it for every HTTPS Prometheus endpoint. Before upgrading an
 installation that relies on an untrusted self-signed certificate, configure its
 CA as shown above or explicitly opt into the temporary insecure setting.
 
+### Query a shared multi-cluster Prometheus
+
+Leave `externalPrometheus.externalLabelMatchers` and `externalPrometheus.headers`
+at their empty defaults (`{}`) when the configured Prometheus or VictoriaMetrics
+instance scrapes only this cluster.
+
+Configure these settings when a single-cluster HAMi-WebUI queries a shared
+central monitoring endpoint (such as Thanos Querier, Grafana Mimir,
+VictoriaMetrics Cluster, or a federated/remote-write Prometheus) that aggregates
+metrics from multiple clusters or tenants:
+
+- **`externalLabelMatchers`**: exact-equality cluster-level label matchers
+  automatically injected into every telemetry, `up` probe, workload, sensor,
+  and trend PromQL selector issued by HAMi-WebUI. Use only cluster-level
+  external labels injected by the cluster's scraper (for example Prometheus
+  `external_labels` or `vmagent -remoteWrite.label`). Do not put workload or
+  host labels such as `namespace`, `pod`, or `node` here, because they filter
+  out `up` and exporter-level series that do not carry those labels. Only exact
+  equality (`=`) is applied; empty values and `__*` internal label names are
+  rejected at startup. The only intentional unscoped query is the cached About
+  scope self-check below.
+- **`headers`**: optional custom HTTP headers required by a multi-tenant query
+  gateway (for example `X-Scope-OrgID` for Grafana Mimir or Cortex). Each header
+  references an existing Secret and key in the HAMi-WebUI namespace. The Chart
+  mounts each value as a read-only file without `subPath` so Secret rotation
+  takes effect on subsequent requests without copying values into the ConfigMap
+  or Pod environment.
+
+First create a Secret if the endpoint requires custom headers:
+
+```bash
+kubectl create secret generic monitoring-query-identity \
+  --namespace kube-system \
+  --from-file=tenant=/secure/path/mimir-tenant-id
+```
+
+Then configure the cluster label scope and headers in `values.yaml`:
+
+```yaml
+externalPrometheus:
+  enabled: true
+  address: "https://monitoring-query.example.com/prometheus"
+  externalLabelMatchers:
+    env: prod
+    k8s_cluster: sh-01
+  headers:
+    X-Scope-OrgID:
+      existingSecret: monitoring-query-identity
+      key: tenant
+```
+
+High-availability scraper deduplication (for example removing duplicate `replica`
+or `prometheus_replica` series) must be handled by the monitoring query layer
+(such as Thanos `--query.replica-label`, VictoriaMetrics
+`-dedup.minScrapeInterval`, or Mimir HA Tracker). For VictoriaMetrics,
+`-dedup.minScrapeInterval` deduplicates only series with identical label sets,
+so HA scrapers must emit identical labels for the same target (including
+omitting or dropping per-scraper `replica` / `prometheus_replica` labels before
+ingestion). HAMi-WebUI intentionally does not guess replica deduplication in
+PromQL and drops ambiguous duplicate producer series rather than double-counting
+them.
+
+For integrity-sensitive telemetry and uniqueness checks, HAMi-WebUI also
+conservatively degrades readings when the upstream backend signals an
+incomplete response (non-empty `warnings` from Prometheus/Thanos or top-level
+`"isPartial": true` from VictoriaMetrics Cluster), without tripping the
+availability circuit breaker or emitting false zeroes. Standard Prometheus
+`"infos"` annotations do not trigger degradation. On VictoriaMetrics Cluster or
+Thanos Querier, prefer disabling partial responses on the query frontend when
+strict completeness is required (for example VictoriaMetrics
+`-search.denyPartialResponse` or Thanos `partial_response=false`).
+
+After installation, open the About dialog in HAMi-WebUI to verify the query
+scope:
+
+- When `externalLabelMatchers` or `headers` is set, HAMi-WebUI skips the
+  single-instance `/api/v1/targets` check and reports that target discovery was
+  skipped for a shared monitoring endpoint.
+- HAMi-WebUI runs a lightweight scalar scope self-check against the configured
+  matchers. When no scoped series are found, About may issue a single cached
+  unscoped `count(up)` check using the same tenant headers: if upstream targets
+  exist, About warns to verify the configured label matchers (for example
+  `prod_a` instead of `prod-a`); otherwise it reports that scope could not be
+  confirmed. Business telemetry and trend readings always stay scoped.
+
 ### Prometheus scrape configuration
 
 ServiceMonitor objects are discovery requests, not proof of collection. The

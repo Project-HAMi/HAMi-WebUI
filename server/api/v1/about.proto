@@ -76,6 +76,9 @@ message PrometheusStatus {
   bool refresh_query_failed = 4;
   // Identified metrics backend: "prometheus", "victoriametrics", or omitted when unconfirmed.
   optional string backend_kind = 5;
+  // Scope check outcome when external_label_matchers are configured:
+  // "matched", "metrics_without_up", "scope_mismatch", or "indeterminate"; omitted when unconfigured.
+  optional string scope_status = 6;
 }
 
 
@@ -86,6 +89,9 @@ message DeviceSources {
   repeated string checked_keys = 3;
   bool plugins_checked = 4;
   bool exporters_checked = 5;
+  // Set when active scrape target discovery was skipped (for example "shared_endpoint"
+  // when external label matchers or custom request headers are configured).
+  optional string exporters_skipped_reason = 6;
 }
 
 message DevicePlugin {

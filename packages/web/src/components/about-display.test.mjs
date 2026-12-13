@@ -5,6 +5,7 @@ import en from '../locales/en.js';
 import zh from '../locales/zh.js';
 import {
   describeMetricsBackend,
+  describePrometheusScope,
   describeWebUIBuild,
   displayVersion,
   docsURL,
@@ -248,10 +249,36 @@ test('metrics backend display tracks identified kind and hides unconfirmed versi
   }
 });
 
+test('describePrometheusScope surfaces actionable scope states without clutter', () => {
+  assert.equal(describePrometheusScope(undefined), null);
+  assert.equal(describePrometheusScope({ reachable: true }), null);
+  assert.equal(describePrometheusScope({ reachable: true, scopeStatus: 'matched' }), null);
+  assert.equal(describePrometheusScope({ reachable: false, scopeStatus: 'indeterminate' }), null);
+  assert.equal(describePrometheusScope({ reachable: true, scopeStatus: 'constructor' }), null);
+
+  assert.deepEqual(describePrometheusScope({ reachable: true, scopeStatus: 'scope_mismatch' }), {
+    status: 'scope_mismatch',
+    tone: 'warning',
+    key: 'about.scopeNotice.mismatch',
+  });
+  assert.deepEqual(describePrometheusScope({ reachable: true, scopeStatus: 'metrics_without_up' }), {
+    status: 'metrics_without_up',
+    tone: 'info',
+    key: 'about.scopeNotice.metricsWithoutUp',
+  });
+  assert.deepEqual(describePrometheusScope({ reachable: true, scopeStatus: 'indeterminate' }), {
+    status: 'indeterminate',
+    tone: 'info',
+    key: 'about.scopeNotice.indeterminate',
+  });
+});
+
 test('every state, notice and edge has copy in both languages', () => {
   const keys = [
     ...['development', 'local', 'unknown'].map((kind) => `about.build.${kind}`),
     ...['missing', 'unavailable', 'mixed', 'unsupported', 'development'].map((notice) => `about.notice.${notice}`),
+    ...['mismatch', 'metricsWithoutUp', 'indeterminate'].map((notice) => `about.scopeNotice.${notice}`),
+    'about.sources.skippedShared',
     ...['seconds', 'minutes', 'hours', 'days'].map((unit) => `about.age.${unit}`),
     ...['resources', 'metrics', 'scheduling', 'registration', 'usage'].map((edge) => `about.topology.${edge}`),
     ...['scheduler', 'devicePlugin'].map((name) => `about.component.${name}`),

@@ -5,7 +5,10 @@
 {{- $frontendSettings := default (dict) .Values.frontend -}}
 {{- include "hami-webui.validatePrometheusAuthentication" . -}}
 {{- include "hami-webui.validatePrometheusTLS" . -}}
+{{- include "hami-webui.validatePrometheusScope" . -}}
 {{- $externalPrometheus := default (dict) .Values.externalPrometheus -}}
+{{- $prometheusHeaderPlan := include "hami-webui.prometheusHeaderPlan" . | fromJson -}}
+{{- $mountPrometheusHeaders := gt (len $prometheusHeaderPlan.secrets) 0 -}}
 {{- $prometheusAuthorization := default (dict) (get $externalPrometheus "authorization") -}}
 {{- $prometheusBasicAuth := default (dict) (get $externalPrometheus "basicAuth") -}}
 {{- $prometheusAuthorizationSecret := default "" (get $prometheusAuthorization "existingSecret") -}}
@@ -119,6 +122,11 @@ spec:
               mountPath: /apps/prometheus-tls/
               readOnly: true
             {{- end }}
+            {{- if $mountPrometheusHeaders }}
+            - name: prometheus-headers
+              mountPath: /apps/prometheus-headers/
+              readOnly: true
+            {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -166,5 +174,19 @@ spec:
               {{- with (get $prometheusTLS "keyKey") }}
               - key: {{ . | quote }}
                 path: tls.key
+              {{- end }}
+        {{- end }}
+        {{- if $mountPrometheusHeaders }}
+        - name: prometheus-headers
+          projected:
+            sources:
+              {{- range $src := $prometheusHeaderPlan.secrets }}
+              - secret:
+                  name: {{ $src.name | quote }}
+                  items:
+                    {{- range $item := $src.items }}
+                    - key: {{ $item.key | quote }}
+                      path: {{ $item.path | quote }}
+                    {{- end }}
               {{- end }}
         {{- end }}

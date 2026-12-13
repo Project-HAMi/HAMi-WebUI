@@ -2,9 +2,15 @@ package telemetry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-kratos/kratos/v2/log"
 	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 
@@ -21,11 +28,17 @@ import (
 )
 
 type fakeRangeQuerier struct {
-	fn func(context.Context, string, promv1.Range) (model.Value, error)
+	scope prom.Scope
+	fn    func(context.Context, string, promv1.Range) (model.Value, error)
 }
 
-func (f fakeRangeQuerier) QueryRange(ctx context.Context, query string, r promv1.Range) (model.Value, error) {
-	return f.fn(ctx, query, r)
+func (f fakeRangeQuerier) Range(ctx context.Context, expr prom.Expr, r promv1.Range) (prom.Result, error) {
+	query, err := expr.Render(f.scope)
+	if err != nil {
+		return prom.Result{}, err
+	}
+	v, err := f.fn(ctx, query, r)
+	return prom.Result{Value: v}, err
 }
 
 func TestHistoricalReaderValidationAndCanonicalParams(t *testing.T) {
@@ -114,8 +127,8 @@ func TestHistoricalReaderValidationAndCanonicalParams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("30d cluster trends failed: %v", err)
 	}
-	if thirtyDayReply.StepSeconds != int64((6 * time.Hour) / time.Second) {
-		t.Fatalf("30d StepSeconds = %d, want %d", thirtyDayReply.StepSeconds, int64((6 * time.Hour) / time.Second))
+	if thirtyDayReply.StepSeconds != int64((6*time.Hour)/time.Second) {
+		t.Fatalf("30d StepSeconds = %d, want %d", thirtyDayReply.StepSeconds, int64((6*time.Hour)/time.Second))
 	}
 }
 
@@ -163,8 +176,9 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 			t.Fatalf("device query missing optional node_uid filter: %s", q)
 		}
 	}
-	if seenQueries[4] != `avg(hami_device_temperature{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})` ||
-		seenQueries[5] != `avg(hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})` {
+	wantTemp := `avg((hami_device_temperature{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"}) and on () ((count(hami_device_temperature{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})) == (1)))`
+	wantPower := `avg((hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"}) and on () ((count(hami_device_power{node="worker-1",provider="hami-nvidia",device_uuid="dev-1"})) == (1)))`
+	if seenQueries[4] != wantTemp || seenQueries[5] != wantPower {
 		t.Fatalf("device sensor queries = %v", seenQueries[4:])
 	}
 
@@ -175,9 +189,11 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("plain device trends failed: %v", err)
 	}
+	wantPlainTemp := `avg((hami_device_temperature{device_uuid="dev-1"}) and on () ((count(hami_device_temperature{device_uuid="dev-1"})) == (1)))`
+	wantPlainPower := `avg((hami_device_power{device_uuid="dev-1"}) and on () ((count(hami_device_power{device_uuid="dev-1"})) == (1)))`
 	if len(seenQueries) != 6 ||
-		seenQueries[4] != `avg(hami_device_temperature{device_uuid="dev-1"})` ||
-		seenQueries[5] != `avg(hami_device_power{device_uuid="dev-1"})` {
+		seenQueries[4] != wantPlainTemp ||
+		seenQueries[5] != wantPlainPower {
 		t.Fatalf("plain device sensor queries = %v", seenQueries)
 	}
 
@@ -192,9 +208,11 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("HCU device trends failed: %v", err)
 	}
+	wantHCUTemp := `avg((hami_device_temperature{node="worker-1",provider="HCU",device_uuid="serial-01"}) and on () ((count(hami_device_temperature{node="worker-1",provider="HCU",device_uuid="serial-01"})) == (1)))`
+	wantHCUPower := `avg((hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"}) and on () ((count(hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"})) == (1)))`
 	if len(seenQueries) != 6 ||
-		seenQueries[4] != `avg(hami_device_temperature{node="worker-1",provider="HCU",device_uuid="serial-01"})` ||
-		seenQueries[5] != `avg(hami_device_power{node="worker-1",provider="HCU",device_uuid="serial-01"})` {
+		seenQueries[4] != wantHCUTemp ||
+		seenQueries[5] != wantHCUPower {
 		t.Fatalf("HCU device sensor queries = %v", seenQueries)
 	}
 
@@ -204,8 +222,16 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("cluster trends failed: %v", err)
 	}
-	if len(seenQueries) != 4 || !strings.Contains(seenQueries[2], "100 * avg(") || strings.Contains(seenQueries[2], "sum_over_time") {
+	if len(seenQueries) != 4 || !strings.Contains(seenQueries[2], "(100) * (avg(") || strings.Contains(seenQueries[2], "sum_over_time") {
 		t.Fatalf("cluster compute_utilization_percent must evaluate 100 * avg(...) at outer step: %v", seenQueries)
+	}
+	for i, q := range seenQueries {
+		if strings.Contains(q, "min by") {
+			t.Fatalf("cluster query[%d] still uses min==max instead of producer uniqueness: %s", i, q)
+		}
+		if !strings.Contains(q, "count by (provider, node_uid, device_id)") || !strings.Contains(q, "on (provider, node_uid, device_id)") {
+			t.Fatalf("cluster query[%d] missing (provider, node_uid, device_id) uniqueness guard: %s", i, q)
+		}
 	}
 
 	seenQueries = nil
@@ -225,15 +251,21 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 		if strings.Contains(q, "hami_webui_device_") {
 			t.Fatalf("container scope must not query physical metrics: %s", q)
 		}
+		if strings.Contains(q, "clamp_min") {
+			t.Fatalf("container query must not clamp zero memory denominator to 1: %s", q)
+		}
 		if !strings.Contains(q, `container_pod_uuid="worker:pod-uid-1"`) {
 			t.Fatalf("container query missing canonical container_pod_uuid: %s", q)
 		}
 		if !strings.Contains(q, "and ignoring (container_pod_uuid)") {
 			t.Fatalf("container query must pair target identity before aggregation: %s", q)
 		}
-		if !strings.Contains(q, "== count(max by (node, provider, device_uuid)") {
+		if !strings.Contains(q, "== (count(max by (node, provider, device_uuid)") {
 			t.Fatalf("container query missing device-set completeness guard: %s", q)
 		}
+	}
+	if !strings.Contains(seenQueries[1], "(hami_container_vmemory_allocated{") || !strings.Contains(seenQueries[1], ") > (0)") {
+		t.Fatalf("container memory query missing positive denominator gate: %s", seenQueries[1])
 	}
 
 	seenQueries = nil
@@ -253,18 +285,18 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 		t.Fatalf("container expected-allocation queries = %d, want 2", len(seenQueries))
 	}
 	for _, q := range seenQueries {
-		if !strings.Contains(q, ") == 2) and on () (sum(") || !strings.Contains(q, ") == 3)") {
+		if !strings.Contains(q, ") == (2))") || !strings.Contains(q, "and on () ((sum(") || !strings.Contains(q, ") == (3))") {
 			t.Fatalf("expected device/vGPU completeness guard missing in %s", q)
 		}
 		if !strings.Contains(q, "count(avg by (node, provider, device_uuid)") && !strings.Contains(q, "count(max by (node, provider, device_uuid)") {
 			t.Fatalf("expected per-metric count guard missing in %s", q)
 		}
 	}
-	if !strings.Contains(seenQueries[0], "(count(avg by (node, provider, device_uuid)") || !strings.Contains(seenQueries[0], ") == 2") {
-		t.Fatalf("compute query missing == 2 guard: %s", seenQueries[0])
+	if strings.Count(seenQueries[0], ") == (2)") < 3 {
+		t.Fatalf("compute query missing device/producer/core == 2 guards: %s", seenQueries[0])
 	}
-	if strings.Count(seenQueries[1], ") == 2") < 3 {
-		t.Fatalf("memory query missing device/memAlloc/memUsed == 2 guards: %s", seenQueries[1])
+	if strings.Count(seenQueries[1], ") == (2)") < 5 {
+		t.Fatalf("memory query missing device/producer/memAlloc/pairedMemUsed == 2 guards: %s", seenQueries[1])
 	}
 
 	// Changing expected counts must not reuse cached trends from a different shape.
@@ -272,7 +304,7 @@ func TestHistoricalReaderBuildsSafeNamedPromQLQueries(t *testing.T) {
 	if _, err := reader.TrendsWithExpectedAllocation(context.Background(), req, 1, 2); err != nil {
 		t.Fatalf("container trends with updated expected allocation failed: %v", err)
 	}
-	if len(seenQueries) != 2 || !strings.Contains(seenQueries[0], ") == 1)") || !strings.Contains(seenQueries[0], ") == 2)") {
+	if len(seenQueries) != 2 || !strings.Contains(seenQueries[0], ") == (1))") || !strings.Contains(seenQueries[0], ") == (2))") {
 		t.Fatalf("expected cache separation for different allocation counts, got %v", seenQueries)
 	}
 }
@@ -302,11 +334,11 @@ func TestHistoricalReaderAlignsGridAndPreservesMissingAndConflictStates(t *testi
 	})
 
 	reply, err := reader.Trends(context.Background(), &obsv1.TrendsRequest{
-		Scope: "device",
+		Scope:    "device",
 		DeviceId: "dev-opaque-1",
-		Start: start.Format(time.RFC3339),
-		End:   end.Format(time.RFC3339),
-		Step:  "60s",
+		Start:    start.Format(time.RFC3339),
+		End:      end.Format(time.RFC3339),
+		Step:     "60s",
 	})
 	if err != nil {
 		t.Fatalf("Trends failed: %v", err)
@@ -668,4 +700,282 @@ func parsedCacheKey(t *testing.T, req *obsv1.TrendsRequest, now time.Time) strin
 		t.Fatal(err)
 	}
 	return parsed.cacheKey()
+}
+
+func writeMatrixJSON(w http.ResponseWriter, ts float64, val string, extra map[string]any) {
+	w.Header().Set("Content-Type", "application/json")
+	payload := map[string]any{
+		"status": "success",
+		"data": map[string]any{
+			"resultType": "matrix",
+			"result": []any{
+				map[string]any{
+					"metric": map[string]string{},
+					"values": [][]any{{ts, val}},
+				},
+			},
+		},
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func TestHistoricalTrendsTenantHeaderRotationAndPinning(t *testing.T) {
+	dir := t.TempDir()
+	tenantFile := filepath.Join(dir, "tenant")
+	if err := os.WriteFile(tenantFile, []byte("tenant-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseNow := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	ts := float64(baseNow.Unix())
+
+	var (
+		mu          sync.Mutex
+		seenTenants []string
+		rotateOnce  atomic.Bool
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tenant := r.Header.Get("X-Scope-OrgID")
+		mu.Lock()
+		seenTenants = append(seenTenants, tenant)
+		mu.Unlock()
+		if rotateOnce.CompareAndSwap(true, false) {
+			_ = os.WriteFile(tenantFile, []byte("tenant-b\n"), 0o600)
+		}
+		switch tenant {
+		case "tenant-a":
+			writeMatrixJSON(w, ts, "13", nil)
+		case "tenant-b":
+			writeMatrixJSON(w, ts, "89", nil)
+		default:
+			http.Error(w, "unknown tenant", http.StatusForbidden)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+		Headers: map[string]string{"X-Scope-OrgID": tenantFile},
+	}, log.NewStdLogger(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := NewHistoricalObservationReader(client)
+	reader.now = func() time.Time { return baseNow }
+
+	req := &obsv1.TrendsRequest{
+		Scope: "cluster",
+		Start: baseNow.Add(-time.Minute).Format(time.RFC3339),
+		End:   baseNow.Format(time.RFC3339),
+		Step:  "60s",
+	}
+
+	// Corrupt header file: Trends must issue 0 upstream queries and degrade to prom_unavailable.
+	if err := os.WriteFile(tenantFile, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unavailable, err := reader.Trends(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Trends during pin failure returned error: %v", err)
+	}
+	mu.Lock()
+	hitsDuringFailure := len(seenTenants)
+	mu.Unlock()
+	if hitsDuringFailure != 0 {
+		t.Fatalf("upstream received %d requests while header pin failed, want 0", hitsDuringFailure)
+	}
+	for _, s := range unavailable.Series {
+		if s.State.GetState() != resourceview.Unknown || s.State.GetReason() != "prom_unavailable" {
+			t.Fatalf("series %s state = %+v, want unknown/prom_unavailable", s.Metric, s.State)
+		}
+	}
+
+	// Between-request rotation within the cache TTL must not reuse stale tenant-a cache.
+	if err := os.WriteFile(tenantFile, []byte("tenant-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replyA, err := reader.Trends(context.Background(), req)
+	if err != nil {
+		t.Fatalf("tenant-a Trends() failed: %v", err)
+	}
+	if got := replyA.Series[0].Points[1].GetValue(); got != 13 {
+		t.Fatalf("tenant-a value = %v, want 13", got)
+	}
+	if err := os.WriteFile(tenantFile, []byte("tenant-b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replyB, err := reader.Trends(context.Background(), req)
+	if err != nil {
+		t.Fatalf("tenant-b Trends() failed: %v", err)
+	}
+	if got := replyB.Series[0].Points[1].GetValue(); got != 89 {
+		t.Fatalf("tenant-b value = %v, want 89 (stale tenant-a cache reused)", got)
+	}
+
+	// Mid-flight rotation during a multi-query cluster call must keep all sub-queries
+	// pinned to tenant-a, and the following call must pick up tenant-b without reusing cache.
+	if err := os.WriteFile(tenantFile, []byte("tenant-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	midReader := NewHistoricalObservationReader(client)
+	midReader.now = func() time.Time { return baseNow }
+	mu.Lock()
+	seenTenants = nil
+	mu.Unlock()
+	rotateOnce.Store(true)
+
+	pinnedA, err := midReader.Trends(context.Background(), req)
+	if err != nil {
+		t.Fatalf("mid-flight Trends() failed: %v", err)
+	}
+	for i, s := range pinnedA.Series {
+		if got := s.Points[1].GetValue(); got != 13 {
+			t.Fatalf("series[%d] mixed tenant value = %v, want 13 across all sub-queries", i, got)
+		}
+	}
+	mu.Lock()
+	gotTenants := slices.Clone(seenTenants)
+	mu.Unlock()
+	if len(gotTenants) != 4 || !slices.Equal(gotTenants, []string{"tenant-a", "tenant-a", "tenant-a", "tenant-a"}) {
+		t.Fatalf("first Trends() sent mixed tenants across sub-queries: %v", gotTenants)
+	}
+
+	nextB, err := midReader.Trends(context.Background(), req)
+	if err != nil {
+		t.Fatalf("post-rotation Trends() failed: %v", err)
+	}
+	for i, s := range nextB.Series {
+		if got := s.Points[1].GetValue(); got != 89 {
+			t.Fatalf("post-rotation series[%d] = %v, want 89", i, got)
+		}
+	}
+	mu.Lock()
+	afterTenants := slices.Clone(seenTenants[len(gotTenants):])
+	mu.Unlock()
+	if len(afterTenants) != 4 || !slices.Equal(afterTenants, []string{"tenant-b", "tenant-b", "tenant-b", "tenant-b"}) {
+		t.Fatalf("post-rotation Trends() tenants = %v, want 4 tenant-b queries", afterTenants)
+	}
+}
+
+func TestHistoricalTrendsRejectsPartialResponsesWithoutCaching(t *testing.T) {
+	baseNow := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	ts := float64(baseNow.Unix())
+	req := &obsv1.TrendsRequest{
+		Scope: "cluster",
+		Start: baseNow.Add(-time.Minute).Format(time.RFC3339),
+		End:   baseNow.Format(time.RFC3339),
+		Step:  "60s",
+	}
+
+	for _, tc := range []struct {
+		name         string
+		partialExtra map[string]any
+		cleanExtra   map[string]any
+		cleanVal     string
+		wantVal      float64
+	}{
+		{
+			name:         "warnings",
+			partialExtra: map[string]any{"warnings": []string{"partial response: store timeout"}},
+			cleanVal:     "50",
+			wantVal:      50,
+		},
+		{
+			name:         "isPartial",
+			partialExtra: map[string]any{"isPartial": true},
+			cleanExtra:   map[string]any{"isPartial": false},
+			cleanVal:     "42",
+			wantVal:      42,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var partial atomic.Bool
+			partial.Store(true)
+			var hits atomic.Int32
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if partial.Load() {
+					writeMatrixJSON(w, ts, "20", tc.partialExtra)
+					return
+				}
+				writeMatrixJSON(w, ts, tc.cleanVal, tc.cleanExtra)
+			}))
+			t.Cleanup(server.Close)
+
+			client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{}, log.NewStdLogger(io.Discard))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := NewHistoricalObservationReader(client)
+			reader.now = func() time.Time { return baseNow }
+
+			partialReply, err := reader.Trends(context.Background(), req)
+			if err != nil {
+				t.Fatalf("partial Trends() failed: %v", err)
+			}
+			for _, s := range partialReply.Series {
+				if s.State.GetState() != resourceview.Unknown || s.State.GetReason() != "partial_response" {
+					t.Fatalf("partial series %s state = %+v, want unknown/partial_response", s.Metric, s.State)
+				}
+			}
+
+			partial.Store(false)
+			hitsBefore := hits.Load()
+			recovered, err := reader.Trends(context.Background(), req)
+			if err != nil {
+				t.Fatalf("recovered Trends() failed: %v", err)
+			}
+			if hits.Load() <= hitsBefore {
+				t.Fatal("partial response was cached instead of re-querying upstream")
+			}
+			if recovered.Series[0].State.GetState() != resourceview.Known || recovered.Series[0].Points[1].GetValue() != tc.wantVal {
+				t.Fatalf("recovered series = state:%v val:%v, want known %v", recovered.Series[0].State, recovered.Series[0].Points[1].GetValue(), tc.wantVal)
+			}
+		})
+	}
+}
+
+type cancelOnPinQuerier struct {
+	fakeRangeQuerier
+	cancel context.CancelFunc
+}
+
+func (q *cancelOnPinQuerier) PinHeaders(ctx context.Context) (context.Context, string, error) {
+	if q.cancel != nil {
+		q.cancel()
+	}
+	return ctx, "fp-same", nil
+}
+
+func TestTrendsHonorsContextCancellationAfterPinHeaders(t *testing.T) {
+	baseNow := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	req := &obsv1.TrendsRequest{
+		Scope: "cluster",
+		Start: baseNow.Add(-10 * time.Minute).Format(time.RFC3339),
+		End:   baseNow.Format(time.RFC3339),
+		Step:  "60s",
+	}
+	q := &cancelOnPinQuerier{
+		fakeRangeQuerier: fakeRangeQuerier{
+			fn: func(_ context.Context, _ string, _ promv1.Range) (model.Value, error) {
+				return model.Matrix{}, nil
+			},
+		},
+	}
+	reader := NewHistoricalObservationReaderWithQuerier(q)
+	reader.now = func() time.Time { return baseNow }
+
+	// Populate the cache with an active context first.
+	if _, err := reader.Trends(context.Background(), req); err != nil {
+		t.Fatalf("warm Trends() failed: %v", err)
+	}
+
+	// Cancel during PinHeaders: must return context.Canceled instead of serving cached reply.
+	ctx, cancel := context.WithCancel(context.Background())
+	q.cancel = cancel
+	if reply, err := reader.Trends(ctx, req); !errors.Is(err, context.Canceled) || reply != nil {
+		t.Fatalf("Trends(canceled in PinHeaders) = (%v, %v), want (nil, context.Canceled)", reply, err)
+	}
 }

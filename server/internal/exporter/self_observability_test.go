@@ -38,12 +38,12 @@ func TestSelfObservabilityCollectorEmitsBoundedClientSplitsAndObservationStates(
 	if err != nil {
 		t.Fatalf("create prom client: %v", err)
 	}
-	if _, err := client.Query(context.Background(), "up"); err != nil {
+	if _, err := client.Instant(context.Background(), prom.Series("up"), time.Now()); err != nil {
 		t.Fatalf("successful query failed: %v", err)
 	}
 	failMode.Store(true)
 	for i := 0; i < 4; i++ {
-		_, _ = client.Query(context.Background(), "up")
+		_, _ = client.Instant(context.Background(), prom.Series("up"), time.Now())
 	}
 
 	at := time.Unix(1760000000, 0).UTC()

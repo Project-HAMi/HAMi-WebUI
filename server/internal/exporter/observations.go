@@ -177,5 +177,5 @@ func observationQuantity(reading provider.TelemetryReading, scale float64, unit,
 	if err != nil {
 		return unknownObservation(unit, source, "invalid_sample")
 	}
-	return resourceview.Quantity{Value: &quantity, Unit: unit, State: &viewv1.FieldState{State: resourceview.Known, Source: source, Scope: "device", ObservedAt: timestamppb.New(reading.Selection.SampleAt), Params: map[string]string{"job": reading.Selection.Source.Job, "instance": reading.Selection.Source.Instance, "cluster": reading.Selection.Source.Cluster, "rawName": reading.Selection.RawName}}}
+	return resourceview.Quantity{Value: &quantity, Unit: unit, State: &viewv1.FieldState{State: resourceview.Known, Source: source, Scope: "device", ObservedAt: timestamppb.New(reading.Selection.SampleAt), Params: map[string]string{"job": reading.Selection.Source.Job, "instance": reading.Selection.Source.Instance, "rawName": reading.Selection.RawName}}}
 }

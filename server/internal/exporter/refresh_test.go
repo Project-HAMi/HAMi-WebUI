@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 
 	"github.com/go-kratos/kratos/v2/log"
@@ -48,7 +47,7 @@ func TestDropCurrentCycleDoesNotLeakStagedValues(t *testing.T) {
 func TestMetricsRefreshTwoCycleTelemetrySemantics(t *testing.T) {
 	tests := []struct {
 		name               string
-		secondResponse     *pb.InstantResponse
+		secondResponse     *testInstantResponse
 		secondErr          error
 		wantTemperature    bool
 		wantTemperatureVal float64
@@ -57,7 +56,7 @@ func TestMetricsRefreshTwoCycleTelemetrySemantics(t *testing.T) {
 	}{
 		{
 			name:            "empty omits telemetry without degrading",
-			secondResponse:  &pb.InstantResponse{},
+			secondResponse:  &testInstantResponse{},
 			wantSuccess:     1,
 			wantLastSuccess: 200,
 		},
@@ -88,7 +87,7 @@ func TestMetricsRefreshTwoCycleTelemetrySemantics(t *testing.T) {
 			}
 			response := instantValue(42)
 			var queryErr error
-			querier := &fakeInstantQuerier{query: func(context.Context, *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+			querier := &fakeInstantQuerier{query: func(context.Context, *testQueryRequest) (*testInstantResponse, error) {
 				if queryErr != nil {
 					return nil, queryErr
 				}
@@ -143,7 +142,7 @@ func TestMetricsRefreshCommitsSuccessfulTelemetryWhenAnotherQueryFails(t *testin
 	value := float32(42)
 	failTemperature := false
 	temperatureQuery := `avg(mlu_temperature{uuid="MLU-refresh-mixed"})`
-	querier := &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+	querier := &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
 		if failTemperature && req.GetQuery() == temperatureQuery {
 			return nil, errors.New("temperature query failed")
 		}
@@ -185,7 +184,7 @@ func TestMetricsRefreshDoesNotDegradeForUnsupportedHygonTelemetry(t *testing.T) 
 		Id: "DCU-refresh-unsupported", Devmem: 16384, Devcore: 100, Count: 1,
 		Type: "DCU", NodeName: "node-refresh-hygon", Provider: biz.HygonGPUDevice,
 	}
-	querier := &fakeInstantQuerier{query: func(context.Context, *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+	querier := &fakeInstantQuerier{query: func(context.Context, *testQueryRequest) (*testInstantResponse, error) {
 		return instantValue(42), nil
 	}}
 	now := time.Unix(275, 0)
@@ -230,7 +229,7 @@ func TestMetricsRefreshFatalAuthorityFailureDropsEntireStage(t *testing.T) {
 		return devices, nil
 	}}
 	value := float32(42)
-	querier := &fakeInstantQuerier{query: func(context.Context, *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+	querier := &fakeInstantQuerier{query: func(context.Context, *testQueryRequest) (*testInstantResponse, error) {
 		return instantValue(value), nil
 	}}
 	now := time.Unix(300, 0)
@@ -274,7 +273,7 @@ func TestMetricsRefreshUsesCycleContextForNestedQueries(t *testing.T) {
 	}
 	queryObservedCancellation := false
 	ctx, cancel := context.WithCancel(context.Background())
-	querier := &fakeInstantQuerier{query: func(ctx context.Context, _ *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+	querier := &fakeInstantQuerier{query: func(ctx context.Context, _ *testQueryRequest) (*testInstantResponse, error) {
 		cancel()
 		<-ctx.Done()
 		queryObservedCancellation = true
@@ -298,7 +297,7 @@ func TestMetricsRefreshUsesCycleContextForNestedQueries(t *testing.T) {
 }
 
 func TestQueryDeviceAdditionalTreatsEmptyVectorAsExpectedOmission(t *testing.T) {
-	generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{{}}}}
+	generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{{}}}}
 	_, err := generator.queryDeviceAdditional(context.Background(), "", biz.CambriconGPUDevice, "MLU-empty-additional")
 	if !errors.Is(err, errNoMetricData) {
 		t.Fatalf("queryDeviceAdditional() error = %v, want errNoMetricData", err)
@@ -314,17 +313,17 @@ func TestMetricsRefreshExpiresRetainedCellsAfterMaxSampleAgeFatalFailures(t *tes
 	now := time.Unix(1000, 0)
 	var listErr error
 	nodeRepo := &failListDevicesRepo{devices: []*biz.DeviceInfo{device}, errFn: func() error { return listErr }}
-	querier := &fakeInstantQuerier{query: func(context.Context, *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+	querier := &fakeInstantQuerier{query: func(context.Context, *testQueryRequest) (*testInstantResponse, error) {
 		return instantValue(55), nil
 	}}
 	logger := log.NewStdLogger(io.Discard)
 	gen := &MetricsGenerator{
-		nodeUsecase:    biz.NewNodeUsecase(nodeRepo, logger),
-		podUsecase:     biz.NewPodUseCase(&fakePodRepo{}, logger),
-		monitorService: querier,
-		timeout:        time.Minute,
-		log:            log.NewHelper(logger),
-		now:            func() time.Time { return now },
+		nodeUsecase: biz.NewNodeUsecase(nodeRepo, logger),
+		podUsecase:  biz.NewPodUseCase(&fakePodRepo{}, logger),
+		promQuerier: querier,
+		timeout:     time.Minute,
+		log:         log.NewHelper(logger),
+		now:         func() time.Time { return now },
 	}
 	t.Cleanup(func() { deleteTrackedTestCells(gen) })
 
@@ -353,7 +352,7 @@ type failListDevicesRepo struct {
 	errFn   func() error
 }
 
-func (r *failListDevicesRepo) ListAll(context.Context) ([]*biz.Node, error)        { return nil, nil }
+func (r *failListDevicesRepo) ListAll(context.Context) ([]*biz.Node, error)       { return nil, nil }
 func (r *failListDevicesRepo) GetNode(context.Context, string) (*biz.Node, error) { return nil, nil }
 func (r *failListDevicesRepo) ListAllDevices(context.Context) ([]*biz.DeviceInfo, error) {
 	if r.errFn != nil {
@@ -431,12 +430,12 @@ func newRefreshCycleTestGenerator(
 ) *MetricsGenerator {
 	logger := log.NewStdLogger(io.Discard)
 	return &MetricsGenerator{
-		nodeUsecase:    biz.NewNodeUsecase(nodeRepo, logger),
-		podUsecase:     biz.NewPodUseCase(podRepo, logger),
-		monitorService: querier,
-		timeout:        time.Minute,
-		log:            log.NewHelper(logger),
-		now:            now,
+		nodeUsecase: biz.NewNodeUsecase(nodeRepo, logger),
+		podUsecase:  biz.NewPodUseCase(podRepo, logger),
+		promQuerier: querier,
+		timeout:     time.Minute,
+		log:         log.NewHelper(logger),
+		now:         now,
 	}
 }
 

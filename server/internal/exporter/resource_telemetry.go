@@ -32,40 +32,45 @@ var (
 	errTelemetrySeriesLimit = errors.New("physical telemetry batch exceeded series limit")
 )
 
-type queryAtFunc func(context.Context, string, time.Time) (model.Value, error)
+type queryAtFunc func(context.Context, prom.Expr, time.Time) (prom.Result, error)
 
-func familyQueryClauses(family, filter string) (valueClause, timeClause string) {
-	selector := family + filter
-	valueClause = fmt.Sprintf("label_replace(%s, %q, %q, %q, %q)", selector, sampleRoleLabel, sampleValuePrefix+family, "", "")
-	timeClause = fmt.Sprintf("label_replace(timestamp(%s), %q, %q, %q, %q)", selector, sampleRoleLabel, sampleTimePrefix+family, "", "")
+func familyQueryClauses(family string, matchers []prom.Matcher) (valueClause, timeClause prom.Expr) {
+	selector := prom.Series(family, matchers...)
+	valueClause = prom.LabelReplace(selector, sampleRoleLabel, sampleValuePrefix+family, "", "")
+	timeClause = prom.LabelReplace(prom.Timestamp(selector), sampleRoleLabel, sampleTimePrefix+family, "", "")
 	return valueClause, timeClause
 }
 
-func splitFamilyQueries(families []string, filter string, maxBytes int) []string {
-	const joiner = " or "
+func renderedByteLen(expr prom.Expr, scope prom.Scope) (int, bool) {
+	rendered, err := expr.Render(scope)
+	if err != nil {
+		return 0, false
+	}
+	return len(rendered), true
+}
+
+func splitFamilyQueries(families []string, matchers []prom.Matcher, scope prom.Scope, maxBytes int) []prom.Expr {
 	var (
-		exprs []string
-		cur   []string
-		size  int
+		exprs []prom.Expr
+		cur   []prom.Expr
 	)
 	for _, family := range families {
-		valClause, tsClause := familyQueryClauses(family, filter)
-		pairLen := len(valClause) + len(joiner) + len(tsClause)
-		addLen := pairLen
-		if len(cur) > 0 {
-			addLen += len(joiner)
+		valClause, tsClause := familyQueryClauses(family, matchers)
+		for _, clause := range []prom.Expr{valClause, tsClause} {
+			if len(cur) > 0 && maxBytes > 0 {
+				candidate := make([]prom.Expr, 0, len(cur)+1)
+				candidate = append(candidate, cur...)
+				candidate = append(candidate, clause)
+				if size, ok := renderedByteLen(prom.Or(candidate...), scope); ok && size > maxBytes {
+					exprs = append(exprs, prom.Or(cur...))
+					cur = nil
+				}
+			}
+			cur = append(cur, clause)
 		}
-		if len(cur) > 0 && maxBytes > 0 && size+addLen > maxBytes {
-			exprs = append(exprs, strings.Join(cur, joiner))
-			cur = nil
-			size = 0
-			addLen = pairLen
-		}
-		cur = append(cur, valClause, tsClause)
-		size += addLen
 	}
 	if len(cur) > 0 {
-		exprs = append(exprs, strings.Join(cur, joiner))
+		exprs = append(exprs, prom.Or(cur...))
 	}
 	return exprs
 }
@@ -74,19 +79,23 @@ func splitFamilyQueries(families []string, filter string, maxBytes int) []string
 // timestamp(label_replace(selector, ...)) reports the query evaluation time.
 // Tagging each value and timestamp selector with a unique regular label keeps
 // plain `or` disjoint across both Prometheus and VictoriaMetrics (which ignores
-// __name__ when matching `or` operands), while splitting by byte length keeps
-// every sub-query within backend query-length limits at one shared evaluation time.
-func queryFamilies(ctx context.Context, query queryAtFunc, families []string, filter string, at time.Time) (provider.TelemetryRawFamilies, error) {
-	exprs := splitFamilyQueries(families, filter, telemetryMaxQueryBytes)
+// __name__ when matching `or` operands), while splitting by rendered byte length
+// (including deployment scope matchers) keeps every sub-query within backend
+// query-length limits at one shared evaluation time.
+func queryFamilies(ctx context.Context, query queryAtFunc, scope prom.Scope, families []string, matchers []prom.Matcher, at time.Time) (provider.TelemetryRawFamilies, error) {
+	exprs := splitFamilyQueries(families, matchers, scope, telemetryMaxQueryBytes)
 	type pair struct{ values, timestamps model.Vector }
 	byName := map[string]*pair{}
 	seriesCount := 0
 	for _, expr := range exprs {
-		value, err := query(ctx, expr, at)
+		res, err := query(ctx, expr, at)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", errTelemetryQuery, err)
 		}
-		rows, ok := value.(model.Vector)
+		if res.Incomplete() {
+			return nil, fmt.Errorf("%w: incomplete upstream Prometheus response", errTelemetryQuery)
+		}
+		rows, ok := res.Value.(model.Vector)
 		if !ok {
 			return nil, fmt.Errorf("%w: expected an instant vector", errTelemetryQuery)
 		}
@@ -144,7 +153,7 @@ func targetEvidence(samples []provider.TelemetrySample, at time.Time) map[provid
 	result := map[provider.TelemetryTarget]provider.TelemetryTargetEvidence{}
 	for _, s := range samples {
 		l := s.Labels
-		target := provider.TelemetryTarget{Cluster: l["cluster"], Job: l["job"], Instance: l["instance"]}
+		target := provider.TelemetryTarget{Job: l["job"], Instance: l["instance"]}
 		if target.Job == "" || target.Instance == "" {
 			continue
 		}
@@ -185,7 +194,7 @@ type telemetryBatch struct {
 	groups  []telemetryKeyGroup
 }
 
-func telemetryPlan(devices []resourceview.Device, dialects []provider.TelemetryDialect) []telemetryBatch {
+func telemetryPlan(devices []resourceview.Device, dialects []provider.TelemetryDialect, scope prom.Scope) []telemetryBatch {
 	var plan []telemetryBatch
 	for _, dialect := range dialects {
 		if dialect == nil {
@@ -212,7 +221,7 @@ func telemetryPlan(devices []resourceview.Device, dialects []provider.TelemetryD
 		var groups []telemetryKeyGroup
 		for _, key := range keys {
 			candidate := append(groups, telemetryKeyGroup{key: key, devices: byKey[key]})
-			if len(groups) > 0 && (len(candidate) > telemetryIDsPerQuery || singleFamilyExceedsBudget(dialect, candidate, telemetryMaxQueryBytes)) {
+			if len(groups) > 0 && (len(candidate) > telemetryIDsPerQuery || singleFamilyExceedsBudget(dialect, candidate, scope, telemetryMaxQueryBytes)) {
 				plan = append(plan, telemetryBatch{dialect: dialect, groups: groups})
 				groups = []telemetryKeyGroup{{key: key, devices: byKey[key]}}
 				continue
@@ -226,30 +235,30 @@ func telemetryPlan(devices []resourceview.Device, dialects []provider.TelemetryD
 	return plan
 }
 
-func singleFamilyExceedsBudget(dialect provider.TelemetryDialect, groups []telemetryKeyGroup, maxBytes int) bool {
+func singleFamilyExceedsBudget(dialect provider.TelemetryDialect, groups []telemetryKeyGroup, scope prom.Scope, maxBytes int) bool {
 	if len(groups) <= 1 || maxBytes <= 0 {
 		return false
 	}
-	families, filter, _ := buildBatchSpec(dialect, groups)
+	families, matchers, _ := buildBatchSpec(dialect, groups)
 	for _, family := range families {
-		valClause, tsClause := familyQueryClauses(family, filter)
-		if len(valClause)+len(" or ")+len(tsClause) > maxBytes {
+		valClause, tsClause := familyQueryClauses(family, matchers)
+		if size, ok := renderedByteLen(prom.Or(valClause, tsClause), scope); ok && size > maxBytes {
 			return true
 		}
 	}
 	return false
 }
 
-func buildBatchSpec(dialect provider.TelemetryDialect, groups []telemetryKeyGroup) (families []string, filter string, devices []resourceview.Device) {
+func buildBatchSpec(dialect provider.TelemetryDialect, groups []telemetryKeyGroup) (families []string, matchers []prom.Matcher, devices []resourceview.Device) {
 	ids := make([]string, 0, len(groups))
 	for _, g := range groups {
 		ids = append(ids, regexp.QuoteMeta(g.key))
 		devices = append(devices, g.devices...)
 	}
-	rawFamilies, rawFilter := dialect.QuerySpec(ids)
+	rawFamilies, rawMatchers := dialect.QuerySpec(ids)
 	families = slices.Clone(rawFamilies)
 	sort.Strings(families)
-	return families, "{" + rawFilter + "}", devices
+	return families, rawMatchers, devices
 }
 
 func groupDevices(groups []telemetryKeyGroup) []resourceview.Device {
@@ -279,14 +288,15 @@ func batchSplitReason(groups []telemetryKeyGroup, parentCtx, chunkCtx context.Co
 func queryChunk(
 	parent context.Context,
 	query queryAtFunc,
+	scope prom.Scope,
 	dialect provider.TelemetryDialect,
 	groups []telemetryKeyGroup,
 	at time.Time,
 	timeout time.Duration,
 ) (provider.TelemetryRawFamilies, []resourceview.Device, context.Context, error) {
-	families, filter, devices := buildBatchSpec(dialect, groups)
+	families, matchers, devices := buildBatchSpec(dialect, groups)
 	chunkCtx, cancel := context.WithTimeout(parent, timeout)
-	raw, err := queryFamilies(chunkCtx, query, families, filter, at)
+	raw, err := queryFamilies(chunkCtx, query, scope, families, matchers, at)
 	cancel()
 	return raw, devices, chunkCtx, err
 }
@@ -297,7 +307,7 @@ const (
 	snapshotRetryDelay         = 200 * time.Millisecond
 )
 
-func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query queryAtFunc) error {
+func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query queryAtFunc, scope prom.Scope) error {
 	snapshot, err := s.resourceSource.Snapshot(ctx)
 	allocRetries := 0
 	for range snapshotRetryAttempts {
@@ -360,7 +370,7 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	for _, node := range snapshot.Nodes {
 		born[node.UID] = node.CreatedAt
 	}
-	plan := telemetryPlan(snapshot.Devices, s.activeTelemetryDialects())
+	plan := telemetryPlan(snapshot.Devices, s.activeTelemetryDialects(), scope)
 	type executedChunk struct {
 		dialect provider.TelemetryDialect
 		devices []resourceview.Device
@@ -404,7 +414,7 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 			executed = append(executed, executedChunk{dialect: batch.dialect, devices: groupDevices(batch.groups), err: circuitErr})
 			continue
 		}
-		raw, devices, chunkCtx, batchErr := queryChunk(ctx, query, batch.dialect, batch.groups, at, chunkTimeout)
+		raw, devices, chunkCtx, batchErr := queryChunk(ctx, query, scope, batch.dialect, batch.groups, at, chunkTimeout)
 		if reason, split := batchSplitReason(batch.groups, ctx, chunkCtx, batchErr); split {
 			s.splitCounts[reason].Add(1)
 			for start := 0; start < len(batch.groups); start += telemetryFallbackIDsPerQuery {
@@ -413,7 +423,7 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 					executed = append(executed, executedChunk{dialect: batch.dialect, devices: groupDevices(subgroups), err: circuitErr})
 					continue
 				}
-				subRaw, subDevices, _, subErr := queryChunk(ctx, query, batch.dialect, subgroups, at, chunkTimeout)
+				subRaw, subDevices, _, subErr := queryChunk(ctx, query, scope, batch.dialect, subgroups, at, chunkTimeout)
 				recordChunk(batch.dialect, subDevices, subRaw, subErr)
 			}
 			continue
@@ -427,16 +437,16 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	sort.Strings(instances)
 	targets := map[provider.TelemetryTarget]provider.TelemetryTargetEvidence{}
 	failedInstances := map[string]error{}
-	for _, chunk := range packInstanceChunks(instances, telemetryIDsPerQuery, telemetryMaxQueryBytes) {
+	for _, chunk := range packInstanceChunks(instances, scope, telemetryIDsPerQuery, telemetryMaxQueryBytes) {
 		if circuitErr != nil {
 			for _, inst := range chunk {
 				failedInstances[inst] = circuitErr
 			}
 			continue
 		}
-		filter := instanceFilter(chunk)
+		matchers := instanceMatchers(chunk)
 		upCtx, upCancel := context.WithTimeout(ctx, chunkTimeout)
-		up, upErr := queryFamilies(upCtx, query, []string{"up"}, filter, at)
+		up, upErr := queryFamilies(upCtx, query, scope, []string{"up"}, matchers, at)
 		upCancel()
 		if upErr != nil {
 			errs = append(errs, upErr)
@@ -511,15 +521,15 @@ func (s *MetricsGenerator) refreshResourceSnapshot(ctx context.Context, query qu
 	return errors.Join(errs...)
 }
 
-func instanceFilter(instances []string) string {
+func instanceMatchers(instances []string) []prom.Matcher {
 	escaped := make([]string, len(instances))
 	for i, inst := range instances {
 		escaped[i] = regexp.QuoteMeta(inst)
 	}
-	return fmt.Sprintf("{instance=~%q}", strings.Join(escaped, "|"))
+	return []prom.Matcher{prom.Re("instance", strings.Join(escaped, "|"))}
 }
 
-func packInstanceChunks(instances []string, maxCount, maxBytes int) [][]string {
+func packInstanceChunks(instances []string, scope prom.Scope, maxCount, maxBytes int) [][]string {
 	var (
 		chunks [][]string
 		cur    []string
@@ -527,8 +537,9 @@ func packInstanceChunks(instances []string, maxCount, maxBytes int) [][]string {
 	for _, inst := range instances {
 		candidate := append(cur, inst)
 		if len(cur) > 0 {
-			valClause, tsClause := familyQueryClauses("up", instanceFilter(candidate))
-			if len(candidate) > maxCount || (maxBytes > 0 && len(valClause)+len(" or ")+len(tsClause) > maxBytes) {
+			valClause, tsClause := familyQueryClauses("up", instanceMatchers(candidate))
+			size, ok := renderedByteLen(prom.Or(valClause, tsClause), scope)
+			if len(candidate) > maxCount || (maxBytes > 0 && ok && size > maxBytes) {
 				chunks = append(chunks, cur)
 				cur = []string{inst}
 				continue

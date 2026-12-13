@@ -123,6 +123,22 @@ func (s *MetricsGenerator) recordCommitTime(at time.Time) {
 	s.cellMu.Unlock()
 }
 
+// clearCommittedCells removes all previously committed legacy GaugeVec cells
+// immediately, e.g. when routing headers rotate to a different tenant.
+func (s *MetricsGenerator) clearCommittedCells() {
+	s.cellMu.Lock()
+	defer s.cellMu.Unlock()
+	s.clearCommittedCellsLocked()
+}
+
+func (s *MetricsGenerator) clearCommittedCellsLocked() {
+	for _, c := range s.prev {
+		c.gauge.DeleteLabelValues(c.labels...)
+	}
+	s.prev = nil
+	s.lastCommitAt = time.Time{}
+}
+
 // expireCommittedCells prunes retained legacy GaugeVec cells once repeated fatal
 // refresh failures outlast maxAge so Prometheus stops re-scraping expired values
 // with fresh timestamps.
@@ -132,10 +148,6 @@ func (s *MetricsGenerator) expireCommittedCells(now time.Time, maxAge time.Durat
 	if len(s.prev) == 0 || s.lastCommitAt.IsZero() || maxAge <= 0 || now.Sub(s.lastCommitAt) <= maxAge {
 		return false
 	}
-	for _, c := range s.prev {
-		c.gauge.DeleteLabelValues(c.labels...)
-	}
-	s.prev = nil
-	s.lastCommitAt = time.Time{}
+	s.clearCommittedCellsLocked()
 	return true
 }

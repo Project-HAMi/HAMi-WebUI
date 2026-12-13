@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net"
 	"regexp"
@@ -23,9 +24,7 @@ import (
 )
 
 const (
-	aboutQueryTimeout   = 5 * time.Second
-	hamiBuildInfoQuery  = "hami_build_info"
-	metricsRefreshQuery = "max(hami_webui_metrics_refresh_last_success_timestamp_seconds)"
+	aboutQueryTimeout = 5 * time.Second
 
 	hamiStateOK          = "ok"
 	hamiStateMissing     = "missing"
@@ -34,6 +33,23 @@ const (
 	hamiSupported   = "supported"
 	hamiUnsupported = "unsupported"
 	hamiDevelopment = "development"
+
+	aboutScopeMatched          = "matched"
+	aboutScopeMetricsWithoutUp = "metrics_without_up"
+	aboutScopeMismatch         = "scope_mismatch"
+	aboutScopeIndeterminate    = "indeterminate"
+
+	aboutExportersSkippedShared = "shared_endpoint"
+
+	aboutGlobalProbeTimeout  = 2 * time.Second
+	aboutGlobalProbeCacheTTL = 30 * time.Second
+)
+
+var (
+	hamiBuildInfoExpr  = prom.Series("hami_build_info")
+	metricsRefreshExpr = prom.Max(prom.Series("hami_webui_metrics_refresh_last_success_timestamp_seconds"))
+	scopedUpCountExpr  = prom.Or(prom.Count(prom.Series("up")), prom.Vector(0))
+	scopedDeviceExpr   = prom.Or(prom.Count(prom.Series("hami_webui_device_info")), prom.Vector(0))
 )
 
 // supportedHAMiMinors lists the HAMi releases this WebUI release is tested with.
@@ -42,13 +58,22 @@ var supportedHAMiMinors = []string{"2.10", "2.11"}
 // HAMi release images carry their tag; CI and source builds carry a suffix or no tag.
 var hamiReleaseVersion = regexp.MustCompile(`^v?(\d+)\.(\d+)\.\d+$`)
 
+type globalUpCacheEntry struct {
+	headerFP  string
+	count     float64
+	expiresAt time.Time
+	valid     bool
+}
+
 type AboutService struct {
-	snapshots   singleflight.Group
-	promClient  *prom.Client
-	nodeUsecase *biz.NodeUsecase
-	cluster     biz.ClusterRepo
-	log         *log.Helper
-	now         func() time.Time
+	snapshots     singleflight.Group
+	promClient    *prom.Client
+	nodeUsecase   *biz.NodeUsecase
+	cluster       biz.ClusterRepo
+	log           *log.Helper
+	now           func() time.Time
+	globalProbeMu sync.Mutex
+	globalProbe   globalUpCacheEntry
 }
 
 func NewAboutService(promClient *prom.Client, nodeUsecase *biz.NodeUsecase, cluster biz.ClusterRepo, logger log.Logger) *AboutService {
@@ -65,12 +90,29 @@ func (s *AboutService) GetAbout(ctx context.Context, _ *pb.GetAboutReq) (*pb.Abo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// All callers of this service inspect the same cluster. Share only an in-flight
-	// snapshot; every later refresh starts a new read.
-	result := s.snapshots.DoChan("about", func() (any, error) {
-		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), aboutQueryTimeout)
+	// Pin custom routing headers once for the entire multi-query snapshot so
+	// rotating header files cannot mix tenants across sub-queries.
+	reqCtx := ctx
+	flightKey := "about"
+	var headerFP string
+	if s.promClient != nil {
+		pinnedCtx, fp, err := s.promClient.PinHeaders(ctx)
+		if err != nil {
+			s.log.WithContext(ctx).Warnf("pin Prometheus routing headers for About: %v", err)
+			queryCtx, cancel := context.WithTimeout(ctx, aboutQueryTimeout)
+			defer cancel()
+			return s.readSnapshot(queryCtx, "", err), nil
+		}
+		reqCtx = pinnedCtx
+		headerFP = fp
+		if fp != "" {
+			flightKey += "|" + fp
+		}
+	}
+	result := s.snapshots.DoChan(flightKey, func() (any, error) {
+		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), aboutQueryTimeout)
 		defer cancel()
-		return s.readSnapshot(queryCtx), nil
+		return s.readSnapshot(queryCtx, headerFP, nil), nil
 	})
 	select {
 	case <-ctx.Done():
@@ -80,40 +122,70 @@ func (s *AboutService) GetAbout(ctx context.Context, _ *pb.GetAboutReq) (*pb.Abo
 	}
 }
 
-func (s *AboutService) readSnapshot(ctx context.Context) *pb.AboutReply {
-	var buildInfo, refresh model.Value
+func (s *AboutService) readSnapshot(ctx context.Context, headerFP string, pinErr error) *pb.AboutReply {
+	now := s.now().UTC()
+	sharedMode := s.promClient.IsSharedMode()
+	hasScope := !s.promClient.Scope().IsZero()
+
+	var buildRes, refreshRes, scopedUpRes prom.Result
 	var backendInfo prom.BackendInfo
 	var serverVersion string
-	var buildErr, refreshErr, promErr, serverErr error
+	var buildErr, refreshErr, scopedUpErr, promErr, serverErr error
 	var sources *pb.DeviceSources
 	var components biz.ClusterComponents
 	var componentErr error
 	var targetErr error
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		components, componentErr = s.cluster.Components(ctx)
-		sources, targetErr = readDeviceSources(components, componentErr == nil, func(visit func(v1.ActiveTarget)) error {
-			return s.promClient.WalkActiveTargets(ctx, visit)
-		})
-	}()
-	go func() {
-		defer wg.Done()
-		buildInfo, buildErr = s.promClient.Query(ctx, hamiBuildInfoQuery)
-	}()
-	go func() {
-		defer wg.Done()
-		refresh, refreshErr = s.promClient.Query(ctx, metricsRefreshQuery)
-	}()
-	go func() {
-		defer wg.Done()
-		backendInfo, promErr = s.promClient.BackendInfo(ctx)
+		var walkTargets func(func(v1.ActiveTarget)) error
+		if !sharedMode {
+			if pinErr != nil {
+				walkTargets = func(func(v1.ActiveTarget)) error { return pinErr }
+			} else {
+				walkTargets = func(visit func(v1.ActiveTarget)) error {
+					return s.promClient.WalkActiveTargets(ctx, visit)
+				}
+			}
+		}
+		sources, targetErr = readDeviceSources(components, componentErr == nil, walkTargets)
+		if sharedMode && sources != nil {
+			sources.ExportersSkippedReason = proto.String(aboutExportersSkippedShared)
+		}
 	}()
 	go func() {
 		defer wg.Done()
 		serverVersion, serverErr = s.cluster.ServerVersion(ctx)
 	}()
+	if pinErr != nil {
+		buildErr, refreshErr, promErr = pinErr, pinErr, pinErr
+		if hasScope {
+			scopedUpErr = pinErr
+		}
+	} else {
+		wg.Add(3)
+		if hasScope {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				scopedUpRes, scopedUpErr = s.promClient.Instant(ctx, scopedUpCountExpr, now)
+			}()
+		}
+		go func() {
+			defer wg.Done()
+			buildRes, buildErr = s.promClient.Instant(ctx, hamiBuildInfoExpr, now)
+		}()
+		go func() {
+			defer wg.Done()
+			refreshRes, refreshErr = s.promClient.Instant(ctx, metricsRefreshExpr, now)
+		}()
+		go func() {
+			defer wg.Done()
+			backendInfo, promErr = s.promClient.BackendInfo(ctx)
+		}()
+	}
 	nodes, nodeErr := s.nodeUsecase.ListAllNodes(ctx)
 	wg.Wait()
 
@@ -122,6 +194,9 @@ func (s *AboutService) readSnapshot(ctx context.Context) *pb.AboutReply {
 	}
 	if refreshErr != nil {
 		s.log.WithContext(ctx).Warnf("read metrics refresh time: %v", refreshErr)
+	}
+	if scopedUpErr != nil {
+		s.log.WithContext(ctx).Warnf("read scoped up count: %v", scopedUpErr)
 	}
 	if promErr != nil {
 		s.log.WithContext(ctx).Warnf("read metrics backend info: %v", promErr)
@@ -138,26 +213,143 @@ func (s *AboutService) readSnapshot(ctx context.Context) *pb.AboutReply {
 	if componentErr != nil {
 		s.log.WithContext(ctx).Warnf("list HAMi components: %v", componentErr)
 	}
-	hami := hamiVersions(buildInfo, buildErr, components.HAMi)
+
+	refreshedTime := refreshedAt(refreshRes.Value, refreshErr)
+	var scopeStatus *string
+	if status := s.evaluateScopeStatus(ctx, now, hasScope, headerFP, scopedUpRes, scopedUpErr, buildRes, buildErr, refreshRes, refreshErr, refreshedTime); status != "" {
+		scopeStatus = proto.String(status)
+	}
+	hamiBuildErr := buildErr
+	if hamiBuildErr == nil && buildRes.Incomplete() {
+		hamiBuildErr = errors.New("incomplete HAMi build info response")
+	}
+	hami := hamiVersions(buildRes.Value, hamiBuildErr, components.HAMi)
 	var backendKind *string
 	if backendInfo.Kind != "" {
 		backendKind = proto.String(backendInfo.Kind)
 	}
+	targetsSucceeded := !sharedMode && targetErr == nil
+	scopeUpSucceeded := hasScope && scopedUpErr == nil
 	return &pb.AboutReply{
 		Webui:             &pb.WebUIBuild{Version: buildinfo.Version, Commit: buildinfo.Commit},
 		Hami:              hami,
 		Kubelets:          kubeletVersions(nodes),
 		KubernetesVersion: serverVersion,
 		Prometheus: &pb.PrometheusStatus{
-			Reachable:          buildErr == nil || refreshErr == nil || promErr == nil || targetErr == nil,
-			MetricsRefreshedAt: refreshedAt(refresh, refreshErr),
+			Reachable:          buildErr == nil || refreshErr == nil || promErr == nil || targetsSucceeded || scopeUpSucceeded,
+			MetricsRefreshedAt: refreshedTime,
 			RefreshQueryFailed: refreshErr != nil,
 			Version:            backendInfo.Version,
 			BackendKind:        backendKind,
+			ScopeStatus:        scopeStatus,
 		},
 		DeviceSources: sources,
-		CheckedAt:     s.now().UTC().Format(time.RFC3339),
+		CheckedAt:     now.Format(time.RFC3339),
 	}
+}
+
+func (s *AboutService) evaluateScopeStatus(
+	ctx context.Context,
+	now time.Time,
+	hasScope bool,
+	headerFP string,
+	scopedUpRes prom.Result,
+	scopedUpErr error,
+	buildRes prom.Result,
+	buildErr error,
+	refreshRes prom.Result,
+	refreshErr error,
+	refreshedTime string,
+) string {
+	if !hasScope {
+		return ""
+	}
+	scopedUpCount, ok := scalarVectorCount(scopedUpRes, scopedUpErr)
+	if !ok {
+		return aboutScopeIndeterminate
+	}
+	if scopedUpCount > 0 {
+		return aboutScopeMatched
+	}
+	// Scoped up is 0. Check whether this cluster already received scoped metrics
+	// (for example remote-write pipelines that drop up).
+	buildVec, _ := buildRes.Value.(model.Vector)
+	if (buildErr == nil && len(buildVec) > 0) || refreshedTime != "" {
+		return aboutScopeMetricsWithoutUp
+	}
+	// If either scoped query failed or returned an incomplete response, avoid a false mismatch claim.
+	if buildErr != nil || refreshErr != nil || buildRes.Incomplete() || refreshRes.Incomplete() {
+		return aboutScopeIndeterminate
+	}
+	deviceRes, deviceErr := s.promClient.Instant(ctx, scopedDeviceExpr, now)
+	deviceCount, deviceOK := scalarVectorCount(deviceRes, deviceErr)
+	if !deviceOK {
+		return aboutScopeIndeterminate
+	}
+	if deviceCount > 0 {
+		return aboutScopeMetricsWithoutUp
+	}
+	globalCount, globalOK := s.probeGlobalUpCount(ctx, now, headerFP)
+	if !globalOK {
+		return aboutScopeIndeterminate
+	}
+	if globalCount > 0 {
+		return aboutScopeMismatch
+	}
+	return aboutScopeIndeterminate
+}
+
+func (s *AboutService) probeGlobalUpCount(ctx context.Context, now time.Time, headerFP string) (float64, bool) {
+	s.globalProbeMu.Lock()
+	if s.globalProbe.valid && s.globalProbe.headerFP == headerFP && now.Before(s.globalProbe.expiresAt) {
+		count := s.globalProbe.count
+		s.globalProbeMu.Unlock()
+		return count, true
+	}
+	s.globalProbeMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, aboutGlobalProbeTimeout)
+	defer cancel()
+	count, incomplete, err := s.promClient.ProbeGlobalUpCount(probeCtx)
+	if err != nil {
+		s.log.WithContext(ctx).Warnf("probe global up count: %v", err)
+		return 0, false
+	}
+	if incomplete {
+		if count == 0 {
+			return 0, false
+		}
+		return count, true
+	}
+	s.globalProbeMu.Lock()
+	s.globalProbe = globalUpCacheEntry{
+		headerFP:  headerFP,
+		count:     count,
+		expiresAt: now.Add(aboutGlobalProbeCacheTTL),
+		valid:     true,
+	}
+	s.globalProbeMu.Unlock()
+	return count, true
+}
+
+func scalarVectorCount(res prom.Result, err error) (float64, bool) {
+	if err != nil {
+		return 0, false
+	}
+	vec, ok := res.Value.(model.Vector)
+	if !ok || len(vec) != 1 || vec[0] == nil {
+		return 0, false
+	}
+	val := float64(vec[0].Value)
+	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return 0, false
+	}
+	// Partial responses can omit matching series but cannot fabricate positive
+	// matches, so only a zero count on an incomplete response is indeterminate.
+	if res.Incomplete() && val == 0 {
+		return 0, false
+	}
+	return val, true
 }
 
 func hamiVersions(value model.Value, err error, components []*biz.HAMiComponent) *pb.HamiVersions {

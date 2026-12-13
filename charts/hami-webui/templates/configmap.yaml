@@ -1,7 +1,10 @@
 {{- include "hami-webui.validateChart2Values" . -}}
 {{- include "hami-webui.validatePrometheusAuthentication" . -}}
 {{- include "hami-webui.validatePrometheusTLS" . -}}
+{{- include "hami-webui.validatePrometheusScope" . -}}
 {{- $externalPrometheus := default (dict) .Values.externalPrometheus -}}
+{{- $prometheusExternalMatchers := default (dict) (get $externalPrometheus "externalLabelMatchers") -}}
+{{- $prometheusHeaderPlan := include "hami-webui.prometheusHeaderPlan" . | fromJson -}}
 {{- $prometheusAuthorization := default (dict) (get $externalPrometheus "authorization") -}}
 {{- $prometheusBasicAuth := default (dict) (get $externalPrometheus "basicAuth") -}}
 {{- $prometheusAuthorizationSecret := default "" (get $prometheusAuthorization "existingSecret") -}}
@@ -36,6 +39,19 @@ data:
       basic_auth:
         username_file: "/apps/prometheus-auth/username"
         password_file: "/apps/prometheus-auth/password"
+      {{- end }}
+      {{- if and (get $externalPrometheus "enabled") (gt (len $prometheusExternalMatchers) 0) }}
+      external_label_matchers:
+        {{- range $label := sortAlpha (keys $prometheusExternalMatchers) }}
+        {{ $label | quote }}: {{ get $prometheusExternalMatchers $label | quote }}
+        {{- end }}
+      {{- end }}
+      {{- if gt (len $prometheusHeaderPlan.files) 0 }}
+      headers:
+        {{- range $item := $prometheusHeaderPlan.files }}
+        {{ $item.name | quote }}:
+          value_file: {{ printf "/apps/prometheus-headers/%s" $item.path | quote }}
+        {{- end }}
       {{- end }}
       {{- if (get $externalPrometheus "enabled") }}
       tls:

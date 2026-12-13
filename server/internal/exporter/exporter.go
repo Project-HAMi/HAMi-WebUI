@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	viewv1 "vgpu/api/observability/v1"
-	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 	"vgpu/internal/conf"
 	"vgpu/internal/data/prom"
@@ -20,7 +20,6 @@ import (
 	"vgpu/internal/provider/registry"
 	providerutil "vgpu/internal/provider/util"
 	"vgpu/internal/resourceview"
-	"vgpu/internal/service"
 
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/google/wire"
@@ -52,8 +51,9 @@ var (
 	errTelemetryUnsupported         = errors.New("telemetry is not supported by provider")
 )
 
-type instantQuerier interface {
-	QueryInstant(context.Context, *pb.QueryInstantRequest) (*pb.InstantResponse, error)
+type promInstantQuerier interface {
+	Instant(ctx context.Context, expr prom.Expr, at time.Time) (prom.Result, error)
+	Scope() prom.Scope
 }
 
 type refreshFailure struct {
@@ -89,10 +89,10 @@ func isFatalRefreshFailure(err error) bool {
 // only serialize whatever the registry currently holds, which is what makes the
 // endpoint scrape-timeout safe even at customer-scale fanout (~1800 PromQL/cycle).
 type MetricsGenerator struct {
-	promClient     *prom.Client
-	nodeUsecase    *biz.NodeUsecase
-	podUsecase     *biz.PodUseCase
-	monitorService instantQuerier
+	promClient  *prom.Client
+	promQuerier promInstantQuerier
+	nodeUsecase *biz.NodeUsecase
+	podUsecase  *biz.PodUseCase
 
 	interval time.Duration
 	timeout  time.Duration
@@ -127,6 +127,8 @@ type MetricsGenerator struct {
 	batchTimeout             time.Duration
 	splitCounts              [len(batchSplitReasons)]atomic.Uint64
 	observationsMu           sync.RWMutex
+	hasHeaderFP              bool
+	lastHeaderFP             string
 	resourceSnapshot         *resourceview.Snapshot
 	physicalGroups           []resourceview.PhysicalGroup
 	observations             resourceview.DeviceObservations
@@ -259,21 +261,34 @@ func NewMetricsGenerator(
 	promClient *prom.Client,
 	nodeUsecase *biz.NodeUsecase,
 	podUsecase *biz.PodUseCase,
-	monitorService *service.MonitorService,
 	logger log.Logger,
 	resourceSource resourceview.SnapshotSource,
 ) *MetricsGenerator {
 	interval, timeout := resolveCollectorIntervals(bc)
+	var querier promInstantQuerier
+	if promClient != nil {
+		querier = promClient
+	}
 	return &MetricsGenerator{
 		resourceSource: resourceSource,
 		promClient:     promClient,
+		promQuerier:    querier,
 		nodeUsecase:    nodeUsecase,
 		podUsecase:     podUsecase,
-		monitorService: monitorService,
 		interval:       interval,
 		timeout:        timeout,
 		log:            log.NewHelper(log.With(logger, "module", "exporter")),
 	}
+}
+
+func (s *MetricsGenerator) querier() promInstantQuerier {
+	if s.promQuerier != nil {
+		return s.promQuerier
+	}
+	if s.promClient != nil {
+		return s.promClient
+	}
+	return nil
 }
 
 func resolveCollectorIntervals(bc *conf.Bootstrap) (interval, timeout time.Duration) {
@@ -382,6 +397,39 @@ func (s *MetricsGenerator) loop(ctx context.Context, refresh func(context.Contex
 	}
 }
 
+type cycleHeaderPinner interface {
+	PinHeaders(ctx context.Context) (context.Context, string, error)
+}
+
+func (s *MetricsGenerator) pinCycleHeaders(ctx context.Context) (context.Context, string, error) {
+	q := s.querier()
+	if q == nil {
+		return ctx, "", nil
+	}
+	pinner, ok := q.(cycleHeaderPinner)
+	if !ok {
+		return ctx, "", nil
+	}
+	pinnedCtx, fp, err := pinner.PinHeaders(ctx)
+	if err != nil {
+		return ctx, "", err
+	}
+	s.observationsMu.Lock()
+	routeChanged := s.hasHeaderFP && s.lastHeaderFP != fp
+	if routeChanged {
+		s.observations = nil
+		s.deviceExtras = nil
+		s.supplementalObservations = nil
+	}
+	s.hasHeaderFP = true
+	s.lastHeaderFP = fp
+	s.observationsMu.Unlock()
+	if routeChanged {
+		s.clearCommittedCells()
+	}
+	return pinnedCtx, fp, nil
+}
+
 // runOnce executes a single refresh cycle with a bounded context. It refuses to
 // overlap cycles: a cycle that runs longer than s.interval simply skips the next
 // tick instead of piling up parallel PromQL fanouts onto vmselect.
@@ -401,16 +449,32 @@ func (s *MetricsGenerator) runOnce(parent context.Context) {
 	}()
 
 	start := s.clockNow()
+	cycleParent, _, pinErr := s.pinCycleHeaders(parent)
+	if pinErr != nil {
+		s.beginCycle()
+		_ = s.recordFatalError(pinErr)
+		s.dropCurrentCycle()
+		finished := s.clockNow()
+		if s.expireCommittedCells(finished, provider.TelemetryMaxSampleAge) {
+			s.log.Warnw("msg", "expired stale metrics cells after repeated fatal refresh failures", "maxAge", provider.TelemetryMaxSampleAge)
+		}
+		HamiWebUIMetricsRefreshDurationSeconds.Set(finished.Sub(start).Seconds())
+		HamiWebUIMetricsRefreshSuccess.Set(0)
+		s.log.Errorw("msg", "metrics refresh failed: unable to pin Prometheus routing headers", "err", pinErr, "elapsed", finished.Sub(start))
+		return
+	}
 	var resourceErr error
-	if s.resourceSource != nil && s.promClient != nil {
-		obsCtx, obsCancel := context.WithTimeout(parent, s.timeout)
-		resourceErr = s.refreshResourceSnapshot(obsCtx, s.promClient.QueryAt)
-		obsCancel()
-		if resourceErr != nil && parent.Err() == nil {
-			s.log.Warnw("msg", "resource metrics refresh incomplete", "err", resourceErr)
+	if s.resourceSource != nil {
+		if q := s.querier(); q != nil {
+			obsCtx, obsCancel := context.WithTimeout(cycleParent, s.timeout)
+			resourceErr = s.refreshResourceSnapshot(obsCtx, q.Instant, q.Scope())
+			obsCancel()
+			if resourceErr != nil && cycleParent.Err() == nil {
+				s.log.Warnw("msg", "resource metrics refresh incomplete", "err", resourceErr)
+			}
 		}
 	}
-	genCtx, genCancel := context.WithTimeout(parent, s.timeout)
+	genCtx, genCancel := context.WithTimeout(cycleParent, s.timeout)
 	defer genCancel()
 	err := s.GenerateMetrics(genCtx)
 	if isFatalRefreshFailure(err) {
@@ -448,6 +512,11 @@ func (s *MetricsGenerator) runOnce(parent context.Context) {
 // snapshot or drop it and keep the previous registry values intact. See cells.go.
 func (s *MetricsGenerator) GenerateMetrics(ctx context.Context) error {
 	s.beginCycle()
+	var pinErr error
+	ctx, _, pinErr = s.pinCycleHeaders(ctx)
+	if pinErr != nil {
+		return s.recordFatalError(pinErr)
+	}
 
 	if err := s.GenerateDeviceMetrics(ctx); isFatalRefreshFailure(err) {
 		return err
@@ -467,6 +536,11 @@ func (s *MetricsGenerator) GenerateMetrics(ctx context.Context) error {
 
 // GenerateDeviceMetrics refreshes device-level metrics from inventory and provider telemetry.
 func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
+	var pinErr error
+	ctx, _, pinErr = s.pinCycleHeaders(ctx)
+	if pinErr != nil {
+		return s.recordFatalError(pinErr)
+	}
 	deviceInfos, err := s.nodeUsecase.ListAllDevices(ctx)
 	if err != nil {
 		return s.recordFatalError(fmt.Errorf("list devices: %w", err))
@@ -611,8 +685,13 @@ func (s *MetricsGenerator) GenerateDeviceMetrics(ctx context.Context) error {
 			}
 		}
 		if provider == biz.NvidiaGPUDevice && device.Mode == "mig" && (!hasMemUsed || !hasMemSize) {
-			migQuery := fmt.Sprintf(`{__name__=~"DCGM_FI_DEV_FB_(USED|FREE)(_BYTES)?",UUID=%q,GPU_I_ID!="",GPU_CI_ID=""}`, device.Id)
-			if migRows, err := s.queryInstantVector(ctx, migQuery, now.Truncate(time.Millisecond)); err == nil {
+			migExpr := prom.Families(
+				"DCGM_FI_DEV_FB_(USED|FREE)(_BYTES)?",
+				prom.Eq("UUID", device.Id),
+				prom.Neq("GPU_I_ID", ""),
+				prom.Eq("GPU_CI_ID", ""),
+			)
+			if migRows, err := s.queryInstantVector(ctx, migExpr, now.Truncate(time.Millisecond)); err == nil {
 				if usedBytes, totalBytes, ok := sumMigInstanceMemory(migRows, device.Id); ok {
 					obsEntry.MigMemoryUsedBytes = supplementalBytesQuantity(usedBytes, now)
 					if totalBytes != nil {
@@ -857,31 +936,40 @@ func (s *MetricsGenerator) generateMetricsForMetaxGPU(ctx context.Context, conta
 			continue
 		}
 
-		query := fmt.Sprintf("mx_memory_used{exported_namespace=\"%s\", exported_pod=\"%s\", exported_container=\"%s\", type=\"vram\"}",
-			c.Namespace, c.PodName, c.Name)
+		expr := prom.Series(
+			"mx_memory_used",
+			prom.Eq("exported_namespace", c.Namespace),
+			prom.Eq("exported_pod", c.PodName),
+			prom.Eq("exported_container", c.Name),
+			prom.Eq("type", "vram"),
+		)
 
-		res, err := s.queryInstant(ctx, query)
+		rows, err := s.queryInstant(ctx, expr)
 		if err != nil {
 			if ctx.Err() != nil {
 				return s.currentRefreshError()
 			}
 			continue
 		}
-		reportLen := min(len(res.Data), len(core))
+		reportLen := min(len(rows), len(core))
 		for i := range reportLen {
 			if err := ctx.Err(); err != nil {
 				return s.recordFatalError(err)
 			}
-			deviceUUID := res.Data[i].Metric["uuid"]
-			deviceType := res.Data[i].Metric["modelName"]
-			nodeName := res.Data[i].Metric["Hostname"]
+			sample := rows[i]
+			if sample == nil {
+				continue
+			}
+			deviceUUID := string(sample.Metric["uuid"])
+			deviceType := string(sample.Metric["modelName"])
+			nodeName := string(sample.Metric["Hostname"])
 
 			podUIDLabel := fmt.Sprintf("%s:%s", c.Name, c.PodUID)
 			s.set(HamiContainerVgpuAllocated, float64(1), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace, podUIDLabel)
 			s.set(HamiContainerVmemoryAllocated, float64(memory[i]), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace, podUIDLabel)
 			s.set(HamiContainerVcoreAllocated, float64(core[i]), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace, podUIDLabel)
 
-			taskMemoryUsed := float32(res.Data[i].Value) // KB
+			taskMemoryUsed := float32(sample.Value) // KB
 			if !math.IsNaN(float64(taskMemoryUsed)) && !math.IsInf(float64(taskMemoryUsed), 0) {
 				s.set(HamiContainerMemoryUsed, float64(taskMemoryUsed/1024), nodeName, metax.MetaxGPUDevice, deviceType, deviceUUID, c.PodName, c.Name, c.Namespace)
 				if memory[i] > 0 {
@@ -928,6 +1016,11 @@ func (s *MetricsGenerator) generateMetricsForMetaxGPU(ctx context.Context, conta
 
 // GenerateContainerMetrics refreshes workload-level allocation and usage metrics.
 func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
+	var pinErr error
+	ctx, _, pinErr = s.pinCycleHeaders(ctx)
+	if pinErr != nil {
+		return s.recordFatalError(pinErr)
+	}
 	deviceInfos, err := s.nodeUsecase.ListAllDevices(ctx)
 	if err != nil {
 		return s.recordFatalError(fmt.Errorf("list devices for container metrics: %w", err))
@@ -1024,45 +1117,50 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 	return s.currentRefreshError()
 }
 
-func (s *MetricsGenerator) queryInstantVector(ctx context.Context, query string, at time.Time) (model.Vector, error) {
-	if s.promClient == nil {
+func (s *MetricsGenerator) queryInstantVector(ctx context.Context, expr prom.Expr, at time.Time) (model.Vector, error) {
+	q := s.querier()
+	if q == nil {
 		return nil, errNoMetricData
 	}
-	value, err := s.promClient.QueryAt(ctx, query, at)
+	res, err := q.Instant(ctx, expr, at)
 	if err != nil {
-		s.recordTelemetryError(ctx, fmt.Errorf("prometheus query %q: %w", query, err))
+		rendered, _ := expr.Render(q.Scope())
+		s.recordTelemetryError(ctx, fmt.Errorf("prometheus query %q: %w", rendered, err))
 		return nil, err
 	}
-	rows, ok := value.(model.Vector)
+	if res.Incomplete() {
+		rendered, _ := expr.Render(q.Scope())
+		err := fmt.Errorf("prometheus query %q: incomplete upstream response", rendered)
+		s.recordTelemetryError(ctx, err)
+		return nil, err
+	}
+	rows, ok := res.Value.(model.Vector)
 	if !ok {
-		err := fmt.Errorf("prometheus query %q: expected an instant vector", query)
+		rendered, _ := expr.Render(q.Scope())
+		err := fmt.Errorf("prometheus query %q: expected an instant vector", rendered)
 		s.recordTelemetryError(ctx, err)
 		return nil, err
 	}
 	return rows, nil
 }
 
-func (s *MetricsGenerator) queryInstant(ctx context.Context, query string) (*pb.InstantResponse, error) {
-	res, err := s.monitorService.QueryInstant(ctx, &pb.QueryInstantRequest{Query: query})
-	if err != nil {
-		s.recordTelemetryError(ctx, fmt.Errorf("prometheus query %q: %w", query, err))
-	}
-	return res, err
+func (s *MetricsGenerator) queryInstant(ctx context.Context, expr prom.Expr) (model.Vector, error) {
+	return s.queryInstantVector(ctx, expr, s.clockNow())
 }
 
-func (s *MetricsGenerator) queryInstantValWithPresence(ctx context.Context, query string) (float32, bool, error) {
-	res, err := s.queryInstant(ctx, query)
+func (s *MetricsGenerator) queryInstantValWithPresence(ctx context.Context, expr prom.Expr) (float32, bool, error) {
+	rows, err := s.queryInstant(ctx, expr)
 	if err != nil {
 		return 0, false, err
 	}
-	if len(res.Data) > 0 {
-		return res.Data[0].Value, true, nil
+	if len(rows) > 0 && rows[0] != nil {
+		return float32(rows[0].Value), true, nil
 	}
 	return 0, false, nil
 }
 
-func (s *MetricsGenerator) queryRequiredInstantVal(ctx context.Context, query string) (float32, error) {
-	val, present, err := s.queryInstantValWithPresence(ctx, query)
+func (s *MetricsGenerator) queryRequiredInstantVal(ctx context.Context, expr prom.Expr) (float32, error) {
+	val, present, err := s.queryInstantValWithPresence(ctx, expr)
 	if err != nil {
 		return 0, err
 	}
@@ -1073,19 +1171,19 @@ func (s *MetricsGenerator) queryRequiredInstantVal(ctx context.Context, query st
 }
 
 func (s *MetricsGenerator) deviceMemUsed(ctx context.Context, provider, deviceUUID string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_memory_used{uuid=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mlu_memory_used", prom.Eq("uuid", deviceUUID)))
 	case biz.HygonGPUDevice:
-		query = fmt.Sprintf("avg(dcu_usedmemory_bytes{device_id=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("dcu_usedmemory_bytes", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice:
 		// mxExporter attaches exported_* labels onto physical card series while a Pod holds the card.
-		query = fmt.Sprintf("avg(mx_memory_used{uuid=\"%s\", type=\"vram\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mx_memory_used", prom.Eq("uuid", deviceUUID), prom.Eq("type", "vram")))
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	val, err := s.queryRequiredInstantVal(ctx, query)
+	val, err := s.queryRequiredInstantVal(ctx, expr)
 	if err != nil {
 		return val, err
 	}
@@ -1100,18 +1198,18 @@ func (s *MetricsGenerator) deviceMemUsed(ctx context.Context, provider, deviceUU
 }
 
 func (s *MetricsGenerator) deviceMemTotal(ctx context.Context, provider, deviceUUID string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_memory_total{uuid=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mlu_memory_total", prom.Eq("uuid", deviceUUID)))
 	case biz.HygonGPUDevice:
-		query = fmt.Sprintf("avg(dcu_memorycap_bytes{device_id=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("dcu_memorycap_bytes", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice:
-		query = fmt.Sprintf("avg(mx_memory_total{uuid=\"%s\", type=\"vram\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mx_memory_total", prom.Eq("uuid", deviceUUID), prom.Eq("type", "vram")))
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	val, err := s.queryRequiredInstantVal(ctx, query)
+	val, err := s.queryRequiredInstantVal(ctx, expr)
 	if err != nil {
 		return val, err
 	}
@@ -1126,81 +1224,117 @@ func (s *MetricsGenerator) deviceMemTotal(ctx context.Context, provider, deviceU
 }
 
 func (s *MetricsGenerator) deviceCoreUtil(ctx context.Context, provider, deviceUUID string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_utilization{uuid=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mlu_utilization", prom.Eq("uuid", deviceUUID)))
 	case biz.HygonGPUDevice:
-		query = fmt.Sprintf("avg(dcu_utilizationrate{device_id=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("dcu_utilizationrate", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice, metax.MetaxGPUDevice:
-		query = fmt.Sprintf("avg(mx_gpu_usage{uuid=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mx_gpu_usage", prom.Eq("uuid", deviceUUID)))
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	return s.queryRequiredInstantVal(ctx, query)
+	return s.queryRequiredInstantVal(ctx, expr)
 }
 
 func (s *MetricsGenerator) taskCoreUsed(ctx context.Context, provider, namespace, pod, container, podUUID, deviceUUID, hostname string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.NvidiaGPUDevice:
-		query = nvidiaTaskCoreUsedQuery(deviceUUID, namespace, pod, container)
+		expr = nvidiaTaskCoreUsedQuery(deviceUUID, namespace, pod, container)
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_utilization * on(uuid) group_right mlu_container{namespace=\"%s\",pod=\"%s\",container=\"%s\",type=~\".+[.]smlu[.]vcore\"})", namespace, pod, container)
+		expr = prom.Avg(prom.Mul(
+			prom.Series("mlu_utilization"),
+			prom.Series("mlu_container",
+				prom.Eq("namespace", namespace),
+				prom.Eq("pod", pod),
+				prom.Eq("container", container),
+				prom.Re("type", ".+[.]smlu[.]vcore"),
+			),
+			prom.OnGroupRight([]string{"uuid"}),
+		))
 	case biz.AscendGPUDevice:
 		return 0, errWorkloadTelemetryUnsupported
 	case biz.HygonGPUDevice:
-		query = fmt.Sprintf("avg(vdcu_percent{pod_uuid=\"%s\", container_name=\"%s\"})", podUUID, container)
+		expr = prom.Avg(prom.Series("vdcu_percent", prom.Eq("pod_uuid", podUUID), prom.Eq("container_name", container)))
 	case biz.HygonHCUDevice:
 		// hcu-exporter reads an instantaneous busy percent; average the last
 		// minute like NVIDIA container utilization.
-		query = hcuTaskQuery("utilizationrate", "1m", deviceUUID, hostname, namespace, pod, container)
+		expr = hcuTaskQuery("utilizationrate", time.Minute, deviceUUID, hostname, namespace, pod, container)
 	case biz.MetaxGPUDevice, metax.MetaxGPUDevice:
-		query = fmt.Sprintf("avg(mx_gpu_usage{uuid=\"%s\", exported_namespace=\"%s\", exported_pod=\"%s\", exported_container=\"%s\"})", deviceUUID, namespace, pod, container)
+		expr = prom.Avg(prom.Series("mx_gpu_usage",
+			prom.Eq("uuid", deviceUUID),
+			prom.Eq("exported_namespace", namespace),
+			prom.Eq("exported_pod", pod),
+			prom.Eq("exported_container", container),
+		))
 	case metax.MetaxSGPUDevice:
-		query = metaxSGPUTaskQuery("mx_sgpu_usage", hostname, deviceUUID, namespace, pod, container)
+		expr = metaxSGPUTaskQuery("mx_sgpu_usage", hostname, deviceUUID, namespace, pod, container)
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	return s.queryRequiredInstantVal(ctx, query)
+	return s.queryRequiredInstantVal(ctx, expr)
 }
 
 // Resolve the physical UUID from current exporter samples. A Node update is not
 // required when an sGPU's metrics arrive after its registration.
-func metaxSGPUTaskQuery(metric, hostname, deviceUUID, namespace, pod, container string) string {
-	return fmt.Sprintf("avg(%s{Hostname=%q, exported_namespace=%q, exported_pod=%q, exported_container=%q} and on(Hostname, deviceId) mx_gpu_state{Hostname=%q, uuid=%q})",
-		metric, hostname, namespace, pod, container, hostname, deviceUUID)
+func metaxSGPUTaskQuery(metric, hostname, deviceUUID, namespace, pod, container string) prom.Expr {
+	return prom.Avg(prom.And(
+		prom.Series(metric,
+			prom.Eq("Hostname", hostname),
+			prom.Eq("exported_namespace", namespace),
+			prom.Eq("exported_pod", pod),
+			prom.Eq("exported_container", container),
+		),
+		prom.Series("mx_gpu_state",
+			prom.Eq("Hostname", hostname),
+			prom.Eq("uuid", deviceUUID),
+		),
+		prom.On("Hostname", "deviceId"),
+	))
 }
 
-func nvidiaTaskCoreUsedQuery(deviceUUID, namespace, pod, container string) string {
-	selector := fmt.Sprintf("hami_container_device_utilization_ratio{device_uuid=\"%s\", namespace=\"%s\", pod=\"%s\", container=\"%s\"}", deviceUUID, namespace, pod, container)
-	return fmt.Sprintf("avg(avg_over_time(%s[1m]))", selector)
+func nvidiaTaskCoreUsedQuery(deviceUUID, namespace, pod, container string) prom.Expr {
+	selector := prom.Series("hami_container_device_utilization_ratio",
+		prom.Eq("device_uuid", deviceUUID),
+		prom.Eq("namespace", namespace),
+		prom.Eq("pod", pod),
+		prom.Eq("container", container),
+	)
+	return prom.Avg(prom.AvgOverTime(selector, time.Minute))
 }
 
-func hcuTaskQuery(metric, window, deviceUUID, node, namespace, pod, container string) string {
-	workload := fmt.Sprintf("device_id=%q, node=%q, hcu_pod_namespace=%q, hcu_pod_name=%q", deviceUUID, node, namespace, pod)
+func hcuTaskQuery(metric string, window time.Duration, deviceUUID, node, namespace, pod, container string) prom.Expr {
+	workload := []prom.Matcher{
+		prom.Eq("device_id", deviceUUID),
+		prom.Eq("node", node),
+		prom.Eq("hcu_pod_namespace", namespace),
+		prom.Eq("hcu_pod_name", pod),
+	}
 	// hcu-exporter prefixes its namespace and Pod labels, but its container
 	// label is bare and collides with the target label Prometheus Operator
 	// attaches. Without honor_labels the workload value is kept as
 	// exported_container, so accept either spelling.
-	selectors := []string{
-		fmt.Sprintf("%s, container=%q", workload, container),
-		fmt.Sprintf("%s, exported_container=%q", workload, container),
+	containerMatchers := []prom.Matcher{
+		prom.Eq("container", container),
+		prom.Eq("exported_container", container),
 	}
 	// Dynamic vHCU allocations use vhcu_*. Whole-card allocations have explicit
 	// workload labels on hcu_* instead. Never use an unlabelled physical-card
 	// sample as a substitute for a missing container sample.
-	parts := make([]string, 0, 2*len(selectors))
+	parts := make([]prom.Expr, 0, 2*len(containerMatchers))
 	for _, family := range []string{"vhcu_", "hcu_"} {
-		for _, selector := range selectors {
-			series := fmt.Sprintf("%s%s{%s}", family, metric, selector)
-			if window != "" {
-				series = fmt.Sprintf("avg_over_time(%s[%s])", series, window)
+		for _, cm := range containerMatchers {
+			matchers := append(slices.Clone(workload), cm)
+			series := prom.Series(family+metric, matchers...)
+			if window > 0 {
+				series = prom.AvgOverTime(series, window)
 			}
-			parts = append(parts, fmt.Sprintf("avg(%s)", series))
+			parts = append(parts, prom.Avg(series))
 		}
 	}
-	return strings.Join(parts, " or ")
+	return prom.Or(parts...)
 }
 
 // containerCoreMetrics preserves each provider's existing task-compute conversion.
@@ -1266,89 +1400,109 @@ func (s *MetricsGenerator) containerCoreMetrics(
 }
 
 func (s *MetricsGenerator) taskMemoryUsed(ctx context.Context, provider, namespace, pod, container, podUUID, deviceUUID, hostname string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.NvidiaGPUDevice:
-		query = fmt.Sprintf("avg(hami_vgpu_memory_used_bytes{device_uuid=\"%s\", namespace=\"%s\", pod=\"%s\", container=\"%s\"})", deviceUUID, namespace, pod, container)
+		expr = prom.Avg(prom.Series("hami_vgpu_memory_used_bytes",
+			prom.Eq("device_uuid", deviceUUID),
+			prom.Eq("namespace", namespace),
+			prom.Eq("pod", pod),
+			prom.Eq("container", container),
+		))
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_memory_utilization * on(uuid) group_right mlu_container{namespace=\"%s\",pod=\"%s\",container=\"%s\",type=~\".+[.]smlu[.]vmemory\"})", namespace, pod, container)
+		expr = prom.Avg(prom.Mul(
+			prom.Series("mlu_memory_utilization"),
+			prom.Series("mlu_container",
+				prom.Eq("namespace", namespace),
+				prom.Eq("pod", pod),
+				prom.Eq("container", container),
+				prom.Re("type", ".+[.]smlu[.]vmemory"),
+			),
+			prom.OnGroupRight([]string{"uuid"}),
+		))
 	case biz.AscendGPUDevice:
 		return 0, errWorkloadTelemetryUnsupported
 	case biz.HygonGPUDevice:
-		query = fmt.Sprintf("avg(vdcu_usage_memory_size{pod_uuid=\"%s\", container_name=\"%s\"})", podUUID, container)
+		expr = prom.Avg(prom.Series("vdcu_usage_memory_size", prom.Eq("pod_uuid", podUUID), prom.Eq("container_name", container)))
 	case biz.HygonHCUDevice:
-		query = hcuTaskQuery("usedmemory_bytes", "", deviceUUID, hostname, namespace, pod, container)
+		expr = hcuTaskQuery("usedmemory_bytes", 0, deviceUUID, hostname, namespace, pod, container)
 	case metax.MetaxGPUDevice:
-		query = fmt.Sprintf("avg(mx_memory_used{uuid=\"%s\", exported_namespace=\"%s\", exported_pod=\"%s\", exported_container=\"%s\", type=\"vram\"})", deviceUUID, namespace, pod, container)
+		expr = prom.Avg(prom.Series("mx_memory_used",
+			prom.Eq("uuid", deviceUUID),
+			prom.Eq("exported_namespace", namespace),
+			prom.Eq("exported_pod", pod),
+			prom.Eq("exported_container", container),
+			prom.Eq("type", "vram"),
+		))
 	case metax.MetaxSGPUDevice:
-		query = metaxSGPUTaskQuery("mx_sgpu_used_memory", hostname, deviceUUID, namespace, pod, container)
+		expr = metaxSGPUTaskQuery("mx_sgpu_used_memory", hostname, deviceUUID, namespace, pod, container)
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	return s.queryRequiredInstantVal(ctx, query)
+	return s.queryRequiredInstantVal(ctx, expr)
 }
 
-func ascendDeviceSelector(nodeName, deviceUUID string) string {
+func ascendDeviceMatchers(nodeName, deviceUUID string) []prom.Matcher {
 	if nodeName != "" {
-		return fmt.Sprintf(`node=%q,vdie_id=%q`, nodeName, deviceUUID)
+		return []prom.Matcher{prom.Eq("node", nodeName), prom.Eq("vdie_id", deviceUUID)}
 	}
-	return fmt.Sprintf(`vdie_id=%q`, deviceUUID)
+	return []prom.Matcher{prom.Eq("vdie_id", deviceUUID)}
 }
 
 func (s *MetricsGenerator) gpuTemperature(ctx context.Context, nodeName, provider, deviceUUID string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_temperature{uuid=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mlu_temperature", prom.Eq("uuid", deviceUUID)))
 	case biz.AscendGPUDevice:
-		query = fmt.Sprintf("avg(npu_chip_info_temperature{%s})", ascendDeviceSelector(nodeName, deviceUUID))
+		expr = prom.Avg(prom.Series("npu_chip_info_temperature", ascendDeviceMatchers(nodeName, deviceUUID)...))
 	case biz.HygonGPUDevice:
-		query = fmt.Sprintf("avg(dcu_temp{device_id=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("dcu_temp", prom.Eq("device_id", deviceUUID)))
 	case biz.HygonHCUDevice:
-		query = fmt.Sprintf("avg(hcu_temp{device_id=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("hcu_temp", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice:
-		query = fmt.Sprintf("avg(mx_chip_hotspot_temp{uuid=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mx_chip_hotspot_temp", prom.Eq("uuid", deviceUUID)))
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	return s.queryRequiredInstantVal(ctx, query)
+	return s.queryRequiredInstantVal(ctx, expr)
 }
 
 func (s *MetricsGenerator) memoryTemperature(ctx context.Context, nodeName, provider, deviceUUID string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_memory_temperature{uuid=\"%s\",memory_die=\"\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mlu_memory_temperature", prom.Eq("uuid", deviceUUID), prom.Eq("memory_die", "")))
 	case biz.AscendGPUDevice:
-		query = fmt.Sprintf("avg(npu_chip_info_hbm_temperature{%s})", ascendDeviceSelector(nodeName, deviceUUID))
+		expr = prom.Avg(prom.Series("npu_chip_info_hbm_temperature", ascendDeviceMatchers(nodeName, deviceUUID)...))
 	case biz.HygonHCUDevice:
-		query = fmt.Sprintf("avg(hcu_temp_mem{device_id=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("hcu_temp_mem", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice:
-		query = fmt.Sprintf("avg(mx_chip_hbm_temp{uuid=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mx_chip_hbm_temp", prom.Eq("uuid", deviceUUID)))
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	return s.queryRequiredInstantVal(ctx, query)
+	return s.queryRequiredInstantVal(ctx, expr)
 }
 
 func (s *MetricsGenerator) gpuPower(ctx context.Context, nodeName, provider, deviceUUID string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_power_usage{uuid=\"%s\",vf=\"\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mlu_power_usage", prom.Eq("uuid", deviceUUID), prom.Eq("vf", "")))
 	case biz.AscendGPUDevice:
-		query = fmt.Sprintf("avg(npu_chip_info_power{%s})", ascendDeviceSelector(nodeName, deviceUUID))
+		expr = prom.Avg(prom.Series("npu_chip_info_power", ascendDeviceMatchers(nodeName, deviceUUID)...))
 	case biz.HygonGPUDevice:
-		query = fmt.Sprintf("avg(dcu_power_usage{device_id=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("dcu_power_usage", prom.Eq("device_id", deviceUUID)))
 	case biz.HygonHCUDevice:
-		query = fmt.Sprintf("avg(hcu_power_usage{device_id=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("hcu_power_usage", prom.Eq("device_id", deviceUUID)))
 	case biz.MetaxGPUDevice:
-		query = fmt.Sprintf("avg(mx_board_power{uuid=\"%s\"})", deviceUUID) // mW
+		expr = prom.Avg(prom.Series("mx_board_power", prom.Eq("uuid", deviceUUID))) // mW
 	default:
 		return 0, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
 
-	power, err := s.queryRequiredInstantVal(ctx, query)
+	power, err := s.queryRequiredInstantVal(ctx, expr)
 	if err == nil && provider == biz.MetaxGPUDevice {
 		power = power / 1000 // mW -> W
 	}
@@ -1356,14 +1510,14 @@ func (s *MetricsGenerator) gpuPower(ctx context.Context, nodeName, provider, dev
 }
 
 func (s *MetricsGenerator) fanSpeed(ctx context.Context, provider, deviceUUID string) (float32, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("avg(mlu_fan_speed{uuid=\"%s\"})", deviceUUID)
+		expr = prom.Avg(prom.Series("mlu_fan_speed", prom.Eq("uuid", deviceUUID)))
 	default:
 		return 0, errFanSpeedTelemetryUnsupported
 	}
-	fanSpeed, err := s.queryRequiredInstantVal(ctx, query)
+	fanSpeed, err := s.queryRequiredInstantVal(ctx, expr)
 	if err != nil {
 		return 0, err
 	}
@@ -1379,42 +1533,41 @@ type DeviceAdditionalInfo struct {
 }
 
 func (s *MetricsGenerator) queryDeviceAdditional(ctx context.Context, nodeName, provider, deviceUUID string) (*DeviceAdditionalInfo, error) {
-	query := ""
+	var expr prom.Expr
 	switch provider {
 	case biz.AscendGPUDevice:
-		query = fmt.Sprintf("npu_chip_info_power{%s}", ascendDeviceSelector(nodeName, deviceUUID))
+		expr = prom.Series("npu_chip_info_power", ascendDeviceMatchers(nodeName, deviceUUID)...)
 	case biz.CambriconGPUDevice:
-		query = fmt.Sprintf("mlu_power_usage{uuid=\"%s\",vf=\"\"}", deviceUUID)
+		expr = prom.Series("mlu_power_usage", prom.Eq("uuid", deviceUUID), prom.Eq("vf", ""))
 	case biz.HygonGPUDevice:
-		query = fmt.Sprintf("dcu_power_usage{device_id=\"%s\"}", deviceUUID)
+		expr = prom.Series("dcu_power_usage", prom.Eq("device_id", deviceUUID))
 	case biz.HygonHCUDevice:
-		query = fmt.Sprintf("hcu_power_usage{device_id=\"%s\"}", deviceUUID)
+		expr = prom.Series("hcu_power_usage", prom.Eq("device_id", deviceUUID))
 	case biz.MetaxGPUDevice:
-		query = fmt.Sprintf("mx_board_power{uuid=\"%s\"}", deviceUUID)
+		expr = prom.Series("mx_board_power", prom.Eq("uuid", deviceUUID))
 	default:
 		return nil, fmt.Errorf("%w: %q", errTelemetryUnsupported, provider)
 	}
-	res, err := s.queryInstant(ctx, query)
+	rows, err := s.queryInstant(ctx, expr)
 	if err != nil {
 		return nil, err
 	}
-	if len(res.Data) > 0 {
-		sample := res.Data[0]
-		metric := sample.Metric
+	if len(rows) > 0 && rows[0] != nil {
+		metric := rows[0].Metric
 		info := &DeviceAdditionalInfo{}
 		switch provider {
 		case biz.CambriconGPUDevice:
-			info.DriverVersion = metric["driver"]
-			info.DeviceNo = metric["sn"]
+			info.DriverVersion = string(metric["driver"])
+			info.DeviceNo = string(metric["sn"])
 		case biz.AscendGPUDevice:
-			info.DeviceNo = "ascend-" + metric["id"]
+			info.DeviceNo = "ascend-" + string(metric["id"])
 		case biz.HygonGPUDevice:
-			info.DeviceNo = "dcu-" + metric["minor_number"]
+			info.DeviceNo = "dcu-" + string(metric["minor_number"])
 		case biz.HygonHCUDevice:
-			info.DeviceNo = "hcu-" + metric["minor_number"]
+			info.DeviceNo = "hcu-" + string(metric["minor_number"])
 		case biz.MetaxGPUDevice:
-			info.DriverVersion = metric["driver_version"]
-			info.DeviceNo = metric["deviceId"]
+			info.DriverVersion = string(metric["driver_version"])
+			info.DeviceNo = string(metric["deviceId"])
 		}
 		return info, nil
 	}

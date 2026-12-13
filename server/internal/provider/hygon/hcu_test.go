@@ -1,6 +1,7 @@
 package hygon
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -542,5 +543,49 @@ func TestParseSelectorsMatchesProviderSemantics(t *testing.T) {
 	bothInvalid := ParseSelectors("broken (", "broken (")
 	if bothInvalid.MatchHCU(hcuNode) || bothInvalid.MatchDCU(hcuNode) {
 		t.Fatalf("invalid selectors must stay disabled instead of falling back to defaults")
+	}
+}
+
+func TestLegacyDCUNumericAliasSurvivesIncompleteOrCanceledEnrichment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[{"metric":{"minor_number":"3","device_id":"serial-3"},"value":[1700000000,"42"]}]}}`))
+	}))
+	defer srv.Close()
+
+	client, err := prom.NewClient(srv.URL, time.Second, prom.HTTPConfig{}, log.DefaultLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := NewHygon(client, log.NewHelper(log.DefaultLogger), "")
+
+	nodeSlot3 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "legacy-dcu-node",
+			Annotations: map[string]string{RegisterAnnos: "DCU-3,4,32768,100,DCU-Z100L,0,true:"},
+		},
+	}
+	got, err := provider.FetchDevicesContext(context.Background(), nodeSlot3)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("FetchDevicesContext(partial) = (%+v, %v), want 1 device", got, err)
+	}
+	if got[0].ID != "DCU-3" || got[0].AliasId != "legacy-dcu-node-dcu-3" {
+		t.Fatalf("partial enrichment device = %+v, want ID=DCU-3 AliasId=legacy-dcu-node-dcu-3", got[0])
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	nodeSlot5 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "legacy-dcu-node",
+			Annotations: map[string]string{RegisterAnnos: "DCU-5,4,32768,100,DCU-Z100L,0,true:"},
+		},
+	}
+	got5, err := provider.FetchDevicesContext(canceledCtx, nodeSlot5)
+	if err != nil || len(got5) != 1 {
+		t.Fatalf("FetchDevicesContext(canceled) = (%+v, %v), want 1 device", got5, err)
+	}
+	if got5[0].ID != "DCU-5" || got5[0].AliasId != "legacy-dcu-node-dcu-5" {
+		t.Fatalf("canceled enrichment device = %+v, want ID=DCU-5 AliasId=legacy-dcu-node-dcu-5", got5[0])
 	}
 }

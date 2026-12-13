@@ -188,6 +188,21 @@ export const describeMetricsBackend = (prometheus) => {
   };
 };
 
+const SCOPE_NOTICE_KEYS = {
+  scope_mismatch: { tone: 'warning', key: 'about.scopeNotice.mismatch' },
+  metrics_without_up: { tone: 'info', key: 'about.scopeNotice.metricsWithoutUp' },
+  indeterminate: { tone: 'info', key: 'about.scopeNotice.indeterminate' },
+};
+
+export const describePrometheusScope = (prometheus) => {
+  const status = text(prometheus?.scopeStatus);
+  if (!status || status === 'matched') return null;
+  if (status === 'indeterminate' && prometheus?.reachable !== true) return null;
+  return Object.hasOwn(SCOPE_NOTICE_KEYS, status)
+    ? { status, ...SCOPE_NOTICE_KEYS[status] }
+    : null;
+};
+
 // Counts only: CONTRIBUTING asks reporters to keep private cluster data out of issues.
 export const issueEnvironmentSummary = (about) => {
   if (!about) return '';

@@ -1278,4 +1278,71 @@ if grep -Eq 'replicasets|"jobs"|rayclusters|jobsets' <<<"${disabled_workloads_ro
   exit 1
 fi
 
+scope_values="${work_dir}/prometheus-scope-values.yaml"
+cat >"${scope_values}" <<'EOF'
+externalPrometheus:
+  enabled: true
+  address: "https://metrics.example.net/select/123/prometheus"
+  externalLabelMatchers:
+    env: "prod"
+    k8s_cluster: "sh-01"
+    "null": "literal-null"
+    "TRUE": "yes"
+  headers:
+    X-Scope-OrgID:
+      existingSecret: "monitoring-query-identity"
+      key: "tenant"
+    X-Tenant-Env:
+      existingSecret: "monitoring-query-identity"
+      key: "env"
+    X-Gateway-Route:
+      existingSecret: "gateway-routing"
+      key: "route"
+EOF
+scope_config="$(render_template templates/configmap.yaml -f "${scope_values}")"
+scope_deployment="$(render_template templates/deployment.yaml -f "${scope_values}")"
+if ! grep -Fq 'external_label_matchers:' <<<"${scope_config}" ||
+  ! grep -Fq '"TRUE": "yes"' <<<"${scope_config}" ||
+  ! grep -Fq '"env": "prod"' <<<"${scope_config}" ||
+  ! grep -Fq '"k8s_cluster": "sh-01"' <<<"${scope_config}" ||
+  ! grep -Fq '"null": "literal-null"' <<<"${scope_config}" ||
+  ! grep -Fq '"X-Gateway-Route":' <<<"${scope_config}" ||
+  ! grep -Fq 'value_file: "/apps/prometheus-headers/header-0"' <<<"${scope_config}" ||
+  ! grep -Fq '"X-Scope-OrgID":' <<<"${scope_config}" ||
+  ! grep -Fq 'value_file: "/apps/prometheus-headers/header-1"' <<<"${scope_config}" ||
+  ! grep -Fq '"X-Tenant-Env":' <<<"${scope_config}" ||
+  ! grep -Fq 'value_file: "/apps/prometheus-headers/header-2"' <<<"${scope_config}"; then
+  echo "Scoped Prometheus ConfigMap did not render expected matchers and file-backed headers" >&2
+  echo "${scope_config}" >&2
+  exit 1
+fi
+if ! grep -Fq 'mountPath: /apps/prometheus-headers/' <<<"${scope_deployment}" ||
+  ! grep -Fq 'projected:' <<<"${scope_deployment}" ||
+  ! grep -Fq 'name: "monitoring-query-identity"' <<<"${scope_deployment}" ||
+  ! grep -Fq 'name: "gateway-routing"' <<<"${scope_deployment}" ||
+  grep -Fq 'subPath:' <<<"${scope_deployment}"; then
+  echo "Scoped Prometheus Deployment must mount projected header Secrets without subPath" >&2
+  echo "${scope_deployment}" >&2
+  exit 1
+fi
+
+for bad_case in \
+  "disabled-matcher|--set externalPrometheus.enabled=false --set kube-prometheus-stack.enabled=true --set externalPrometheus.externalLabelMatchers.cluster=sh-01" \
+  "disabled-header|--set externalPrometheus.enabled=false --set kube-prometheus-stack.enabled=true --set externalPrometheus.headers.X-Scope-OrgID.existingSecret=sec --set externalPrometheus.headers.X-Scope-OrgID.key=tenant" \
+  "reserved-label|--set externalPrometheus.externalLabelMatchers.__name__=up" \
+  "empty-label-value|--set-string externalPrometheus.externalLabelMatchers.cluster=" \
+  "reserved-header-auth|--set externalPrometheus.headers.Authorization.existingSecret=sec --set externalPrometheus.headers.Authorization.key=token" \
+  "reserved-header-host|--set externalPrometheus.headers.Host.existingSecret=sec --set externalPrometheus.headers.Host.key=host" \
+  "reserved-header-te|--set externalPrometheus.headers.Transfer-Encoding.existingSecret=sec --set externalPrometheus.headers.Transfer-Encoding.key=te" \
+  "dup-header-case|--set externalPrometheus.headers.X-Scope-OrgID.existingSecret=sec --set externalPrometheus.headers.X-Scope-OrgID.key=a --set externalPrometheus.headers.x-scope-orgid.existingSecret=sec --set externalPrometheus.headers.x-scope-orgid.key=b" \
+  "missing-header-key|--set externalPrometheus.headers.X-Scope-OrgID.existingSecret=sec"; do
+  case_name="${bad_case%%|*}"
+  case_args="${bad_case#*|}"
+  # shellcheck disable=SC2086
+  if helm template test "${work_dir}/hami-webui" --namespace hami-webui-test ${case_args} >/dev/null 2>&1; then
+    echo "Invalid externalPrometheus scope/header case (${case_name}) unexpectedly rendered" >&2
+    exit 1
+  fi
+done
+
 echo "Chart lint, single-container, migration, image reference, scheduling, RBAC and device configuration checks passed."

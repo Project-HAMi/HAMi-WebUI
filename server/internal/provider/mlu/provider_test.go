@@ -1,6 +1,8 @@
 package mlu
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -196,5 +198,38 @@ func TestCambriconAllocationAndCardMemoryShareHAMiUnit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCambriconIncompleteAndCanceledTelemetryDistinguishesCapacity(t *testing.T) {
+	const nodeName = "mlu-node"
+	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(partialSrv.Close)
+
+	client, err := prom.NewClient(partialSrv.URL, time.Second, prom.HTTPConfig{}, log.DefaultLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := NewCambricon(client, log.NewHelper(log.DefaultLogger), "")
+
+	// Positive capacity with incomplete telemetry returns ErrTelemetryUnavailable.
+	if devs, err := provider.FetchDevicesContext(context.Background(), hamiNode(nodeName, 2, 24576)); !errors.Is(err, util.ErrTelemetryUnavailable) || len(devs) != 0 {
+		t.Fatalf("FetchDevicesContext(partial, capacity>0) = (%+v, %v), want ErrTelemetryUnavailable", devs, err)
+	}
+
+	// Positive capacity with canceled context returns ErrTelemetryUnavailable.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if devs, err := provider.FetchDevicesContext(canceledCtx, hamiNode(nodeName, 2, 24576)); !errors.Is(err, util.ErrTelemetryUnavailable) || len(devs) != 0 {
+		t.Fatalf("FetchDevicesContext(canceled, capacity>0) = (%+v, %v), want ErrTelemetryUnavailable", devs, err)
+	}
+
+	// Revoked capacity (0 cards) returns empty slice with nil error even if ctx is canceled.
+	emptyNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+	if devs, err := provider.FetchDevicesContext(canceledCtx, emptyNode); err != nil || len(devs) != 0 {
+		t.Fatalf("FetchDevicesContext(canceled, capacity=0) = (%+v, %v), want ([], nil)", devs, err)
 	}
 }

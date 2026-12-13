@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,14 +47,14 @@ func TestGetAboutGroupsVersionsAcrossComponents(t *testing.T) {
 	defer restore()
 	service := newAboutTestService(t, func(query string) string {
 		switch query {
-		case hamiBuildInfoQuery:
+		case "hami_build_info":
 			return `[
 				{"metric":{"version":"v2.9.0","revision":"aaa","build_date":"d1","job":"monitor","instance":"10.0.0.9:9394"},"value":[1,"1"]},
 				{"metric":{"version":"v2.10.0","revision":"bbb","build_date":"d2","job":"accelerator-control","instance":"10.0.0.2:31993"},"value":[1,"1"]},
 				{"metric":{"version":"v2.10.0","revision":"bbb","build_date":"d2","job":"monitor","instance":"10.0.0.3:9394","pod":"hami-device-plugin-a"},"value":[1,"1"]},
 				{"metric":{"version":"v2.10.0","revision":"bbb","build_date":"d2","job":"hami-scheduler","instance":"hami-scheduler.kube-system.svc:31993"},"value":[1,"1"]}
 			]`
-		case metricsRefreshQuery:
+		case "max(hami_webui_metrics_refresh_last_success_timestamp_seconds)":
 			return `[{"metric":{},"value":[1,"1792943310"]}]`
 		}
 		return `[]`
@@ -202,7 +204,7 @@ func TestHAMiPodIndexDecidesOnlyOnOnePod(t *testing.T) {
 
 func TestGetAboutTellsAFailedQueryFromAMissingSeries(t *testing.T) {
 	service := newAboutTestService(t, func(query string) string {
-		if query == hamiBuildInfoQuery {
+		if query == "hami_build_info" {
 			return `[]`
 		}
 		return ""
@@ -513,4 +515,497 @@ func setBuildInfo(version, commit string) func() {
 	previousVersion, previousCommit := buildinfo.Version, buildinfo.Commit
 	buildinfo.Version, buildinfo.Commit = version, commit
 	return func() { buildinfo.Version, buildinfo.Commit = previousVersion, previousCommit }
+}
+
+func TestGetAboutSharedModeSkipsTargetsAndEvaluatesScopeSelfCheck(t *testing.T) {
+	const (
+		wantScopedBuild   = `hami_build_info{env="prod",k8s_cluster="east"}`
+		wantScopedRefresh = `max(hami_webui_metrics_refresh_last_success_timestamp_seconds{env="prod",k8s_cluster="east"})`
+		wantScopedUp      = `(count(up{env="prod",k8s_cluster="east"})) or (vector(0))`
+		wantScopedDevice  = `(count(hami_webui_device_info{env="prod",k8s_cluster="east"})) or (vector(0))`
+		wantGlobalUp      = `count(up) or vector(0)`
+	)
+
+	type queryResp struct {
+		status   int
+		result   string
+		warnings []string
+	}
+	tests := []struct {
+		name               string
+		responses          map[string]queryResp
+		wantScopeStatus    string
+		wantGlobalHits     int32
+		wantReachable      bool
+		wantExportersCheck bool
+	}{
+		{
+			name: "matched via scoped up",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"3"]}]`},
+			},
+			wantScopeStatus: aboutScopeMatched,
+			wantGlobalHits:  0,
+			wantReachable:   true,
+		},
+		{
+			name: "metrics without up via scoped build info",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[{"metric":{"version":"v2.11.1","revision":"abc","job":"hami"},"value":[1700000000,"1"]}]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+			},
+			wantScopeStatus: aboutScopeMetricsWithoutUp,
+			wantGlobalHits:  0,
+			wantReachable:   true,
+		},
+		{
+			name: "metrics without up via scoped device info",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+				wantScopedDevice:  {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"2"]}]`},
+			},
+			wantScopeStatus: aboutScopeMetricsWithoutUp,
+			wantGlobalHits:  0,
+			wantReachable:   true,
+		},
+		{
+			name: "scope mismatch when global up is positive",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+				wantScopedDevice:  {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+				wantGlobalUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"42"]}]`},
+			},
+			wantScopeStatus: aboutScopeMismatch,
+			wantGlobalHits:  1,
+			wantReachable:   true,
+		},
+		{
+			name: "indeterminate when global up is also zero",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+				wantScopedDevice:  {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+				wantGlobalUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+			},
+			wantScopeStatus: aboutScopeIndeterminate,
+			wantGlobalHits:  1,
+			wantReachable:   true,
+		},
+		{
+			name: "matched when scoped up is positive even with partial-response warning",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"3"]}]`, warnings: []string{"partial response"}},
+			},
+			wantScopeStatus: aboutScopeMatched,
+			wantGlobalHits:  0,
+			wantReachable:   true,
+		},
+		{
+			name: "metrics without up when scoped device count is positive even with partial-response warning",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+				wantScopedDevice:  {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"2"]}]`, warnings: []string{"partial response"}},
+			},
+			wantScopeStatus: aboutScopeMetricsWithoutUp,
+			wantGlobalHits:  0,
+			wantReachable:   true,
+		},
+		{
+			name: "indeterminate when scoped up returns zero with partial-response warning",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`, warnings: []string{"partial response"}},
+			},
+			wantScopeStatus: aboutScopeIndeterminate,
+			wantGlobalHits:  0,
+			wantReachable:   true,
+		},
+		{
+			name: "indeterminate when global probe returns warning or 403",
+			responses: map[string]queryResp{
+				wantScopedBuild:   {status: http.StatusOK, result: `[]`},
+				wantScopedRefresh: {status: http.StatusOK, result: `[]`},
+				wantScopedUp:      {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+				wantScopedDevice:  {status: http.StatusOK, result: `[{"metric":{},"value":[1700000000,"0"]}]`},
+				wantGlobalUp:      {status: http.StatusForbidden},
+			},
+			wantScopeStatus: aboutScopeIndeterminate,
+			wantGlobalHits:  1,
+			wantReachable:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var targetHits, globalHits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/targets" {
+					targetHits.Add(1)
+					http.Error(w, "targets should be skipped in shared mode", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/api/v1/status/buildinfo" {
+					_, _ = io.WriteString(w, `{"status":"success","data":{"version":"2.55.0"}}`)
+					return
+				}
+				if err := r.ParseForm(); err != nil || r.URL.Path != "/api/v1/query" {
+					http.Error(w, "unexpected path", http.StatusBadRequest)
+					return
+				}
+				q := r.Form.Get("query")
+				if q == wantGlobalUp {
+					globalHits.Add(1)
+				}
+				resp, ok := tc.responses[q]
+				if !ok {
+					t.Errorf("unexpected PromQL query: %s", q)
+					http.Error(w, "unexpected query", http.StatusBadRequest)
+					return
+				}
+				if resp.status != http.StatusOK {
+					w.WriteHeader(resp.status)
+					return
+				}
+				payload := map[string]any{
+					"status": "success",
+					"data": map[string]any{
+						"resultType": "vector",
+						"result":     json.RawMessage(resp.result),
+					},
+				}
+				if len(resp.warnings) > 0 {
+					payload["warnings"] = resp.warnings
+				}
+				_ = json.NewEncoder(w).Encode(payload)
+			}))
+			t.Cleanup(server.Close)
+
+			client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+				ExternalLabelMatchers: map[string]string{"env": "prod", "k8s_cluster": "east"},
+			}, log.NewStdLogger(io.Discard))
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+			svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+			svc.now = func() time.Time { return now }
+
+			reply := getAbout(t, svc)
+			if targetHits.Load() != 0 {
+				t.Fatalf("/api/v1/targets hit %d times in shared mode, want 0", targetHits.Load())
+			}
+			if reply.GetDeviceSources().GetExportersChecked() {
+				t.Fatal("ExportersChecked should be false in shared mode")
+			}
+			if got := reply.GetDeviceSources().GetExportersSkippedReason(); got != aboutExportersSkippedShared {
+				t.Fatalf("ExportersSkippedReason = %q, want %q", got, aboutExportersSkippedShared)
+			}
+			if got := reply.GetPrometheus().GetScopeStatus(); got != tc.wantScopeStatus {
+				t.Fatalf("ScopeStatus = %q, want %q", got, tc.wantScopeStatus)
+			}
+			if reply.GetPrometheus().GetReachable() != tc.wantReachable {
+				t.Fatalf("Reachable = %v, want %v", reply.GetPrometheus().GetReachable(), tc.wantReachable)
+			}
+			if globalHits.Load() != tc.wantGlobalHits {
+				t.Fatalf("global probe hits = %d, want %d", globalHits.Load(), tc.wantGlobalHits)
+			}
+
+			// Verify short-TTL caching on global probe avoids redundant scans on immediate repeat.
+			if tc.wantScopeStatus == aboutScopeMismatch {
+				reply2 := getAbout(t, svc)
+				if reply2.GetPrometheus().GetScopeStatus() != aboutScopeMismatch || globalHits.Load() != 1 {
+					t.Fatalf("cached global probe failed: status=%q hits=%d", reply2.GetPrometheus().GetScopeStatus(), globalHits.Load())
+				}
+			}
+		})
+	}
+
+	t.Run("header-only shared mode skips targets without scope check and reports unreachable accurately", func(t *testing.T) {
+		dir := t.TempDir()
+		headerFile := filepath.Join(dir, "tenant")
+		if err := os.WriteFile(headerFile, []byte("tenant-east\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var targetHits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/targets" {
+				targetHits.Add(1)
+			}
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+			Headers: map[string]string{"X-Scope-OrgID": headerFile},
+		}, log.NewStdLogger(io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+		reply := getAbout(t, svc)
+		if targetHits.Load() != 0 {
+			t.Fatalf("/api/v1/targets hit %d times in header-only shared mode, want 0", targetHits.Load())
+		}
+		if reply.GetPrometheus().GetReachable() {
+			t.Fatal("Reachable must be false when backend is down and targets check is skipped")
+		}
+		if reply.GetPrometheus().ScopeStatus != nil {
+			t.Fatalf("header-only mode should omit ScopeStatus, got %q", reply.GetPrometheus().GetScopeStatus())
+		}
+		if got := reply.GetDeviceSources().GetExportersSkippedReason(); got != aboutExportersSkippedShared {
+			t.Fatalf("ExportersSkippedReason = %q, want %q", got, aboutExportersSkippedShared)
+		}
+	})
+
+	t.Run("global probe cache invalidates when custom header rotates", func(t *testing.T) {
+		dir := t.TempDir()
+		headerFile := filepath.Join(dir, "tenant")
+		if err := os.WriteFile(headerFile, []byte("tenant-a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var globalHits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/api/v1/status/buildinfo" {
+				_, _ = io.WriteString(w, `{"status":"success","data":{"version":"2.55.0"}}`)
+				return
+			}
+			_ = r.ParseForm()
+			q := r.Form.Get("query")
+			val := "0"
+			if q == wantGlobalUp {
+				globalHits.Add(1)
+				if r.Header.Get("X-Scope-OrgID") == "tenant-a" {
+					val = "42"
+				} else {
+					val = "0"
+				}
+			}
+			result := `[]`
+			if q == wantScopedUp || q == wantScopedDevice || q == wantGlobalUp {
+				result = `[{"metric":{},"value":[1700000000,"` + val + `"]}]`
+			}
+			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":`+result+`}}`)
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+			ExternalLabelMatchers: map[string]string{"env": "prod", "k8s_cluster": "east"},
+			Headers:               map[string]string{"X-Scope-OrgID": headerFile},
+		}, log.NewStdLogger(io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+		svc.now = func() time.Time { return now }
+
+		replyA := getAbout(t, svc)
+		if got := replyA.GetPrometheus().GetScopeStatus(); got != aboutScopeMismatch {
+			t.Fatalf("tenant-a ScopeStatus = %q, want %q", got, aboutScopeMismatch)
+		}
+		if err := os.WriteFile(headerFile, []byte("tenant-b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		replyB := getAbout(t, svc)
+		if got := replyB.GetPrometheus().GetScopeStatus(); got != aboutScopeIndeterminate {
+			t.Fatalf("tenant-b ScopeStatus = %q, want %q", got, aboutScopeIndeterminate)
+		}
+		if globalHits.Load() != 2 {
+			t.Fatalf("global probe hits = %d, want 2 across tenant header rotation", globalHits.Load())
+		}
+	})
+
+	t.Run("header pin failure skips all Prometheus requests and recovers cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		headerFile := filepath.Join(dir, "tenant")
+		if err := os.WriteFile(headerFile, []byte("tenant-a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var promHits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			promHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/status/buildinfo") {
+				_, _ = io.WriteString(w, `{"status":"success","data":{"version":"2.53.0"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"1"]}]}}`)
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+			ExternalLabelMatchers: map[string]string{"env": "prod"},
+			Headers:               map[string]string{"X-Scope-OrgID": headerFile},
+		}, log.NewStdLogger(io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		svc := NewAboutService(
+			client,
+			biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger),
+			&aboutTestCluster{},
+			log.NewStdLogger(io.Discard),
+		)
+		svc.now = func() time.Time { return now }
+
+		// Make the header file unreadable/empty before calling GetAbout.
+		if err := os.WriteFile(headerFile, []byte("   \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		failedReply := getAbout(t, svc)
+		if promHits.Load() != 0 {
+			t.Fatalf("Prometheus received %d requests while header pin failed, want 0", promHits.Load())
+		}
+		if failedReply.GetPrometheus().GetReachable() {
+			t.Fatal("Prometheus.Reachable = true during header pin failure, want false")
+		}
+		if failedReply.GetPrometheus().GetScopeStatus() != aboutScopeIndeterminate {
+			t.Fatalf("ScopeStatus = %q, want %q", failedReply.GetPrometheus().GetScopeStatus(), aboutScopeIndeterminate)
+		}
+		if failedReply.GetKubernetesVersion() != "v1.31.0" {
+			t.Fatalf("KubernetesVersion = %q, want v1.31.0 preserved during header failure", failedReply.GetKubernetesVersion())
+		}
+
+		// Restore header file and confirm About recovers cleanly.
+		if err := os.WriteFile(headerFile, []byte("tenant-b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		recovered := getAbout(t, svc)
+		if promHits.Load() == 0 {
+			t.Fatal("expected Prometheus queries after header file recovery")
+		}
+		if !recovered.GetPrometheus().GetReachable() {
+			t.Fatal("Prometheus.Reachable = false after header recovery, want true")
+		}
+		if recovered.GetPrometheus().GetScopeStatus() != aboutScopeMatched {
+			t.Fatalf("ScopeStatus = %q after recovery, want %q", recovered.GetPrometheus().GetScopeStatus(), aboutScopeMatched)
+		}
+	})
+
+	t.Run("isPartial global probe zero is indeterminate and positive proves mismatch without caching", func(t *testing.T) {
+		var globalVal atomic.Value
+		globalVal.Store("0")
+		var globalHits atomic.Int32
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			q := r.FormValue("query")
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/status/buildinfo") {
+				_, _ = io.WriteString(w, `{"status":"success","data":{"version":"1.106.0"}}`)
+				return
+			}
+			if q == wantGlobalUp {
+				globalHits.Add(1)
+				_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"`+globalVal.Load().(string)+`"]}]}}`)
+				return
+			}
+			if q == wantScopedUp || q == wantScopedDevice {
+				_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"0"]}]}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+			ExternalLabelMatchers: map[string]string{"env": "prod", "k8s_cluster": "east"},
+		}, log.NewStdLogger(io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		svc := NewAboutService(client, biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger), &aboutTestCluster{}, log.NewStdLogger(io.Discard))
+		svc.now = func() time.Time { return now }
+
+		if got := getAbout(t, svc).GetPrometheus().GetScopeStatus(); got != aboutScopeIndeterminate {
+			t.Fatalf("isPartial zero global probe ScopeStatus = %q, want %q", got, aboutScopeIndeterminate)
+		}
+		globalVal.Store("5")
+		if got := getAbout(t, svc).GetPrometheus().GetScopeStatus(); got != aboutScopeMismatch {
+			t.Fatalf("isPartial positive global probe ScopeStatus = %q, want %q", got, aboutScopeMismatch)
+		}
+		// Incomplete positive result must not be cached.
+		if got := getAbout(t, svc).GetPrometheus().GetScopeStatus(); got != aboutScopeMismatch {
+			t.Fatalf("second isPartial positive global probe ScopeStatus = %q, want %q", got, aboutScopeMismatch)
+		}
+		if globalHits.Load() != 3 {
+			t.Fatalf("global probe hits = %d, want 3 (incomplete responses must not cache)", globalHits.Load())
+		}
+	})
+
+	t.Run("incomplete build info marks HAMi version unavailable without hiding components or reachability", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			result string
+		}{
+			{name: "empty partial vector", result: `[]`},
+			{name: "non-empty partial vector", result: `[{"metric":{"version":"v2.11.1","revision":"abc123","job":"hami-scheduler","instance":"10.0.0.1:31993"},"value":[1700000000,"1"]}]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.URL.Path == "/api/v1/status/buildinfo" {
+						_, _ = io.WriteString(w, `{"status":"success","data":{"version":"3.14.0","revision":"r","branch":"main","buildUser":"u","buildDate":"d","goVersion":"go1.26"}}`)
+						return
+					}
+					q := r.FormValue("query")
+					if strings.Contains(q, "hami_build_info") {
+						_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":`+tc.result+`}}`)
+						return
+					}
+					if strings.Contains(q, "count(up") {
+						_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"4"]}]}}`)
+						return
+					}
+					_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+				}))
+				t.Cleanup(server.Close)
+
+				client, err := prom.NewClient(server.URL, time.Second, prom.HTTPConfig{
+					ExternalLabelMatchers: map[string]string{"env": "prod", "k8s_cluster": "east"},
+				}, log.NewStdLogger(io.Discard))
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc := NewAboutService(
+					client,
+					biz.NewNodeUsecase(&containerTestNodeRepo{}, log.DefaultLogger),
+					&aboutTestCluster{components: []*biz.HAMiComponent{
+						{Name: "hami-scheduler", Namespace: "hami-system", Pods: 1, Ready: 1},
+					}},
+					log.NewStdLogger(io.Discard),
+				)
+				reply := getAbout(t, svc)
+				if reply.GetHami().GetState() != hamiStateUnavailable {
+					t.Fatalf("Hami.State = %q, want %q", reply.GetHami().GetState(), hamiStateUnavailable)
+				}
+				if len(reply.GetHami().GetComponents()) != 1 {
+					t.Fatalf("Hami.Components = %d, want 1", len(reply.GetHami().GetComponents()))
+				}
+				if !reply.GetPrometheus().GetReachable() {
+					t.Fatal("Prometheus.Reachable = false, want true")
+				}
+				if got := reply.GetPrometheus().GetScopeStatus(); got != aboutScopeMatched {
+					t.Fatalf("ScopeStatus = %q, want %q", got, aboutScopeMatched)
+				}
+			})
+		}
+	})
 }

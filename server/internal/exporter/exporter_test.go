@@ -16,7 +16,6 @@ import (
 	"time"
 
 	viewv1 "vgpu/api/observability/v1"
-	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 	"vgpu/internal/data/prom"
 	"vgpu/internal/provider/metax"
@@ -53,35 +52,77 @@ func seedTestObservation(generator *MetricsGenerator, at time.Time, providerName
 	generator.observations[resourceview.DeviceIdentity{Provider: providerName, Node: nodeName, DeviceID: deviceID}] = obs
 }
 
+type testQueryRequest struct {
+	query string
+}
+
+func (r *testQueryRequest) GetQuery() string { return r.query }
+
+type testSample struct {
+	Metric map[string]string
+	Value  float32
+}
+
+type testInstantResponse struct {
+	Data []*testSample
+}
+
 type fakeInstantQuerier struct {
-	responses        []*pb.InstantResponse
-	responsesByQuery map[string]*pb.InstantResponse
+	scope            prom.Scope
+	responses        []*testInstantResponse
+	responsesByQuery map[string]*testInstantResponse
 	errorsByQuery    map[string]error
 	queryErr         error
 	queries          []string
-	query            func(context.Context, *pb.QueryInstantRequest) (*pb.InstantResponse, error)
+	query            func(context.Context, *testQueryRequest) (*testInstantResponse, error)
 }
 
-func (f *fakeInstantQuerier) QueryInstant(ctx context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
-	f.queries = append(f.queries, req.GetQuery())
-	if f.query != nil {
-		return f.query(ctx, req)
+func (f *fakeInstantQuerier) Scope() prom.Scope { return f.scope }
+
+func (f *fakeInstantQuerier) Instant(ctx context.Context, expr prom.Expr, _ time.Time) (prom.Result, error) {
+	rendered, err := expr.Render(f.scope)
+	if err != nil {
+		return prom.Result{}, err
 	}
-	if f.queryErr != nil {
-		return nil, f.queryErr
+	f.queries = append(f.queries, rendered)
+	var res *testInstantResponse
+	switch {
+	case f.query != nil:
+		res, err = f.query(ctx, &testQueryRequest{query: rendered})
+	case f.queryErr != nil:
+		err = f.queryErr
+	default:
+		if qErr, ok := f.errorsByQuery[rendered]; ok {
+			err = qErr
+		} else if qRes, ok := f.responsesByQuery[rendered]; ok {
+			res = qRes
+		} else if len(f.responses) > 0 {
+			res = f.responses[0]
+			f.responses = f.responses[1:]
+		}
 	}
-	if err, ok := f.errorsByQuery[req.GetQuery()]; ok {
-		return nil, err
+	if err != nil {
+		return prom.Result{}, err
 	}
-	if res, ok := f.responsesByQuery[req.GetQuery()]; ok {
-		return res, nil
+	return prom.Result{Value: toModelVector(res)}, nil
+}
+
+func toModelVector(res *testInstantResponse) model.Vector {
+	if res == nil || len(res.Data) == 0 {
+		return model.Vector{}
 	}
-	if len(f.responses) == 0 {
-		return &pb.InstantResponse{}, nil
+	vec := make(model.Vector, 0, len(res.Data))
+	for _, s := range res.Data {
+		if s == nil {
+			continue
+		}
+		m := make(model.Metric, len(s.Metric))
+		for k, v := range s.Metric {
+			m[model.LabelName(k)] = model.LabelValue(v)
+		}
+		vec = append(vec, &model.Sample{Metric: m, Value: model.SampleValue(s.Value)})
 	}
-	res := f.responses[0]
-	f.responses = f.responses[1:]
-	return res, nil
+	return vec
 }
 
 type fakeNodeRepo struct {
@@ -125,8 +166,11 @@ func (f *fakePodRepo) FindOne(context.Context, string, string) (*biz.Container, 
 }
 
 func TestNvidiaTaskCoreUsedQueryIncludesIdleSamples(t *testing.T) {
-	query := nvidiaTaskCoreUsedQuery("GPU-1", "research", "train", "worker")
-	want := `avg(avg_over_time(hami_container_device_utilization_ratio{device_uuid="GPU-1", namespace="research", pod="train", container="worker"}[1m]))`
+	query, err := nvidiaTaskCoreUsedQuery("GPU-1", "research", "train", "worker").Render(prom.Scope{})
+	if err != nil {
+		t.Fatalf("render failed: %v", err)
+	}
+	want := `avg(avg_over_time(hami_container_device_utilization_ratio{device_uuid="GPU-1",namespace="research",pod="train",container="worker"}[1m]))`
 	if query != want {
 		t.Fatalf("query mismatch\nwant: %s\n got: %s", want, query)
 	}
@@ -150,7 +194,7 @@ func TestTaskUsageQueriesDistinguishMissingFailureAndIdle(t *testing.T) {
 
 	for _, reader := range readers {
 		t.Run(reader.name+"/missing", func(t *testing.T) {
-			generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{{}}}}
+			generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{{}}}}
 			_, err := reader.read(generator)
 			if !errors.Is(err, errNoMetricData) {
 				t.Fatalf("expected errNoMetricData, got %v", err)
@@ -159,7 +203,7 @@ func TestTaskUsageQueriesDistinguishMissingFailureAndIdle(t *testing.T) {
 
 		t.Run(reader.name+"/query failure", func(t *testing.T) {
 			queryErr := errors.New("prometheus unavailable")
-			generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{queryErr: queryErr}}
+			generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{queryErr: queryErr}}
 			_, err := reader.read(generator)
 			if !errors.Is(err, queryErr) {
 				t.Fatalf("expected query error, got %v", err)
@@ -167,7 +211,7 @@ func TestTaskUsageQueriesDistinguishMissingFailureAndIdle(t *testing.T) {
 		})
 
 		t.Run(reader.name+"/idle", func(t *testing.T) {
-			generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{{Data: []*pb.Sample{{Value: 0}}}}}}
+			generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: 0}}}}}}
 			value, err := reader.read(generator)
 			if err != nil || value != 0 {
 				t.Fatalf("idle sample = (%v, %v), want (0, nil)", value, err)
@@ -177,14 +221,14 @@ func TestTaskUsageQueriesDistinguishMissingFailureAndIdle(t *testing.T) {
 }
 
 func TestCambriconTaskQueriesMatchAnyModel(t *testing.T) {
-	querier := &fakeInstantQuerier{responses: []*pb.InstantResponse{{}, {}}}
-	generator := &MetricsGenerator{monitorService: querier}
+	querier := &fakeInstantQuerier{responses: []*testInstantResponse{{}, {}}}
+	generator := &MetricsGenerator{promQuerier: querier}
 	_, _ = generator.taskCoreUsed(context.Background(), biz.CambriconGPUDevice, "research", "train", "worker", "pod-uid", "MLU-1", "node-1")
 	_, _ = generator.taskMemoryUsed(context.Background(), biz.CambriconGPUDevice, "research", "train", "worker", "pod-uid", "MLU-1", "node-1")
 
 	want := []string{
-		`avg(mlu_utilization * on(uuid) group_right mlu_container{namespace="research",pod="train",container="worker",type=~".+[.]smlu[.]vcore"})`,
-		`avg(mlu_memory_utilization * on(uuid) group_right mlu_container{namespace="research",pod="train",container="worker",type=~".+[.]smlu[.]vmemory"})`,
+		`avg((mlu_utilization) * on (uuid) group_right () (mlu_container{namespace="research",pod="train",container="worker",type=~".+[.]smlu[.]vcore"}))`,
+		`avg((mlu_memory_utilization) * on (uuid) group_right () (mlu_container{namespace="research",pod="train",container="worker",type=~".+[.]smlu[.]vmemory"}))`,
 	}
 	if got := strings.Join(querier.queries, "\n"); got != strings.Join(want, "\n") {
 		t.Fatalf("queries:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
@@ -207,7 +251,7 @@ func TestAscendTaskUsageIsUnsupported(t *testing.T) {
 	for _, reader := range readers {
 		t.Run(reader.name, func(t *testing.T) {
 			querier := &fakeInstantQuerier{}
-			generator := &MetricsGenerator{monitorService: querier}
+			generator := &MetricsGenerator{promQuerier: querier}
 			_, err := reader.read(generator)
 			if !errors.Is(err, errWorkloadTelemetryUnsupported) {
 				t.Fatalf("expected errWorkloadTelemetryUnsupported, got %v", err)
@@ -240,7 +284,7 @@ func TestDeviceUsageMetricsDistinguishMissingFromIdle(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name+" missing", func(t *testing.T) {
-			generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{{}}}}
+			generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{{}}}}
 			_, err := tt.query(generator)
 			if !errors.Is(err, errNoMetricData) {
 				t.Fatalf("expected errNoMetricData, got %v", err)
@@ -248,7 +292,7 @@ func TestDeviceUsageMetricsDistinguishMissingFromIdle(t *testing.T) {
 		})
 
 		t.Run(tt.name+" idle", func(t *testing.T) {
-			generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{{Data: []*pb.Sample{{Value: 0}}}}}}
+			generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: 0}}}}}}
 			value, err := tt.query(generator)
 			if err != nil || value != 0 {
 				t.Fatalf("idle sample = (%v, %v), want (0, nil)", value, err)
@@ -284,7 +328,7 @@ func TestDeviceUsageMetricsRejectNonFiniteSamples(t *testing.T) {
 	for _, query := range queries {
 		for _, value := range values {
 			t.Run(query.name+"/"+value.name, func(t *testing.T) {
-				generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{{Data: []*pb.Sample{{Value: value.value}}}}}}
+				generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: value.value}}}}}}
 				_, err := query.read(generator)
 				if !errors.Is(err, errNoMetricData) {
 					t.Fatalf("expected errNoMetricData for %v, got %v", value.value, err)
@@ -314,11 +358,11 @@ func TestOptionalDeviceTelemetryDistinguishesMissingNonFiniteAndZero(t *testing.
 	}
 	tests := []struct {
 		name        string
-		response    *pb.InstantResponse
+		response    *testInstantResponse
 		wantValue   float32
 		wantPresent bool
 	}{
-		{name: "missing", response: &pb.InstantResponse{}},
+		{name: "missing", response: &testInstantResponse{}},
 		{name: "zero", response: instantValue(0), wantPresent: true},
 		{name: "ordinary value", response: instantValue(42.5), wantValue: 42.5, wantPresent: true},
 		{name: "NaN", response: instantValue(float32(math.NaN()))},
@@ -329,7 +373,7 @@ func TestOptionalDeviceTelemetryDistinguishesMissingNonFiniteAndZero(t *testing.
 	for _, reader := range readers {
 		for _, tt := range tests {
 			t.Run(reader.name+"/"+tt.name, func(t *testing.T) {
-				generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{tt.response}}}
+				generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{tt.response}}}
 				value, err := reader.read(generator, biz.CambriconGPUDevice)
 				if tt.wantPresent {
 					if err != nil || value != tt.wantValue {
@@ -345,7 +389,7 @@ func TestOptionalDeviceTelemetryDistinguishesMissingNonFiniteAndZero(t *testing.
 
 		t.Run(reader.name+"/unsupported provider", func(t *testing.T) {
 			querier := &fakeInstantQuerier{}
-			generator := &MetricsGenerator{monitorService: querier}
+			generator := &MetricsGenerator{promQuerier: querier}
 			_, err := reader.read(generator, "unsupported")
 			if err == nil {
 				t.Fatal("unsupported provider returned a nil error")
@@ -360,7 +404,7 @@ func TestOptionalDeviceTelemetryDistinguishesMissingNonFiniteAndZero(t *testing.
 func TestFanSpeedAppliesProviderCapabilitiesAndSentinels(t *testing.T) {
 	t.Run("Ascend is unsupported without a query", func(t *testing.T) {
 		querier := &fakeInstantQuerier{}
-		generator := &MetricsGenerator{monitorService: querier}
+		generator := &MetricsGenerator{promQuerier: querier}
 		_, err := generator.fanSpeed(context.Background(), biz.AscendGPUDevice, "Ascend-1")
 		if !errors.Is(err, errFanSpeedTelemetryUnsupported) {
 			t.Fatalf("fanSpeed() error = %v, want errFanSpeedTelemetryUnsupported", err)
@@ -391,8 +435,8 @@ func TestFanSpeedAppliesProviderCapabilitiesAndSentinels(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			querier := &fakeInstantQuerier{responsesByQuery: map[string]*pb.InstantResponse{tt.query: instantValue(tt.value)}}
-			generator := &MetricsGenerator{monitorService: querier}
+			querier := &fakeInstantQuerier{responsesByQuery: map[string]*testInstantResponse{tt.query: instantValue(tt.value)}}
+			generator := &MetricsGenerator{promQuerier: querier}
 			value, err := generator.fanSpeed(context.Background(), tt.provider, tt.deviceID)
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("fanSpeed() error = %v, want %v", err, tt.wantErr)
@@ -468,10 +512,10 @@ func TestProviderDeviceTelemetryUsesPhysicalMetricSeries(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			querier := &fakeInstantQuerier{responsesByQuery: map[string]*pb.InstantResponse{
+			querier := &fakeInstantQuerier{responsesByQuery: map[string]*testInstantResponse{
 				tt.wantQuery: instantValue(42.5),
 			}}
-			generator := &MetricsGenerator{monitorService: querier}
+			generator := &MetricsGenerator{promQuerier: querier}
 
 			value, err := tt.read(generator, tt.provider, "device-1")
 			if err != nil || value != 42.5 {
@@ -486,15 +530,15 @@ func TestProviderDeviceTelemetryUsesPhysicalMetricSeries(t *testing.T) {
 
 func TestMLUAdditionalInfoUsesPhysicalPowerSeries(t *testing.T) {
 	const wantQuery = `mlu_power_usage{uuid="device-1",vf=""}`
-	querier := &fakeInstantQuerier{responsesByQuery: map[string]*pb.InstantResponse{
+	querier := &fakeInstantQuerier{responsesByQuery: map[string]*testInstantResponse{
 		wantQuery: {
-			Data: []*pb.Sample{{Metric: map[string]string{
+			Data: []*testSample{{Metric: map[string]string{
 				"driver": "1.2.3",
 				"sn":     "MLU-serial",
 			}}},
 		},
 	}}
-	generator := &MetricsGenerator{monitorService: querier}
+	generator := &MetricsGenerator{promQuerier: querier}
 
 	info, err := generator.queryDeviceAdditional(context.Background(), "", biz.CambriconGPUDevice, "device-1")
 	if err != nil {
@@ -509,13 +553,13 @@ func TestMLUAdditionalInfoUsesPhysicalPowerSeries(t *testing.T) {
 }
 
 func TestDeviceMemoryQueriesConvertVendorUnitsToMiB(t *testing.T) {
-	generator := &MetricsGenerator{monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{{Data: []*pb.Sample{{Value: 1024 * 1024 * 1024}}}}}}
+	generator := &MetricsGenerator{promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: 1024 * 1024 * 1024}}}}}}
 	used, err := generator.deviceMemUsed(context.Background(), biz.CambriconGPUDevice, "device-1")
 	if err != nil || used != 1024 {
 		t.Fatalf("deviceMemUsed() = (%v, %v), want (1024, nil)", used, err)
 	}
 
-	generator.monitorService = &fakeInstantQuerier{responses: []*pb.InstantResponse{{Data: []*pb.Sample{{Value: 1024 * 1024 * 1024}}}}}
+	generator.promQuerier = &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: 1024 * 1024 * 1024}}}}}
 	total, err := generator.deviceMemTotal(context.Background(), biz.CambriconGPUDevice, "device-1")
 	if err != nil || total != 1024 {
 		t.Fatalf("deviceMemTotal() = (%v, %v), want (1024, nil)", total, err)
@@ -548,10 +592,10 @@ func TestDeviceAdditionalInfoKeepsUnknownDriverVersionEmpty(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			querier := &fakeInstantQuerier{responses: []*pb.InstantResponse{{
-				Data: []*pb.Sample{{Metric: tt.metric}},
+			querier := &fakeInstantQuerier{responses: []*testInstantResponse{{
+				Data: []*testSample{{Metric: tt.metric}},
 			}}}
-			generator := &MetricsGenerator{monitorService: querier}
+			generator := &MetricsGenerator{promQuerier: querier}
 
 			info, err := generator.queryDeviceAdditional(context.Background(), "", tt.provider, "device-1")
 			if err != nil {
@@ -691,7 +735,7 @@ func TestGenerateDeviceMetricsExportsOnlyPresentFiniteOptionalTelemetry(t *testi
 	tests := []struct {
 		name        string
 		deviceID    string
-		response    *pb.InstantResponse
+		response    *testInstantResponse
 		wantTracked bool
 		wantValue   float64
 	}{
@@ -705,7 +749,7 @@ func TestGenerateDeviceMetricsExportsOnlyPresentFiniteOptionalTelemetry(t *testi
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			responses := map[string]*pb.InstantResponse{}
+			responses := map[string]*testInstantResponse{}
 			if tt.response != nil {
 				responses[`avg(mlu_temperature{uuid="`+tt.deviceID+`"})`] = tt.response
 				responses[`avg(mlu_memory_temperature{uuid="`+tt.deviceID+`",memory_die=""})`] = tt.response
@@ -748,14 +792,14 @@ func TestGenerateDeviceMetricsAppliesFanCapabilitiesAndSentinels(t *testing.T) {
 				Id: deviceID, Devmem: 65536, Devcore: 100, Count: 1,
 				Type: "Ascend910B", NodeName: "node-ascend-fan", Provider: biz.AscendGPUDevice,
 			},
-			map[string]*pb.InstantResponse{},
+			map[string]*testInstantResponse{},
 		)
 		t.Cleanup(func() { deleteTrackedTestCells(generator) })
 
 		if err := generator.GenerateDeviceMetrics(context.Background()); err != nil {
 			t.Fatalf("GenerateDeviceMetrics() error = %v", err)
 		}
-		queries := generator.monitorService.(*fakeInstantQuerier).queries
+		queries := generator.promQuerier.(*fakeInstantQuerier).queries
 		for _, query := range queries {
 			if strings.Contains(query, "npu_chip_link_speed") {
 				t.Fatalf("Ascend fan capability emitted link-speed query: %s", query)
@@ -783,7 +827,7 @@ func TestGenerateDeviceMetricsAppliesFanCapabilitiesAndSentinels(t *testing.T) {
 					Id: tt.deviceID, Devmem: 32768, Devcore: 100, Count: 1,
 					Type: "MLU370", NodeName: "node-mlu-fan", Provider: biz.CambriconGPUDevice,
 				},
-				map[string]*pb.InstantResponse{query: instantValue(tt.value)},
+				map[string]*testInstantResponse{query: instantValue(tt.value)},
 			)
 			t.Cleanup(func() { deleteTrackedTestCells(generator) })
 
@@ -856,7 +900,7 @@ func TestGenerateDeviceMetricsOmitsUnsupportedOptionalTelemetry(t *testing.T) {
 			Id: deviceID, Devmem: 16384, Devcore: 100, Count: 1,
 			Type: "DCU", NodeName: "node-dcu", Provider: biz.HygonGPUDevice,
 		},
-		map[string]*pb.InstantResponse{
+		map[string]*testInstantResponse{
 			`avg(dcu_temp{device_id="DCU-optional-support"})`:        instantValue(0),
 			`avg(dcu_power_usage{device_id="DCU-optional-support"})`: instantValue(0),
 		},
@@ -933,19 +977,19 @@ func TestCommitCyclePrunesPhysicalMemorySeriesWhenTelemetryDisappears(t *testing
 	assertGaugeLabelsPresent(t, HamiVMemoryScaling, labels, false)
 }
 
-func newDeviceMetricsTestGenerator(device *biz.DeviceInfo, responses map[string]*pb.InstantResponse) *MetricsGenerator {
+func newDeviceMetricsTestGenerator(device *biz.DeviceInfo, responses map[string]*testInstantResponse) *MetricsGenerator {
 	return &MetricsGenerator{
 		nodeUsecase: biz.NewNodeUsecase(
 			&fakeNodeRepo{devices: []*biz.DeviceInfo{device}},
 			log.NewStdLogger(io.Discard),
 		),
-		monitorService: &fakeInstantQuerier{responsesByQuery: responses},
-		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+		promQuerier: &fakeInstantQuerier{responsesByQuery: responses},
+		log:         log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
 }
 
-func instantValue(value float32) *pb.InstantResponse {
-	return &pb.InstantResponse{Data: []*pb.Sample{{Value: value}}}
+func instantValue(value float32) *testInstantResponse {
+	return &testInstantResponse{Data: []*testSample{{Value: value}}}
 }
 
 func assertTrackedGaugeValue(
@@ -1043,13 +1087,13 @@ func TestMetaxMultiDeviceUtilizationUsesEachDeviceAllocation(t *testing.T) {
 	}
 
 	containerDevices := make(biz.ContainerDevices, 0, len(devices))
-	memoryResponse := &pb.InstantResponse{}
-	responses := []*pb.InstantResponse{memoryResponse}
+	memoryResponse := &testInstantResponse{}
+	responses := []*testInstantResponse{memoryResponse}
 	for _, device := range devices {
 		containerDevices = append(containerDevices, biz.ContainerDevice{
 			UUID: device.uuid, Type: metax.MetaxGPUDevice, Usedmem: 1024, Usedcores: device.allocated,
 		})
-		memoryResponse.Data = append(memoryResponse.Data, &pb.Sample{
+		memoryResponse.Data = append(memoryResponse.Data, &testSample{
 			Metric: map[string]string{"uuid": device.uuid, "modelName": deviceType, "Hostname": nodeName},
 			Value:  128,
 		})
@@ -1061,8 +1105,8 @@ func TestMetaxMultiDeviceUtilizationUsesEachDeviceAllocation(t *testing.T) {
 		ContainerDevices: containerDevices,
 	}}
 	generator := &MetricsGenerator{
-		monitorService: &fakeInstantQuerier{responses: responses},
-		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+		promQuerier: &fakeInstantQuerier{responses: responses},
+		log:         log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
 	t.Cleanup(func() { deleteTrackedTestCells(generator) })
 
@@ -1113,15 +1157,15 @@ func TestMetaxMetricsPairOnlyMetaxAllocations(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// One sample more than MetaX allocations, which another vendor's allocation must not fill.
-			memoryResponse := &pb.InstantResponse{}
+			memoryResponse := &testInstantResponse{}
 			for _, uuid := range telemetryUUIDs[:len(tt.want)+1] {
-				memoryResponse.Data = append(memoryResponse.Data, &pb.Sample{
+				memoryResponse.Data = append(memoryResponse.Data, &testSample{
 					Metric: map[string]string{"uuid": uuid, "modelName": deviceType, "Hostname": nodeName},
 					Value:  128,
 				})
 			}
 			generator := &MetricsGenerator{
-				monitorService: &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+				promQuerier: &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
 					if strings.HasPrefix(req.GetQuery(), "mx_memory_used") {
 						return memoryResponse, nil
 					}
@@ -1170,8 +1214,8 @@ func TestNvidiaContainerCoreMetrics(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeInstantQuerier{responses: []*pb.InstantResponse{{Data: []*pb.Sample{{Value: tt.raw}}}}}
-			generator := &MetricsGenerator{monitorService: fake}
+			fake := &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: tt.raw}}}}}
+			generator := &MetricsGenerator{promQuerier: fake}
 
 			used, util, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", tt.allocated, nil)
 			if err != nil {
@@ -1202,8 +1246,8 @@ func TestNvidiaContainerCoreMetricsRejectsNonFiniteValues(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeInstantQuerier{responses: []*pb.InstantResponse{{Data: []*pb.Sample{{Value: tt.raw}}}}}
-			generator := &MetricsGenerator{monitorService: fake}
+			fake := &fakeInstantQuerier{responses: []*testInstantResponse{{Data: []*testSample{{Value: tt.raw}}}}}
+			generator := &MetricsGenerator{promQuerier: fake}
 
 			_, _, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", 50, nil)
 			if !errors.Is(err, errNoMetricData) {
@@ -1215,7 +1259,7 @@ func TestNvidiaContainerCoreMetricsRejectsNonFiniteValues(t *testing.T) {
 
 func TestContainerCoreMetricsRejectsZeroAllocation(t *testing.T) {
 	fake := &fakeInstantQuerier{}
-	generator := &MetricsGenerator{monitorService: fake}
+	generator := &MetricsGenerator{promQuerier: fake}
 
 	_, _, err := generator.containerCoreMetrics(context.Background(), biz.NvidiaGPUDevice, "research", "train", "worker", "pod-uid", "GPU-1", "node-1", "", "", 0, nil)
 	if !errors.Is(err, errInvalidCoreCapacity) {
@@ -1252,11 +1296,11 @@ func TestContainerCoreMetricsKeepsLegacyProviderConversions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeInstantQuerier{responses: []*pb.InstantResponse{
-				{Data: []*pb.Sample{{Value: tt.taskValue}}},
-				{Data: []*pb.Sample{{Value: float32(tt.cardValue)}}},
+			fake := &fakeInstantQuerier{responses: []*testInstantResponse{
+				{Data: []*testSample{{Value: tt.taskValue}}},
+				{Data: []*testSample{{Value: float32(tt.cardValue)}}},
 			}}
-			generator := &MetricsGenerator{monitorService: fake}
+			generator := &MetricsGenerator{promQuerier: fake}
 			var observations resourceview.DeviceObservations
 			if tt.seedObs {
 				seedTestObservation(generator, time.Now(), biz.MetaxGPUDevice, "node-1", tt.deviceID, nil, nil, &tt.cardValue)
@@ -1284,8 +1328,8 @@ func TestContainerCoreMetricsKeepsLegacyProviderConversions(t *testing.T) {
 func TestMetaxNativeContainerCoreMetricsUsesCardSaturationFallback(t *testing.T) {
 	t.Run("queries legacy card utilization when unobserved", func(t *testing.T) {
 		generator := &MetricsGenerator{
-			monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{
-				{Data: []*pb.Sample{{Metric: map[string]string{"uuid": "MX-0", "modelName": "C500", "Hostname": "metax-node"}, Value: 128}}},
+			promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{
+				{Data: []*testSample{{Metric: map[string]string{"uuid": "MX-0", "modelName": "C500", "Hostname": "metax-node"}, Value: 128}}},
 				instantValue(10),
 				instantValue(98),
 			}},
@@ -1305,11 +1349,11 @@ func TestMetaxNativeContainerCoreMetricsUsesCardSaturationFallback(t *testing.T)
 	})
 
 	t.Run("prefers existing observation without re-querying mx_gpu_usage", func(t *testing.T) {
-		querier := &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+		querier := &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
 			q := req.GetQuery()
 			switch {
 			case strings.HasPrefix(q, "mx_memory_used"):
-				return &pb.InstantResponse{Data: []*pb.Sample{{Metric: map[string]string{"uuid": "MX-0", "modelName": "C500", "Hostname": "metax-node"}, Value: 128}}}, nil
+				return &testInstantResponse{Data: []*testSample{{Metric: map[string]string{"uuid": "MX-0", "modelName": "C500", "Hostname": "metax-node"}, Value: 128}}}, nil
 			case strings.Contains(q, `exported_pod="metax-pod"`):
 				return instantValue(20), nil
 			default:
@@ -1318,8 +1362,8 @@ func TestMetaxNativeContainerCoreMetricsUsesCardSaturationFallback(t *testing.T)
 			}
 		}}
 		generator := &MetricsGenerator{
-			monitorService: querier,
-			log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+			promQuerier: querier,
+			log:         log.NewHelper(log.NewStdLogger(io.Discard)),
 		}
 		t.Cleanup(func() { deleteTrackedTestCells(generator) })
 		cardUtil := float64(98)
@@ -1355,10 +1399,10 @@ func TestGenerateContainerMetricsPreservesMissingAndIdleUsage(t *testing.T) {
 
 	tests := []struct {
 		name         string
-		response     *pb.InstantResponse
+		response     *testInstantResponse
 		wantUsageSet bool
 	}{
-		{name: "empty vectors omit usage", response: &pb.InstantResponse{}, wantUsageSet: false},
+		{name: "empty vectors omit usage", response: &testInstantResponse{}, wantUsageSet: false},
 		{name: "real zero exports idle usage", response: instantValue(0), wantUsageSet: true},
 	}
 
@@ -1372,8 +1416,8 @@ func TestGenerateContainerMetricsPreservesMissingAndIdleUsage(t *testing.T) {
 					Name: container, PodName: podName, PodUID: podUID, Namespace: namespace,
 					ContainerDevices: biz.ContainerDevices{{UUID: deviceID, Type: biz.NvidiaGPUDevice, Usedmem: 1024, Usedcores: 50}},
 				}}}, log.NewStdLogger(io.Discard)),
-				monitorService: &fakeInstantQuerier{responses: []*pb.InstantResponse{tt.response, tt.response}},
-				log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+				promQuerier: &fakeInstantQuerier{responses: []*testInstantResponse{tt.response, tt.response}},
+				log:         log.NewHelper(log.NewStdLogger(io.Discard)),
 			}
 			t.Cleanup(func() { deleteTrackedTestCells(generator) })
 
@@ -1423,8 +1467,8 @@ func TestAscendContainerAllocationOmitsUnknownCoreAndUnsupportedUsage(t *testing
 					Name: container, PodName: podName, PodUID: podUID, Namespace: namespace,
 					ContainerDevices: biz.ContainerDevices{{UUID: aliasID, Type: "Ascend910B4", Usedmem: 8192, Usedcores: tt.core, CoreAllocationUnknown: !tt.coreKnown}},
 				}}}, log.NewStdLogger(io.Discard)),
-				monitorService: &fakeInstantQuerier{},
-				log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+				promQuerier: &fakeInstantQuerier{},
+				log:         log.NewHelper(log.NewStdLogger(io.Discard)),
 			}
 			t.Cleanup(func() { deleteTrackedTestCells(generator) })
 
@@ -1440,7 +1484,7 @@ func TestAscendContainerAllocationOmitsUnknownCoreAndUnsupportedUsage(t *testing
 			for _, gauge := range []*prometheus.GaugeVec{HamiContainerCoreUsed, HamiContainerCoreUtil, HamiContainerMemoryUsed, HamiContainerMemoryUtil} {
 				assertGaugeTracked(t, generator, gauge, usageLabels, false)
 			}
-			if querier := generator.monitorService.(*fakeInstantQuerier); len(querier.queries) != 0 {
+			if querier := generator.promQuerier.(*fakeInstantQuerier); len(querier.queries) != 0 {
 				t.Fatalf("unsupported Ascend workload telemetry made %d queries, want 0", len(querier.queries))
 			}
 		})
@@ -1464,8 +1508,8 @@ func TestNonAscendContainerAllocationIsKnown(t *testing.T) {
 			Name: container, PodName: podName, PodUID: podUID, Namespace: namespace,
 			ContainerDevices: biz.ContainerDevices{{UUID: deviceID, Type: biz.NvidiaGPUDevice, Usedmem: 8192, Usedcores: 0}},
 		}}}, log.NewStdLogger(io.Discard)),
-		monitorService: &fakeInstantQuerier{},
-		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+		promQuerier: &fakeInstantQuerier{},
+		log:         log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
 	t.Cleanup(func() { deleteTrackedTestCells(generator) })
 
@@ -1491,8 +1535,8 @@ func TestGenerateContainerMetricsKeepsNumberedDevicesApart(t *testing.T) {
 			Name: container, PodName: podName, PodUID: podUID, Namespace: namespace,
 			ContainerDevices: biz.ContainerDevices{{UUID: "n-cambricon-mlu-10", Vendor: biz.CambriconGPUDevice, Usedcores: 100, Usedmem: 81920}},
 		}}}, log.NewStdLogger(io.Discard)),
-		monitorService: &fakeInstantQuerier{},
-		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+		promQuerier: &fakeInstantQuerier{},
+		log:         log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
 	t.Cleanup(func() { deleteTrackedTestCells(generator) })
 
@@ -1509,7 +1553,7 @@ func TestGenerateContainerMetricsKeepsNumberedDevicesApart(t *testing.T) {
 
 func TestSGPUTaskQueriesResolvePhysicalUUID(t *testing.T) {
 	queries := &fakeInstantQuerier{}
-	g := &MetricsGenerator{monitorService: queries}
+	g := &MetricsGenerator{promQuerier: queries}
 	ctx := context.Background()
 	if _, err := g.taskCoreUsed(ctx, metax.MetaxSGPUDevice, "ns", "pod", "worker", "pod-uid", "GPU-B", "node"); !errors.Is(err, errNoMetricData) {
 		t.Errorf("core usage: got %v, want unavailable", err)
@@ -1518,7 +1562,7 @@ func TestSGPUTaskQueriesResolvePhysicalUUID(t *testing.T) {
 		t.Errorf("memory usage: got %v, want unavailable", err)
 	}
 	for i, metric := range []string{"mx_sgpu_usage", "mx_sgpu_used_memory"} {
-		want := fmt.Sprintf(`avg(%s{Hostname="node", exported_namespace="ns", exported_pod="pod", exported_container="worker"} and on(Hostname, deviceId) mx_gpu_state{Hostname="node", uuid="GPU-B"})`, metric)
+		want := fmt.Sprintf(`avg((%s{Hostname="node",exported_namespace="ns",exported_pod="pod",exported_container="worker"}) and on (Hostname, deviceId) (mx_gpu_state{Hostname="node",uuid="GPU-B"}))`, metric)
 		if queries.queries[i] != want {
 			t.Errorf("query = %s, want %s", queries.queries[i], want)
 		}
@@ -1670,10 +1714,6 @@ func TestSumMigInstanceMemoryAndDeviceSupplementalObservations(t *testing.T) {
 				PowerWatts:         powerQty,
 			},
 		},
-		monitorService: &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
-			t.Fatalf("MIG fallback must not route through float32 MonitorService: %s", req.GetQuery())
-			return nil, nil
-		}},
 		now: func() time.Time { return now },
 		log: log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
@@ -1726,7 +1766,7 @@ func TestLegacyVendorMetricsSurviveSecondRefreshWithSupplementalSensorsAndHCUKey
 	}
 	gen := &MetricsGenerator{
 		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{mluDev, hcuDev}}, log.NewStdLogger(io.Discard)),
-		monitorService: &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+		promQuerier: &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
 			q := req.GetQuery()
 			switch {
 			case strings.Contains(q, "mlu_memory_used"):
@@ -1744,7 +1784,7 @@ func TestLegacyVendorMetricsSurviveSecondRefreshWithSupplementalSensorsAndHCUKey
 			case strings.Contains(q, "hcu_power_usage"):
 				return instantValue(160), nil
 			default:
-				return &pb.InstantResponse{}, nil
+				return &testInstantResponse{}, nil
 			}
 		}},
 		now: func() time.Time { return now },
@@ -1817,7 +1857,7 @@ func TestAscendSensorQueriesAndContainerMetricsScopeByNode(t *testing.T) {
 	gen := &MetricsGenerator{
 		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{npuA, npuB}}, log.NewStdLogger(io.Discard)),
 		podUsecase:  biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{ctrA, ctrUnbound}}, log.NewStdLogger(io.Discard)),
-		monitorService: &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+		promQuerier: &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
 			seen = append(seen, req.GetQuery())
 			return instantValue(50), nil
 		}},

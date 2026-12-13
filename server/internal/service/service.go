@@ -7,7 +7,6 @@ var ProviderSet = wire.NewSet(
 	NewNodeService,
 	NewCardService,
 	NewContainerService,
-	NewMonitorService,
 	NewSchedulingService,
 	NewWorkloadService,
 	NewDeviceConfigService,

@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"strconv"
 	"strings"
+	"time"
 	"vgpu/internal/data/prom"
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/provider/util"
@@ -53,18 +54,29 @@ type DeviceMeta struct {
 }
 
 func (h *Hygon) GetDevicesFromPrometheus(node *corev1.Node) map[string]*util.DeviceInfo {
-	deviceMap := make(map[string]*util.DeviceInfo)
-	queryString := fmt.Sprintf("dcu_temp{node=\"%s\"}", node.Name)
+	return h.getDevicesFromPrometheusContext(context.Background(), node)
+}
 
-	vs, err := h.prom.Query(context.Background(), queryString)
+func (h *Hygon) getDevicesFromPrometheusContext(ctx context.Context, node *corev1.Node) map[string]*util.DeviceInfo {
+	deviceMap := make(map[string]*util.DeviceInfo)
+	if h.prom == nil || ctx.Err() != nil {
+		return deviceMap
+	}
+	expr := prom.Series("dcu_temp", prom.Eq("node", node.Name))
+
+	res, err := h.prom.Instant(ctx, expr, time.Now())
 	if err != nil {
-		h.log.Warnf("Failed to query %s: %v", queryString, err)
+		h.log.Warnf("Failed to query dcu_temp for node %s: %v", node.Name, err)
+		return deviceMap
+	}
+	if res.Incomplete() {
+		h.log.Warnf("Incomplete dcu_temp response for node %s", node.Name)
 		return deviceMap
 	}
 
-	vector, ok := vs.(model.Vector)
+	vector, ok := res.Value.(model.Vector)
 	if !ok {
-		h.log.Warnf("Unexpected result type: %v", vs)
+		h.log.Warnf("Unexpected result type: %v", res.Value)
 		return deviceMap
 	}
 
@@ -81,6 +93,10 @@ func (h *Hygon) GetDevicesFromPrometheus(node *corev1.Node) map[string]*util.Dev
 }
 
 func (h *Hygon) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
+	return h.FetchDevicesContext(context.Background(), node)
+}
+
+func (h *Hygon) FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*util.DeviceInfo, error) {
 	devEncoded, ok := node.Annotations[RegisterAnnos]
 	if !ok {
 		return []*util.DeviceInfo{}, errors.New("annos not found " + RegisterAnnos)
@@ -106,7 +122,7 @@ func (h *Hygon) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 	devDecoded := util.EncodeNodeDevices(nodedevices, h.log)
 	h.log.Infow("event", "nodes device information", "node", node.Name, "nodedevices", devDecoded)
 	nonSlotIDs := nonSlotDCUDeviceIDs(node, !hcuSelected)
-	devDetail := h.GetDevicesFromPrometheus(node)
+	devDetail := h.getDevicesFromPrometheusContext(ctx, node)
 	for _, nodedevice := range nodedevices {
 		// The registration format carries hami-core, but vDCU is Hygon's own
 		// sharing and HAMi's scheduler never reads the mode.
@@ -121,6 +137,11 @@ func (h *Hygon) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 		}
 
 		devDetailID := idParts[1]
+		if len(idParts) == 2 && idParts[0] == "DCU" {
+			if minor, err := strconv.Atoi(devDetailID); err == nil && minor >= 0 {
+				nodedevice.AliasId = fmt.Sprintf("%s-dcu-%d", node.Name, minor)
+			}
+		}
 		devInfo, exists := devDetail[devDetailID]
 		if !exists {
 			h.log.Warnf("Device ID %s not found in devDetail", devDetailID)

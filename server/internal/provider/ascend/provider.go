@@ -47,15 +47,24 @@ type DeviceMeta struct {
 }
 
 func (a *Ascend) GetDevicesFromPrometheus(node *corev1.Node) map[string]*util.DeviceInfo {
+	return a.getDevicesFromPrometheusContext(context.Background(), node)
+}
+
+func (a *Ascend) getDevicesFromPrometheusContext(ctx context.Context, node *corev1.Node) map[string]*util.DeviceInfo {
 	device := make(map[string]*util.DeviceInfo)
-	queryString := fmt.Sprintf("npu_chip_info_health_status{node=\"%s\"}", node.Name)
-	vs, err := a.prom.Query(context.Background(), queryString)
+	if a.prom == nil || ctx.Err() != nil {
+		return device
+	}
+	expr := prom.Series("npu_chip_info_health_status", prom.Eq("node", node.Name))
+	res, err := a.prom.Instant(ctx, expr, time.Now())
 	if err != nil {
-		a.log.Warnf("query %s failed", queryString)
+		a.log.Warnf("query npu_chip_info_health_status for node %s failed: %v", node.Name, err)
+	} else if res.Incomplete() {
+		a.log.Warnf("query npu_chip_info_health_status for node %s returned incomplete response", node.Name)
 	} else {
-		ds, ok := vs.(model.Vector)
+		ds, ok := res.Value.(model.Vector)
 		if !ok {
-			a.log.Warnf("vectorValue: %v, failed", vs)
+			a.log.Warnf("vectorValue: %v, failed", res.Value)
 		} else {
 			for _, d := range ds {
 				vdieID := string(d.Metric["vdie_id"])
@@ -79,6 +88,10 @@ func (a *Ascend) GetDevicesFromPrometheus(node *corev1.Node) map[string]*util.De
 }
 
 func (a *Ascend) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
+	return a.FetchDevicesContext(context.Background(), node)
+}
+
+func (a *Ascend) FetchDevicesContext(ctx context.Context, node *corev1.Node) ([]*util.DeviceInfo, error) {
 	nodeDevices, err := decodeRegisteredDevices(node, a.catalog.Snapshot())
 	if err != nil {
 		return nil, err
@@ -87,7 +100,7 @@ func (a *Ascend) FetchDevices(node *corev1.Node) ([]*util.DeviceInfo, error) {
 		return []*util.DeviceInfo{}, nil
 	}
 
-	telemetryDevices := a.GetDevicesFromPrometheus(node)
+	telemetryDevices := a.getDevicesFromPrometheusContext(ctx, node)
 	for i, matched := range reconcileRegisteredDevices(nodeDevices, telemetryDevices) {
 		if !matched {
 			log.Infof("Ascend device %s (index %d) not found in Prometheus telemetry", nodeDevices[i].AliasId, nodeDevices[i].Index)

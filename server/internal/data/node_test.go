@@ -2,14 +2,21 @@ package data
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"vgpu/internal/biz"
+	"vgpu/internal/data/prom"
+	"vgpu/internal/provider/metax"
+	"vgpu/internal/provider/mlu"
 	"vgpu/internal/provider/util"
 
 	"github.com/go-kratos/kratos/v2/log"
@@ -352,5 +359,187 @@ func TestNodeRepoStopsWorkerOnShutdownAndRefreshesOnTicker(t *testing.T) {
 	case <-workerDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("updateLocalNodes worker did not exit after ctx canceled")
+	}
+}
+
+func TestNodeRepoMetaxPartialMemoryPreservesSiblingsAndRejectsStaleMode(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		stateJSON   = `[{"metric":{"uuid":"GPU-X","deviceId":"0","modelName":"C500","driver_version":"2.0"},"value":[1,"1"]},{"metric":{"uuid":"GPU-Y","deviceId":"1","modelName":"C500","driver_version":"2.0"},"value":[1,"1"]}]`
+		partialUUID = "GPU-Y"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		st := stateJSON
+		pUUID := partialUUID
+		mu.Unlock()
+		if strings.HasPrefix(q, "mx_gpu_state") {
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":%s}}`, st)
+			return
+		}
+		if pUUID != "" && strings.Contains(q, fmt.Sprintf(`uuid="%s"`, pUUID)) {
+			_, _ = fmt.Fprint(w, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[]}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"67108864"]}]}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := prom.NewClient(srv.URL, time.Second, prom.HTTPConfig{}, log.NewStdLogger(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	nativeNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "mx-node", UID: "uid-mx"},
+		Status: corev1.NodeStatus{Capacity: corev1.ResourceList{
+			corev1.ResourceName(metax.MeteaxDevice): resource.MustParse("2"),
+		}},
+	}
+	if err := indexer.Add(nativeNode); err != nil {
+		t.Fatal(err)
+	}
+	repo := &nodeRepo{
+		data:       &Data{promCl: client},
+		nodes:      map[k8stypes.UID]*biz.Node{},
+		nodeLister: listerscorev1.NewNodeLister(indexer),
+		log:        log.NewHelper(log.NewStdLogger(io.Discard)),
+		providers:  []nodeProvider{{Provider: metax.NewMetax(client, log.NewHelper(log.NewStdLogger(io.Discard)), ""), selector: labels.Everything()}},
+	}
+
+	// Cold start: X succeeds, Y has partial memory -> keep X, omit Y (no false 0, X not lost).
+	repo.refreshLocalNodes(nil)
+	devs, _ := repo.ListAllDevices(context.Background())
+	if len(devs) != 1 || devs[0].Id != "GPU-X" || devs[0].Devmem != 65536 {
+		t.Fatalf("cold start devices = %+v, want only GPU-X (65536 MiB)", devs)
+	}
+
+	// Warm both X and Y cleanly.
+	mu.Lock()
+	partialUUID = ""
+	mu.Unlock()
+	repo.refreshLocalNodes(nil)
+	devs, _ = repo.ListAllDevices(context.Background())
+	if len(devs) != 2 {
+		t.Fatalf("warm devices = %d, want 2", len(devs))
+	}
+
+	// Hot refresh: X becomes unhealthy while Y memory is partial -> X health updates, Y carries forward 65536 MiB.
+	mu.Lock()
+	stateJSON = `[{"metric":{"uuid":"GPU-X","deviceId":"0","modelName":"C500","driver_version":"2.0"},"value":[1,"0"]},{"metric":{"uuid":"GPU-Y","deviceId":"1","modelName":"C500","driver_version":"2.0"},"value":[1,"1"]}]`
+	partialUUID = "GPU-Y"
+	mu.Unlock()
+	repo.refreshLocalNodes(nil)
+	byID := map[string]*biz.DeviceInfo{}
+	for _, d := range repo.nodes["uid-mx"].Devices {
+		byID[d.Id] = d
+	}
+	if byID["GPU-X"] == nil || byID["GPU-X"].Health {
+		t.Fatalf("GPU-X after health change = %+v, want Health=false", byID["GPU-X"])
+	}
+	if byID["GPU-Y"] == nil || byID["GPU-Y"].Devmem != 65536 {
+		t.Fatalf("GPU-Y after partial memory = %+v, want retained Devmem=65536", byID["GPU-Y"])
+	}
+
+	// Card swap: Y replaced by Z whose memory is partial -> Y is gone, X kept, Z omitted (not 0).
+	mu.Lock()
+	stateJSON = `[{"metric":{"uuid":"GPU-X","deviceId":"0","modelName":"C500","driver_version":"2.0"},"value":[1,"1"]},{"metric":{"uuid":"GPU-Z","deviceId":"1","modelName":"C500","driver_version":"2.0"},"value":[1,"1"]}]`
+	partialUUID = "GPU-Z"
+	mu.Unlock()
+	repo.refreshLocalNodes(nil)
+	devs, _ = repo.ListAllDevices(context.Background())
+	if len(devs) != 1 || devs[0].Id != "GPU-X" {
+		t.Fatalf("after swap X,Z (Z partial) devices = %+v, want only GPU-X", devs)
+	}
+
+	// Switching from sGPU to native while mx_gpu_state fails must not replay sGPU 10-share cards.
+	sgpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "mx-node",
+			UID:         "uid-mx",
+			Annotations: map[string]string{metax.MetaxSDeviceAnno: `[{"uuid":"OLD-S","model":"C500","totalDevCount":10,"totalCompute":100,"totalVRam":65536,"healthy":true}]`},
+		},
+	}
+	if err := indexer.Update(sgpuNode); err != nil {
+		t.Fatal(err)
+	}
+	repo.refreshLocalNodes(nil)
+	if len(repo.nodes["uid-mx"].Devices) != 1 || repo.nodes["uid-mx"].Devices[0].Id != "OLD-S" {
+		t.Fatalf("sGPU baseline devices = %+v, want OLD-S", repo.nodes["uid-mx"].Devices)
+	}
+	if err := indexer.Update(nativeNode); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close() // force mx_gpu_state ErrTelemetryUnavailable
+	repo.refreshLocalNodes(nil)
+	if len(repo.nodes["uid-mx"].Devices) != 0 {
+		t.Fatalf("sGPU->native failure replayed stale sGPU cards: %+v", repo.nodes["uid-mx"].Devices)
+	}
+}
+
+func TestNodeRepoMLUDropsStaleDevicesOnScaleDown(t *testing.T) {
+	var partial atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if partial.Load() {
+			_, _ = fmt.Fprint(w, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[]}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+			`{"metric":{"mlu":"0","uuid":"MLU-0","model":"MLU370","driver":"5.10"},"value":[1,"1"]},`+
+			`{"metric":{"mlu":"1","uuid":"MLU-1","model":"MLU370","driver":"5.10"},"value":[1,"1"]}`+
+			`]}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := prom.NewClient(srv.URL, time.Second, prom.HTTPConfig{}, log.NewStdLogger(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeMLUNode := func(cards int64) *corev1.Node {
+		capList := corev1.ResourceList{}
+		if cards > 0 {
+			capList["cambricon.com/mlu.smlu.vcore"] = *resource.NewQuantity(cards*100, resource.DecimalSI)
+			capList["cambricon.com/mlu.smlu.vmemory"] = *resource.NewQuantity(cards*64, resource.DecimalSI)
+		}
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "mlu-node", UID: "uid-mlu"},
+			Status:     corev1.NodeStatus{Capacity: capList},
+		}
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	if err := indexer.Add(makeMLUNode(2)); err != nil {
+		t.Fatal(err)
+	}
+	repo := &nodeRepo{
+		data:       &Data{promCl: client},
+		nodes:      map[k8stypes.UID]*biz.Node{},
+		nodeLister: listerscorev1.NewNodeLister(indexer),
+		log:        log.NewHelper(log.NewStdLogger(io.Discard)),
+		providers:  []nodeProvider{{Provider: mlu.NewCambricon(client, log.NewHelper(log.NewStdLogger(io.Discard)), ""), selector: labels.Everything()}},
+	}
+
+	// Warm 2 MLU cards.
+	repo.refreshLocalNodes(nil)
+	if got := len(repo.nodes["uid-mlu"].Devices); got != 2 {
+		t.Fatalf("warm MLU devices = %d, want 2", got)
+	}
+
+	// Transient partial response with unchanged 2-card capacity preserves both cards.
+	partial.Store(true)
+	repo.refreshLocalNodes(nil)
+	if got := len(repo.nodes["uid-mlu"].Devices); got != 2 {
+		t.Fatalf("unchanged capacity partial refresh MLU devices = %d, want 2", got)
+	}
+
+	// Scale down 2 -> 1 card while partial response continues: must drop stale 2-card list.
+	if err := indexer.Update(makeMLUNode(1)); err != nil {
+		t.Fatal(err)
+	}
+	repo.refreshLocalNodes(nil)
+	if got := len(repo.nodes["uid-mlu"].Devices); got != 0 {
+		t.Fatalf("scaled-down MLU devices during partial refresh = %d, want 0", got)
 	}
 }

@@ -110,7 +110,7 @@ func TestAscendModelEvidenceAppliesToAllPhysicalMetrics(t *testing.T) {
 	at := time.Now()
 	dialect := NewTelemetryDialect()
 	device := resourceview.Device{Identity: resourceview.DeviceIdentity{Provider: AscendDevice, Node: "worker", NodeUID: "live-uid", DeviceID: "chip-0"}}
-	targets := map[provider.TelemetryTarget]provider.TelemetryTargetEvidence{{Cluster: "foreign", Job: "npu", Instance: "worker:8080"}: {TargetLabels: map[string]string{"node": "worker"}}}
+	targets := map[provider.TelemetryTarget]provider.TelemetryTargetEvidence{{Job: "npu", Instance: "worker:8080"}: {TargetLabels: map[string]string{"node": "worker"}}}
 	for _, tc := range []struct {
 		registered, observed string
 		conflict             bool

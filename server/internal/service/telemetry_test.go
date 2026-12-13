@@ -11,6 +11,7 @@ import (
 
 	obsv1 "vgpu/api/observability/v1"
 	"vgpu/internal/biz"
+	"vgpu/internal/data/prom"
 	"vgpu/internal/telemetry"
 )
 
@@ -31,9 +32,13 @@ type telemetryTestQuerier struct {
 	queries []string
 }
 
-func (q *telemetryTestQuerier) QueryRange(_ context.Context, query string, _ promv1.Range) (model.Value, error) {
-	q.queries = append(q.queries, query)
-	return model.Matrix{}, nil
+func (q *telemetryTestQuerier) Range(_ context.Context, expr prom.Expr, _ promv1.Range) (prom.Result, error) {
+	rendered, err := expr.Render(prom.Scope{})
+	if err != nil {
+		return prom.Result{}, err
+	}
+	q.queries = append(q.queries, rendered)
+	return prom.Result{Value: model.Matrix{}}, nil
 }
 
 func TestTelemetryServiceGetTrendsEnforcesContainerExpectedAllocation(t *testing.T) {
@@ -77,7 +82,7 @@ func TestTelemetryServiceGetTrendsEnforcesContainerExpectedAllocation(t *testing
 		t.Fatalf("live shared container queries = %d, want 2", len(querier.queries))
 	}
 	for _, query := range querier.queries {
-		if !strings.Contains(query, ") == 1)") || !strings.Contains(query, ") == 2)") {
+		if !strings.Contains(query, ") == (1))") || !strings.Contains(query, ") == (2))") {
 			t.Fatalf("shared device container should enforce unique device count 1 and vGPU sum 2: %s", query)
 		}
 	}
@@ -95,7 +100,7 @@ func TestTelemetryServiceGetTrendsEnforcesContainerExpectedAllocation(t *testing
 	}); err != nil {
 		t.Fatalf("GetTrends(historical container) error = %v", err)
 	}
-	if len(querier.queries) != 2 || !strings.Contains(querier.queries[0], "== count(") {
+	if len(querier.queries) != 2 || !strings.Contains(querier.queries[0], "== (count(") {
 		t.Fatalf("historical fallback queries = %v, want count == count guard", querier.queries)
 	}
 }

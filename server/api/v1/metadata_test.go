@@ -31,7 +31,6 @@ func TestPublicOperationSummaries(t *testing.T) {
 		File_api_v1_card_proto,
 		File_api_v1_container_proto,
 		File_api_v1_device_config_proto,
-		File_api_v1_monitor_proto,
 		File_api_v1_node_proto,
 		File_api_v1_scheduling_proto,
 		File_api_v1_workload_proto,

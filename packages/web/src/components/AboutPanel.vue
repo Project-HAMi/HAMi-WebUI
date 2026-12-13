@@ -52,6 +52,14 @@
       <p v-if="state.refreshError" class="about-note is-warning" role="status">
         {{ t('common.refreshFailedShowingPreviousResult') }}
       </p>
+      <p
+        v-if="about && scopeNotice && !reportOpen"
+        class="about-note"
+        :class="scopeNotice.tone === 'warning' ? 'is-warning' : 'is-info'"
+        role="status"
+      >
+        {{ t(scopeNotice.key) }}
+      </p>
       <details v-if="about && versionNotice && !reportOpen" class="env-alert">
         <summary>
           <ErrorCircleIcon aria-hidden="true" /><span>{{ versionNotice }}</span
@@ -228,6 +236,7 @@ import ReportIssueForm from './ReportIssueForm.vue';
 import useAbout from '@/hooks/useAbout';
 import {
   describeMetricsBackend,
+  describePrometheusScope,
   describeWebUIBuild,
   displayVersion,
   docsURL,
@@ -294,6 +303,7 @@ const kubeletTitle = computed(() =>
   ).join('\n') || t('about.noNodes'),
 );
 const reachable = computed(() => about.value?.prometheus?.reachable === true);
+const scopeNotice = computed(() => describePrometheusScope(about.value?.prometheus));
 const metricsBackend = computed(() => describeMetricsBackend(about.value?.prometheus));
 const metricsBackendLabel = computed(() =>
   metricsBackend.value.labelKey ? t(metricsBackend.value.labelKey) : metricsBackend.value.label,
@@ -440,6 +450,9 @@ const componentLists = computed(() => {
     const known = Array.isArray(inventory?.[key]) && inventory[key + 'Checked'] !== false;
     const rows = known ? inventory[key] : key === 'plugins' ? fallback : [];
     let emptyMessage = known ? 'noMatch' : 'unavailable';
+    if (!known && key === 'exporters' && inventory?.exportersSkippedReason === 'shared_endpoint') {
+      emptyMessage = 'skippedShared';
+    }
     // For exporter discovery the server withholds exporter keys if any scrape has unknown ownership.
     if (known && key === 'exporters' && !rows.length && Array.isArray(inventory.checkedKeys)) {
       const checked = inventory.checkedKeys.some(id => exporterKeys.has(id));
@@ -728,6 +741,12 @@ const versionNotice = computed(() => {
   padding: 8px 12px;
   border-radius: 6px;
   background: #fff7eb;
+}
+.about-note.is-info {
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #f0f6ff;
+  color: #3a526c;
 }
 .about-links {
   display: flex;

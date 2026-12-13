@@ -279,7 +279,7 @@ export default {
     searchKeyword: 'Search keyword',
   },
   about: {
-    sources: { vendor: 'Filter by vendor', scrollPrev: 'Scroll vendor tabs left', scrollNext: 'Scroll vendor tabs right', all: 'All vendors', plugins: 'Device plugins', exporters: 'Metric exporters', ready: '{ready}/{pods} pods ready', up: '{ready}/{pods} targets up', unidentifiedTargets: 'Could not identify the exporters for these targets', noMatch: 'No matching components', unavailable: 'Component inventory unavailable', connection: 'Connection', collapse: 'Show less', more: 'Show {count} more', ascend: 'Ascend', metax: 'MetaX', hygon: 'Hygon', mlu: 'Cambricon' },
+    sources: { vendor: 'Filter by vendor', scrollPrev: 'Scroll vendor tabs left', scrollNext: 'Scroll vendor tabs right', all: 'All vendors', plugins: 'Device plugins', exporters: 'Metric exporters', ready: '{ready}/{pods} pods ready', up: '{ready}/{pods} targets up', unidentifiedTargets: 'Could not identify the exporters for these targets', skippedShared: 'Target discovery skipped for shared endpoint', noMatch: 'No matching components', unavailable: 'Component inventory unavailable', connection: 'Connection', collapse: 'Show less', more: 'Show {count} more', ascend: 'Ascend', metax: 'MetaX', hygon: 'Hygon', mlu: 'Cambricon' },
     topology: {
       viewReason: 'View details',
       hideReason: 'Hide details',
@@ -307,6 +307,11 @@ export default {
     refreshed: 'WebUI metrics refreshed {age}',
     notRefreshed: 'No WebUI metrics found',
     refreshFailed: 'Could not read when WebUI metrics were refreshed',
+    scopeNotice: {
+      mismatch: 'Cluster label filter matched no scrape targets. Check externalLabelMatchers or collector external_labels.',
+      metricsWithoutUp: 'Cluster metrics were received, but no matching up series was found. Check whether remote-write retains up.',
+      indeterminate: 'Could not confirm whether the cluster label filter matches active targets (permissions, timeout, or partial response).',
+    },
     component: { scheduler: 'HAMi scheduler', devicePlugin: 'HAMi device plugin' },
     ready: 'Found {pods} Pod, {ready} ready | Found {pods} Pods, {ready} ready',
     podCountsHint: 'Counts describe the Pods found; expected replicas have not been checked.',

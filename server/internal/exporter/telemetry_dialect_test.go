@@ -24,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	viewv1 "vgpu/api/observability/v1"
-	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 	"vgpu/internal/data/prom"
 	"vgpu/internal/provider"
@@ -79,8 +78,10 @@ func (syntheticAcmeTelemetryDialect) BatchKey(device resourceview.Device) (strin
 	return device.Identity.DeviceID, true
 }
 
-func (syntheticAcmeTelemetryDialect) QuerySpec(escapedKeys []string) ([]string, string) {
-	return []string{"acme_gpu_util", "acme_mem_used", "acme_mem_total"}, fmt.Sprintf("acme_id=~%q", strings.Join(escapedKeys, "|"))
+func (syntheticAcmeTelemetryDialect) QuerySpec(escapedKeys []string) ([]string, []prom.Matcher) {
+	return []string{"acme_gpu_util", "acme_mem_used", "acme_mem_total"}, []prom.Matcher{
+		prom.Re("acme_id", strings.Join(escapedKeys, "|")),
+	}
 }
 
 func (syntheticAcmeTelemetryDialect) SampleKey(labels map[string]string) string {
@@ -164,7 +165,7 @@ func TestSyntheticTelemetryDialectRequiresZeroCoreChanges(t *testing.T) {
 		}
 		return rows, nil
 	}
-	if err := g.refreshResourceSnapshot(context.Background(), query); err != nil {
+	if err := g.refreshResourceSnapshot(context.Background(), wrapRawQuery(prom.Scope{}, query), prom.Scope{}); err != nil {
 		t.Fatal(err)
 	}
 	obs := g.DeviceObservations()[id]
@@ -280,21 +281,6 @@ func TestSingleTelemetryFlowFeedsBothLegacyAndSchema2Metrics(t *testing.T) {
 			States:               map[string]*viewv1.FieldState{"kind": {State: resourceview.Known}, "model": {State: resourceview.Known}},
 		}},
 	}
-	forbiddenSubstrings := []string{
-		"DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_FB_FREE", "DCGM_FI_DEV_GPU_UTIL",
-		"DCGM_FI_DEV_GPU_TEMP", "DCGM_FI_DEV_MEMORY_TEMP", "DCGM_FI_DEV_POWER_USAGE",
-		"DCGM_FI_DEV_BOARD_POWER_WATTS", "DCGM_FI_DEV_FAN_SPEED", "DCGM_FI_DEV_XID_ERROR",
-		"npu_chip_info_hbm_", "npu_chip_info_utilization",
-		"hcu_usedmemory_bytes", "dcu_usedmemory_bytes", "mx_memory_", "mx_gpu_usage",
-	}
-	monitor := &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
-		for _, bad := range forbiddenSubstrings {
-			if strings.Contains(req.GetQuery(), bad) {
-				t.Fatalf("legacy monitorService issued banned duplicate physical query: %s", req.GetQuery())
-			}
-		}
-		return &pb.InstantResponse{}, nil
-	}}
 	g := &MetricsGenerator{
 		promClient:     promClient,
 		resourceSource: &sequenceFacts{available: []resourceview.Snapshot{facts}},
@@ -302,12 +288,11 @@ func TestSingleTelemetryFlowFeedsBothLegacyAndSchema2Metrics(t *testing.T) {
 			Id: deviceID, AliasId: deviceID, Devmem: 81920, Devcore: 100, Count: 10,
 			Type: deviceType, NodeName: nodeName, NodeUid: nodeUID, Provider: biz.NvidiaGPUDevice,
 		}}}, log.NewStdLogger(io.Discard)),
-		podUsecase:     biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
-		monitorService: monitor,
-		interval:       30 * time.Second,
-		timeout:        5 * time.Second,
-		now:            func() time.Time { return at },
-		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+		podUsecase: biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
+		interval:   30 * time.Second,
+		timeout:    5 * time.Second,
+		now:        func() time.Time { return at },
+		log:        log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
 	resetRefreshSelfMetrics(t)
 	t.Cleanup(func() { deleteTrackedTestCells(g) })
@@ -400,15 +385,15 @@ func TestLegacyPhysicalFallbackScopedToUnobservedNativeMetaxAndNumericDCU(t *tes
 		{Id: "DCU-board-1", AliasId: "DCU-board-1", Devmem: 32768, Devcore: 100, Count: 4, Type: "DCU", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.HygonGPUDevice},
 		{Id: "910C-module-0", AliasId: "910C-module-0", Devmem: 65536, Devcore: 100, Count: 1, Type: "Ascend910C", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.AscendGPUDevice},
 	}
-	querier := &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
+	querier := &fakeInstantQuerier{query: func(_ context.Context, req *testQueryRequest) (*testInstantResponse, error) {
 		q := req.GetQuery()
 		if strings.Contains(q, `device_id=""`) {
 			t.Fatalf("unexpected blank DCU device_id query: %s", q)
 		}
 		switch q {
-		case `avg(mx_memory_used{uuid="mx-native-0", type="vram"})`:
+		case `avg(mx_memory_used{uuid="mx-native-0",type="vram"})`:
 			return instantValue(2048 * bytesPerKiB), nil
-		case `avg(mx_memory_total{uuid="mx-native-0", type="vram"})`:
+		case `avg(mx_memory_total{uuid="mx-native-0",type="vram"})`:
 			return instantValue(65536 * bytesPerKiB), nil
 		case `avg(mx_gpu_usage{uuid="mx-native-0"})`:
 			return instantValue(40), nil
@@ -432,12 +417,12 @@ func TestLegacyPhysicalFallbackScopedToUnobservedNativeMetaxAndNumericDCU(t *tes
 				}
 			}
 		}
-		return &pb.InstantResponse{}, nil
+		return &testInstantResponse{}, nil
 	}}
 	g := &MetricsGenerator{
-		nodeUsecase:    biz.NewNodeUsecase(&fakeNodeRepo{devices: devices}, log.NewStdLogger(io.Discard)),
-		monitorService: querier,
-		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+		nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: devices}, log.NewStdLogger(io.Discard)),
+		promQuerier: querier,
+		log:         log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
 	t.Cleanup(func() { deleteTrackedTestCells(g) })
 
@@ -483,12 +468,24 @@ func TestRunOnceIsolatesSnapshotTimeoutAndDegradesSelfMetric(t *testing.T) {
 		deviceType = "A100"
 	)
 	release := make(chan struct{})
+	tempQuery := `avg(mlu_temperature{uuid="MLU-timeout-isolation"})`
 	promServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-release:
+		_ = r.ParseForm()
+		q := r.FormValue("query")
+		if strings.Contains(q, "DCGM_FI_") {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			http.Error(w, "timed out", http.StatusRequestTimeout)
+			return
 		}
-		http.Error(w, "timed out", http.StatusRequestTimeout)
+		w.Header().Set("Content-Type", "application/json")
+		if q == tempQuery {
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[700,"57"]}]}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
 	}))
 	defer func() {
 		close(release)
@@ -510,16 +507,6 @@ func TestRunOnceIsolatesSnapshotTimeoutAndDegradesSelfMetric(t *testing.T) {
 			States:   map[string]*viewv1.FieldState{"kind": {State: resourceview.Known}},
 		}},
 	}
-	tempQuery := `avg(mlu_temperature{uuid="MLU-timeout-isolation"})`
-	querier := &fakeInstantQuerier{query: func(ctx context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("expected fresh GenerateMetrics context, got %w", err)
-		}
-		if req.GetQuery() == tempQuery {
-			return instantValue(57), nil
-		}
-		return &pb.InstantResponse{}, nil
-	}}
 	now := time.Unix(700, 0)
 	g := &MetricsGenerator{
 		promClient:     promClient,
@@ -534,12 +521,11 @@ func TestRunOnceIsolatesSnapshotTimeoutAndDegradesSelfMetric(t *testing.T) {
 				Type: "MLU370", NodeName: nodeName, NodeUid: nodeUID, Provider: biz.CambriconGPUDevice,
 			},
 		}}, log.NewStdLogger(io.Discard)),
-		podUsecase:     biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
-		monitorService: querier,
-		interval:       time.Second,
-		timeout:        40 * time.Millisecond,
-		now:            func() time.Time { return now },
-		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+		podUsecase: biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
+		interval:   time.Second,
+		timeout:    40 * time.Millisecond,
+		now:        func() time.Time { return now },
+		log:        log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
 	t.Cleanup(func() { deleteTrackedTestCells(g) })
 
@@ -670,12 +656,6 @@ func TestDCGMModernCollectorAndEdgeCasesEndToEnd(t *testing.T) {
 			},
 		},
 	}
-	monitor := &fakeInstantQuerier{query: func(_ context.Context, req *pb.QueryInstantRequest) (*pb.InstantResponse, error) {
-		if strings.Contains(req.GetQuery(), "DCGM_FI_") {
-			t.Fatalf("monitorService unexpectedly queried DCGM metric: %s", req.GetQuery())
-		}
-		return &pb.InstantResponse{}, nil
-	}}
 	g := &MetricsGenerator{
 		promClient:     promClient,
 		resourceSource: &sequenceFacts{available: []resourceview.Snapshot{facts}},
@@ -683,12 +663,11 @@ func TestDCGMModernCollectorAndEdgeCasesEndToEnd(t *testing.T) {
 			{Id: gpuModern, AliasId: gpuModern, Devmem: 81920, Devcore: 100, Count: 8, Type: deviceType, NodeName: nodeName, NodeUid: nodeUID, Provider: biz.NvidiaGPUDevice},
 			{Id: gpuNoPower, AliasId: gpuNoPower, Devmem: 81920, Devcore: 100, Count: 8, Type: deviceType, NodeName: nodeName, NodeUid: nodeUID, Provider: biz.NvidiaGPUDevice},
 		}}, log.NewStdLogger(io.Discard)),
-		podUsecase:     biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
-		monitorService: monitor,
-		interval:       30 * time.Second,
-		timeout:        5 * time.Second,
-		now:            func() time.Time { return at },
-		log:            log.NewHelper(log.NewStdLogger(io.Discard)),
+		podUsecase: biz.NewPodUseCase(&fakePodRepo{}, log.NewStdLogger(io.Discard)),
+		interval:   30 * time.Second,
+		timeout:    5 * time.Second,
+		now:        func() time.Time { return at },
+		log:        log.NewHelper(log.NewStdLogger(io.Discard)),
 	}
 	resetRefreshSelfMetrics(t)
 	t.Cleanup(func() { deleteTrackedTestCells(g) })

@@ -7,7 +7,6 @@ require (
 	github.com/google/wire v0.6.0
 	github.com/gookit/goutil v0.6.15
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.20.0
-	github.com/jinzhu/copier v0.4.0
 	github.com/prometheus/client_golang v1.19.1
 	github.com/prometheus/common v0.55.0
 	go.uber.org/automaxprocs v1.5.3

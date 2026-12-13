@@ -12,7 +12,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	pb "vgpu/api/v1"
 	"vgpu/internal/biz"
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/provider/hygon"
@@ -25,8 +24,8 @@ func TestHCUPhysicalTelemetryUsesExporterNamesAndByteUnits(t *testing.T) {
 		Id: "serial-01", AliasId: "HCU-serial-01", Type: "HCU-K100_AI",
 		Provider: biz.HygonHCUDevice, NodeName: "hcu-node", Devmem: 65536, Devcore: 100, Count: 4,
 	}
-	generator := newDeviceMetricsTestGenerator(device, map[string]*pb.InstantResponse{
-		`hcu_power_usage{device_id="serial-01"}`:      {Data: []*pb.Sample{{Metric: map[string]string{"minor_number": "3"}, Value: 150}}},
+	generator := newDeviceMetricsTestGenerator(device, map[string]*testInstantResponse{
+		`hcu_power_usage{device_id="serial-01"}`:      {Data: []*testSample{{Metric: map[string]string{"minor_number": "3"}, Value: 150}}},
 		`avg(hcu_temp{device_id="serial-01"})`:        instantValue(48),
 		`avg(hcu_temp_mem{device_id="serial-01"})`:    instantValue(51),
 		`avg(hcu_power_usage{device_id="serial-01"})`: instantValue(150),
@@ -87,16 +86,16 @@ func TestHCUContainerTelemetryJoinsRegisteredSerialAndKeepsMissingUsageAbsent(t 
 			}
 			allocation := allocated["HCU"][0][0]
 			device := registered[0]
-			responses := map[string]*pb.InstantResponse{}
-			const workload = `device_id="serial-01", node="hcu-node", hcu_pod_namespace="research", hcu_pod_name="train"`
-			computeQuery := fmt.Sprintf(`avg(avg_over_time(vhcu_utilizationrate{%[1]s, container="worker"}[1m]))`+
-				` or avg(avg_over_time(vhcu_utilizationrate{%[1]s, exported_container="worker"}[1m]))`+
-				` or avg(avg_over_time(hcu_utilizationrate{%[1]s, container="worker"}[1m]))`+
-				` or avg(avg_over_time(hcu_utilizationrate{%[1]s, exported_container="worker"}[1m]))`, workload)
-			memoryQuery := fmt.Sprintf(`avg(vhcu_usedmemory_bytes{%[1]s, container="worker"})`+
-				` or avg(vhcu_usedmemory_bytes{%[1]s, exported_container="worker"})`+
-				` or avg(hcu_usedmemory_bytes{%[1]s, container="worker"})`+
-				` or avg(hcu_usedmemory_bytes{%[1]s, exported_container="worker"})`, workload)
+			responses := map[string]*testInstantResponse{}
+			const workload = `device_id="serial-01",node="hcu-node",hcu_pod_namespace="research",hcu_pod_name="train"`
+			computeQuery := fmt.Sprintf(`(avg(avg_over_time(vhcu_utilizationrate{%[1]s,container="worker"}[1m])))`+
+				` or (avg(avg_over_time(vhcu_utilizationrate{%[1]s,exported_container="worker"}[1m])))`+
+				` or (avg(avg_over_time(hcu_utilizationrate{%[1]s,container="worker"}[1m])))`+
+				` or (avg(avg_over_time(hcu_utilizationrate{%[1]s,exported_container="worker"}[1m])))`, workload)
+			memoryQuery := fmt.Sprintf(`(avg(vhcu_usedmemory_bytes{%[1]s,container="worker"}))`+
+				` or (avg(vhcu_usedmemory_bytes{%[1]s,exported_container="worker"}))`+
+				` or (avg(hcu_usedmemory_bytes{%[1]s,container="worker"}))`+
+				` or (avg(hcu_usedmemory_bytes{%[1]s,exported_container="worker"}))`, workload)
 			if tt.present {
 				responses[computeQuery] = instantValue(tt.busy)
 				responses[memoryQuery] = instantValue(tt.used)
@@ -110,8 +109,8 @@ func TestHCUContainerTelemetryJoinsRegisteredSerialAndKeepsMissingUsageAbsent(t 
 					Name: "worker", PodName: pod.Name, PodUID: string(pod.UID), Namespace: pod.Namespace,
 					ContainerDevices: biz.ContainerDevices{{UUID: allocation.UUID, Type: allocation.Type, Usedmem: allocation.Usedmem, Usedcores: allocation.Usedcores}},
 				}}}, logger),
-				monitorService: querier,
-				log:            log.NewHelper(logger),
+				promQuerier: querier,
+				log:         log.NewHelper(logger),
 			}
 			t.Cleanup(func() { deleteTrackedTestCells(generator) })
 			if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
@@ -185,8 +184,8 @@ func TestHCUConfiguredDCUPrefixJoinsPhysicalObservationAndContainerAllocation(t 
 	}
 
 	// Physical observation lookup joins via canonical AliasId (HCU-serial-01).
-	generator := newDeviceMetricsTestGenerator(bizDev, map[string]*pb.InstantResponse{
-		`hcu_power_usage{device_id="serial-01"}`:      {Data: []*pb.Sample{{Metric: map[string]string{"minor_number": "3"}, Value: 150}}},
+	generator := newDeviceMetricsTestGenerator(bizDev, map[string]*testInstantResponse{
+		`hcu_power_usage{device_id="serial-01"}`:      {Data: []*testSample{{Metric: map[string]string{"minor_number": "3"}, Value: 150}}},
 		`avg(hcu_temp{device_id="serial-01"})`:        instantValue(48),
 		`avg(hcu_temp_mem{device_id="serial-01"})`:    instantValue(51),
 		`avg(hcu_power_usage{device_id="serial-01"})`: instantValue(150),
@@ -214,8 +213,8 @@ func TestHCUConfiguredDCUPrefixJoinsPhysicalObservationAndContainerAllocation(t 
 				NodeName: node.Name, NodeUID: string(node.UID),
 				ContainerDevices: biz.ContainerDevices{{UUID: allocUUID, Type: "HCU", Vendor: biz.HygonHCUDevice, Usedmem: 8192, Usedcores: 25}},
 			}}}, logger),
-			monitorService: &fakeInstantQuerier{responsesByQuery: map[string]*pb.InstantResponse{}},
-			log:            log.NewHelper(logger),
+			promQuerier: &fakeInstantQuerier{responsesByQuery: map[string]*testInstantResponse{}},
+			log:         log.NewHelper(logger),
 		}
 		t.Cleanup(func() { deleteTrackedTestCells(ctrGen) })
 		if err := ctrGen.GenerateContainerMetrics(context.Background()); err != nil {

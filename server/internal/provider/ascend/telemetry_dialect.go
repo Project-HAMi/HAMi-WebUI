@@ -1,10 +1,10 @@
 package ascend
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
+	"vgpu/internal/data/prom"
 	"vgpu/internal/provider"
 	"vgpu/internal/resourceview"
 )
@@ -38,7 +38,7 @@ func (inventoryDialect) BatchKey(device resourceview.Device) (string, bool) {
 	return device.Identity.Node, true
 }
 
-func (inventoryDialect) QuerySpec(escapedKeys []string) ([]string, string) {
+func (inventoryDialect) QuerySpec(escapedKeys []string) ([]string, []prom.Matcher) {
 	families := []string{
 		ascendUtilization,
 		"npu_chip_info_hbm_used_memory",
@@ -46,8 +46,12 @@ func (inventoryDialect) QuerySpec(escapedKeys []string) ([]string, string) {
 		"npu_chip_info_used_memory",
 		"npu_chip_info_total_memory",
 	}
-	filter := fmt.Sprintf("node=~%q,v_dev_id=\"\",is_virtual!=\"true\"", strings.Join(escapedKeys, "|"))
-	return families, filter
+	matchers := []prom.Matcher{
+		prom.Re("node", strings.Join(escapedKeys, "|")),
+		prom.Eq("v_dev_id", ""),
+		prom.Neq("is_virtual", "true"),
+	}
+	return families, matchers
 }
 
 func (inventoryDialect) SampleKey(labels map[string]string) string {
