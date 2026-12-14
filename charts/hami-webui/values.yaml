@@ -41,7 +41,7 @@ image:
   # allow '+'); other appVersions are used unchanged.
   tag: "v2.0.0"
   # When set, digest takes precedence over tag and renders repository@digest.
-  digest: "sha256:0b08b43c4a47691e128c0bd2493d1c6f621d1c2ddcf0aa0e93f1b1946f0ddccb"
+  digest: "sha256:8faf0684c097e58dbf92b35e778b96df32f283e11d7307370e08b5c7fea7c0a9"
 
 # Image pull secrets used by the WebUI Pod.
 imagePullSecrets: []

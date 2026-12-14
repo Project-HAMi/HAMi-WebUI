@@ -119,7 +119,7 @@ The command removes all the Kubernetes components associated with the chart and 
 | hamiServiceMonitor.interval | string | `"15s"`                                                                            |  |
 | hamiServiceMonitor.relabelings | list | `[]`                                                                               |  |
 | hamiServiceMonitor.svcNamespace | string | `"kube-system"`                                                                    | Namespace where the HAMi monitor Service is installed. |
-| image.digest | string | `"sha256:0b08b43c4a47691e128c0bd2493d1c6f621d1c2ddcf0aa0e93f1b1946f0ddccb"` | Immutable manifest digest; takes precedence over `image.tag` when set. |
+| image.digest | string | `"sha256:8faf0684c097e58dbf92b35e778b96df32f283e11d7307370e08b5c7fea7c0a9"` | Immutable manifest digest; takes precedence over `image.tag` when set. |
 | image.pullPolicy | string | `"IfNotPresent"` | Pull policy for the application image. |
 | image.repository | string | `"projecthami/hami-webui"` | Unified HAMi-WebUI image repository. |
 | image.tag | string | `"v2.0.0"` | Used only when `image.digest` is empty; stable releases pin both fields to the same image. |
