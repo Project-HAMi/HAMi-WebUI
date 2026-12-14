@@ -1,63 +1,109 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)"
-    srcset="brand/svg/hami-webui-horizontal-dark.svg">
-  <img src="brand/svg/hami-webui-horizontal-light.svg"
-    alt="HAMi WebUI" width="320">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-banner-dark.png">
+    <img src="docs/images/hero-banner-light.png" alt="HAMi WebUI 2.0 — Kubernetes 異種アクセラレータ向け可観測性 UI" width="100%">
+  </picture>
+</p>
 
-[English](README.md) | [简体中文](README_ZH.md) | 日本語
+<p align="center">
+  <a href="https://github.com/Project-HAMi/HAMi">HAMi</a> 向け Kubernetes 異種アクセラレータ可観測性 UI。デバイス分割とワークロードトポロジを可視化し、スケジューリング課題を素早く特定します。
+</p>
 
-[HAMi](https://github.com/Project-HAMi/HAMi) が管理する異種アクセラレータ向けの、オープンソースかつシングルクラスタ対応の可観測性 UI
+<p align="center">
+  <a href="https://github.com/Project-HAMi/HAMi-WebUI/releases/latest"><img src="https://img.shields.io/github/v/release/Project-HAMi/HAMi-WebUI?style=flat-square" alt="Latest Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Project-HAMi/HAMi-WebUI?style=flat-square" alt="License"></a>
+  <a href="https://www.cncf.io/projects/hami/"><img src="https://img.shields.io/badge/CNCF-Incubating-0086FF?style=flat-square&logo=cncf&logoColor=white" alt="CNCF Incubating"></a>
+</p>
 
-[![License](https://img.shields.io/github/license/Project-HAMi/HAMi-WebUI)](LICENSE)
+<p align="center">
+  <a href="README.md">English</a> | <a href="README_ZH.md">简体中文</a> | <strong>日本語</strong>
+</p>
 
-HAMi-WebUI は、Kubernetes ノード上のアクセラレータのインベントリ、割り当て状態、および利用可能なベンダーテレメトリを可視化します。主な機能は次のとおりです。
+## クイックスタート
 
-- **クラスタ概要：** 検出されたアクセラレータの容量、割り当て、取得可能な使用率指標を確認します。
-- **ノードインベントリ：** アクセラレータノード、デバイス、およびリソース状態を確認します。
-- **アクセラレータ可視性：** デバイスごとの割り当てとベンダーテレメトリを確認します。
-- **ワークロード可視性：** コントローラ単位の既定グルーピングとコンテナ詳細、デバイス/ノードのトポロジー遷移、スケジュール待ち診断、および利用可能なコンテナ監視データを確認します。
+このリポジトリ URL を AI エージェントに渡せば、Helm Chart とドキュメントから導入と設定を進められます。
 
-現在の連携対象は、NVIDIA GPU、HAMi のデバイス設定に記載された Huawei Ascend NPU、Hygon DCU/HCU、Cambricon MLU、および MetaX GPU/sGPU です（HAMi v2.11.1 で互換性を検証済み）。
+<details>
+<summary><strong>手動インストール（Helm）</strong></summary>
 
-## プロバイダ対応マトリクス
+```bash
+helm repo add hami-webui https://project-hami.github.io/HAMi-WebUI && helm repo update
 
-| プロバイダ / モード | インベントリ | 予約・割り当て | 物理テレメトリ | コンテナテレメトリ | 履歴トレンド |
-| --- | --- | --- | --- | --- | --- |
-| NVIDIA (`hami-core`) | 対応（ノード登録） | メモリ、コンピュート枠、スロット | 対応（DCGM、PodMapper 整カード系列対応） | 2 視点コンピュート（枠使用率 + ボード SM 活動）、メモリ（`vGPUmonitor`） | デバイス、ノード、クラスタ、コンテナ |
-| NVIDIA (`mig`) | 対応（ノード登録 + `migProfiles`） | HAMi スケジュール予約レイアウト、メモリ | 対応（DCGM、MIG インスタンスメモリ集計対応） | インスタンス SM 活動、メモリ（実行時 `MIG-...` UUID） | デバイス/ノード/クラスタのメモリ・使用率、コンテナのインスタンス活動・メモリ |
-| Huawei Ascend | 対応（`device-config` + ノード登録） | 整カード、テンプレート（`aiCore` 有理数演算）、HAMi-core、ENPU モードとクォータ（ENPU 実行時 `:9395/metrics` および `mem-swap` 詳細は今後のリリース予定） | 対応（`npu-exporter`） | WebUI 未対応 | デバイス、ノード、クラスタ |
-| Hygon HCU / DCU | 対応（ノード登録、`resourcePrefix` および旧 `dcu` 対応） | メモリ、コンピュート、スロット | 対応（`hcu-exporter` / `dcu-exporter`） | HCU 仮想デバイス稼働率・メモリ（`vhcu_*`/`hcu_*`）、DCU 未対応 | デバイス、ノード、クラスタ、HCU コンテナ |
-| Cambricon MLU（動的 SMLU） | 対応（純 K8s の対になった `smlu.vcore`/`vmemory` 容量。`cambricon.com/mlu` のみの整カードノードは対象外） | メモリ、コンピュート、スロット | 対応（`mlu-exporter`） | WebUI 未対応 | デバイス、ノード、クラスタ |
-| MetaX sGPU | 対応（`metax-tech.com/node-gpu-devices`） | メモリ、コンピュート、スロット | 対応（`mxExporter`、単一 die C500/MXC500 `die_id="0"` のみ） | 仮想デバイス稼働率・メモリ（`mx_sgpu_*`） | デバイス、ノード、クラスタ、コンテナ |
-| MetaX ネイティブ GPU | 対応（`metax-tech.com/gpu` 容量） | 整カード数 | 対応（`mxExporter`、単一 die C500/MXC500 `die_id="0"` のみ） | 非対応 | デバイス、ノード、クラスタ |
+helm install my-hami-webui hami-webui/hami-webui --version '2.x' --namespace kube-system \
+  --set externalPrometheus.enabled=true \
+  --set-string externalPrometheus.address="http://<prometheus-svc>.<namespace>.svc.cluster.local:9090" \
+  --set-string serviceMonitor.additionalLabels.release="<prometheus-release>" \
+  --set-string hamiServiceMonitor.additionalLabels.release="<prometheus-release>"
 
-プロバイダ詳細：[NVIDIA](docs/providers/nvidia.md)、[Huawei Ascend](docs/providers/ascend.md)、[Hygon DCU/HCU](docs/providers/hygon.md)。
+kubectl port-forward service/my-hami-webui 3000:http --namespace=kube-system
+```
 
-## スコープとセキュリティ境界
+同梱 DCGM Exporter はデフォルト無効です。ServiceMonitor ラベル設定を含む有効化手順は[同梱 DCGM Exporter の有効化](docs/installation/helm/index.md#enable-bundled-dcgm-exporter-optional)を参照してください。バージョン固定やアップグレードは[インストールガイド](docs/installation/helm/index.md)と [Chart 1.3 からのアップグレード](docs/installation/helm/index.md#upgrade-from-chart-13-to-20)を参照してください。
 
-HAMi-WebUI は読み取り専用です。リソースのスケジューリング、ワークロードの作成や変更、ノードの変更、組み込み認証やユーザー RBAC、マルチクラスタ集約は行いません。クラスタごとに 1 インスタンスをデプロイし、信頼されたネットワーク内だけで利用する場合を除き、認証付き Ingress またはプロキシで保護してください。
+</details>
 
-単一クラスタの HAMi-WebUI を複数クラスタのデータが混在する共有 Prometheus または VictoriaMetrics に接続する場合は、Helm の `externalPrometheus.externalLabelMatchers`（および必要に応じて Secret 参照の `headers`）を設定してすべてのテレメトリおよびトレンド PromQL を対象クラスタに限定してください。唯一の例外は About 画面のスコープ診断であり、設定した範囲内で該当メトリクスが見つからない場合に限り、同一テナント資格情報でキャッシュ付きの未スコープ `count(up)` を 1 回確認します。上流ターゲットが存在すればラベルフィルタの確認を促し（`scope_mismatch`）、そうでなければスコープを確定できない旨（`indeterminate`）を表示します。HA レプリカの重複排除は監視クエリ層（Thanos、VictoriaMetrics、Mimir）の責務です。詳細は[インストールガイド](docs/installation/helm/index.md)を参照してください。
+## クラスタ概要
 
-## はじめに
+容量、割り当て率、ベンダー実測使用率、カード健全性をひと目で確認できます。
 
-- [インストールガイド](docs/installation/helm/index.md)
-- [URL プレフィックスとプラットフォームへの埋め込み](docs/installation/embedding.md)
+<img src="https://github.com/user-attachments/assets/e937a423-0abd-4861-bf60-4df06f48a38f" alt="クラスタ概要と GPU 使用分布" width="100%">
 
-## コントリビューション
+## デバイス分割と占有状況
 
-HAMi-WebUI への貢献に興味がある方は：
+HAMi-core ソフト分割、NVIDIA MIG スライス、Ascend vNPU / ENPU を統一表示します。
 
-- まず[コントリビューションガイド](CONTRIBUTING.md)をお読みください。
-- [開発者ガイド](docs/contribute/developer-guide.md)に従ってローカル環境をセットアップしてください。
-- [ブランドアセットと利用ガイド](brand/README.md)でロゴファイルと使用方法を確認してください。
-- [Good first issue](https://github.com/Project-HAMi/HAMi-WebUI/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22) を確認してみてください。
+<img src="docs/images/02-split-occupancy-en.png" alt="HAMi-core と MIG のデバイス分割と占有状況" width="100%">
 
-## コミュニティ
+## ワークロードと 3 列トポロジ
 
-HAMi-WebUI は HAMi コミュニティの共通チャンネルを利用しています。最新のコミュニティミーティング、Discord、Slack、およびメーリングリストについては、[HAMi のコミュニティ案内](https://github.com/Project-HAMi/HAMi/blob/master/README_ja.md#コミュニティ) を参照してください。
+コントローラと AI フレームワーク別に集約し、**ワークロード → Pod → アクセラレータ**へドリルダウンできます。
 
-## ライセンス
+<img src="docs/images/topology-spotlight-en.png" alt="Workloads 2.0 3 列トポロジ" width="100%">
 
-HAMi-WebUI は [Apache-2.0](LICENSE) ライセンスの下で配布されています。詳細については [LICENSE](LICENSE) をご覧ください。
+<img src="https://github.com/user-attachments/assets/f6157659-7c16-49bf-af92-c8e23d5ce341" alt="Workloads 2.0 リストと 3 列トポロジの操作デモ" width="100%">
+
+## スケジューリング診断
+
+Pending Pod に対するスケジューラのフィードバックをステージ別に整理し、背景ノイズを折りたたみます（[詳細](docs/operations/scheduling-diagnostics.md)）。
+
+<img src="https://github.com/user-attachments/assets/fdc92ddb-d274-411e-9bc5-c4157230af8a" alt="スケジューリング診断ドロワーの操作デモ" width="100%">
+
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-01-fragmentation-en.png"><img src="docs/images/05-diag-01-fragmentation-en.png" alt="マルチ GPU 断片化とノイズ折りたたみ" width="100%"></a><br><strong>断片化とノイズ折りたたみ</strong></td>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-02-gpulink-en.png"><img src="docs/images/05-diag-02-gpulink-en.png" alt="GPULinkNotFit 相互接続制約" width="100%"></a><br><strong><code>GPULinkNotFit</code> 接続制約</strong></td>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-03-nodelock-en.png"><img src="docs/images/05-diag-03-nodelock-en.png" alt="ノード排他ロック競合" width="100%"></a><br><strong>ノード排他ロック競合</strong></td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-04-k8s-prefilter-en.png"><img src="docs/images/05-diag-04-k8s-prefilter-en.png" alt="K8s 事前フィルタ（Taint / CPU）" width="100%"></a><br><strong>K8s 事前フィルタ（Taint / CPU）</strong></td>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-05-mig-alloc-en.png"><img src="docs/images/05-diag-05-mig-alloc-en.png" alt="動的 MIG パーティション失敗" width="100%"></a><br><strong>動的 MIG 割り当て失敗</strong></td>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-06-extender-en.png"><img src="docs/images/05-diag-06-extender-en.png" alt="HAMi Extender タイムアウト" width="100%"></a><br><strong>HAMi Extender タイムアウト</strong></td>
+  </tr>
+</table>
+
+## 環境情報
+
+依存バージョン、ネイティブ 5 社 + エコシステム 9 社の検出状況、ワンクリック匿名化レポートサマリーを提供します。
+
+<img src="docs/images/06-about-environment-en.png" alt="環境情報と検出ダイアログ" width="100%">
+
+## 対応プロバイダ
+
+**HAMi 2.10 / 2.11** 対応（`v2.10.0`、`v2.11.1` で検証済み）。インベントリ、予約、トレンドの詳細は[プロバイダ対応マトリクス](docs/providers/README.md)を参照してください。
+
+| プロバイダ | 分割とインベントリ | 物理テレメトリ | コンテナテレメトリ |
+| --- | --- | --- | --- |
+| **[NVIDIA](docs/providers/nvidia.md)** | HAMi-core, MIG | DCGM | vGPUmonitor, MIG |
+| **[Huawei Ascend](docs/providers/ascend.md)** | Whole card, vNPU, HAMi-core, ENPU | npu-exporter | — |
+| **[Hygon](docs/providers/hygon.md)** | HCU, DCU | hcu / dcu-exporter | HCU |
+| **Cambricon MLU** | Dynamic SMLU (whole-card MLU 未対応) | mlu-exporter | — |
+| **MetaX** | sGPU, ネイティブ全カード (単一 die C500) | mxExporter | sGPU |
+
+環境情報には AMD、Moore Threads、Iluvatar、Enflame、Kunlunxin、AWS Neuron、Biren、Vastai、Tecorigin の 9 社カタログも含まれ、クラスタ内で稼働しているコンポーネントの検出に利用されます。
+
+## ドキュメント、スコープ、コミュニティ
+
+- **スコープ:** 認証非内蔵の読み取り専用シングルクラスタ UI です。外部公開時は認証付き Ingress 等で保護し、共有 Prometheus は[絞り込み設定](docs/installation/helm/index.md#query-a-shared-multi-cluster-prometheus)を参照してください。
+- **ガイド:** [インストールとアップグレード](docs/installation/helm/index.md) / [URL プレフィックスと埋め込み](docs/installation/embedding.md) / [スケジューリング診断](docs/operations/scheduling-diagnostics.md)
+- **コミュニティ:** [HAMi コミュニティ](https://github.com/Project-HAMi/HAMi#community) / [コントリビュート](CONTRIBUTING.md) / [開発ガイド](docs/contribute/developer-guide.md) / [ブランド素材](brand/README.md) / [セキュリティ](SECURITY.md)
+- **ライセンス:** [Apache-2.0](LICENSE)
