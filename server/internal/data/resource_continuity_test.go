@@ -23,6 +23,9 @@ import (
 	pb "vgpu/api/observability/v1"
 	"vgpu/internal/conf"
 	"vgpu/internal/devicecatalog"
+	"vgpu/internal/provider/ascend"
+	"vgpu/internal/provider/hygon"
+	"vgpu/internal/provider/nvidia"
 	"vgpu/internal/resourceview"
 	"vgpu/internal/service"
 )
@@ -858,4 +861,324 @@ func TestOverviewRecoversPendingDependentFactReplayAfterNodeAdd(t *testing.T) {
 			}
 		})
 	}
+}
+
+func parseTestCatalog(t *testing.T, yamlText string) *devicecatalog.Snapshot {
+	t.Helper()
+	parsed, err := devicecatalog.Parse([]byte(yamlText))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &devicecatalog.Snapshot{}
+	snap.LoadParsed(parsed)
+	return snap
+}
+
+func TestFactInputRevisionMatchesSameNodeFactInputs(t *testing.T) {
+	cat := parseTestCatalog(t, `
+hygon:
+  resourcePrefix: dcu2
+`)
+	utcTime := time.Date(2026, 12, 14, 1, 2, 3, 456, time.UTC)
+	plusEight := time.FixedZone("CST", 8*3600)
+	base := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "node-1",
+			UID:               "uid-1",
+			ResourceVersion:   "10",
+			CreationTimestamp: metav1.NewTime(utcTime),
+			Labels:            map[string]string{"gpu": "on"},
+			Annotations: map[string]string{
+				nvidia.RegisterAnnos:                            "GPU-1,10,16384,100,A100,0,true:",
+				ascend.RegisterAnnotationPrefix + "Ascend910B3": "[]",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastHeartbeatTime: metav1.NewTime(utcTime)}},
+		},
+	}
+
+	assertConsistency := func(name string, a, b *corev1.Node, wantSame bool) {
+		t.Helper()
+		gotSame := sameNodeFactInputs(a, b, cat)
+		gotRevSame := factInputRevision(cat, a) == factInputRevision(cat, b)
+		if gotSame != wantSame || gotRevSame != wantSame {
+			t.Fatalf("%s: sameNodeFactInputs=%v factInputRevisionEqual=%v, want %v", name, gotSame, gotRevSame, wantSame)
+		}
+	}
+
+	assertConsistency("both-nil", nil, nil, true)
+	assertConsistency("nil-vs-node", nil, base, false)
+
+	// Heartbeats, handshakes, locks, timezone representation, and unrelated annotations do not change fact inputs.
+	heartbeat := base.DeepCopy()
+	heartbeat.ResourceVersion = "99"
+	heartbeat.CreationTimestamp = metav1.NewTime(utcTime.In(plusEight))
+	heartbeat.Status.Conditions[0].LastHeartbeatTime = metav1.NewTime(utcTime.Add(time.Minute))
+	heartbeat.Annotations[nvidia.HandshakeAnnos] = "Reported_2026.12.14 01:03:00"
+	heartbeat.Annotations[hygon.HandshakeAnnos] = "Reported_2026.12.14 01:03:00"
+	heartbeat.Annotations[ascend.HandshakeAnnotationPrefix+"Ascend910B3"] = "Reported_2026.12.14 01:03:00"
+	heartbeat.Annotations[nvidia.NodeLockNvidia] = "2026-12-14T01:03:00Z,ns,p"
+	heartbeat.Annotations["unrelated.example/status"] = "ok"
+	assertConsistency("heartbeat-and-volatile-annotations", base, heartbeat, true)
+
+	emptyLabelsNil := base.DeepCopy()
+	emptyLabelsNil.Labels = nil
+	emptyLabelsMap := base.DeepCopy()
+	emptyLabelsMap.Labels = map[string]string{}
+	assertConsistency("nil-vs-empty-labels", emptyLabelsNil, emptyLabelsMap, true)
+
+	// Absent vs empty string vs false vs true for Ascend capability annotations must all be distinct.
+	for _, key := range []string{ascend.NodeHamiCoreAnnotation, ascend.NodeENPUAnnotation} {
+		absent := base.DeepCopy()
+		empty := base.DeepCopy()
+		empty.Annotations[key] = ""
+		falseVal := base.DeepCopy()
+		falseVal.Annotations[key] = "false"
+		trueVal := base.DeepCopy()
+		trueVal.Annotations[key] = "true"
+		assertConsistency(key+"-absent-vs-empty", absent, empty, false)
+		assertConsistency(key+"-empty-vs-false", empty, falseVal, false)
+		assertConsistency(key+"-false-vs-true", falseVal, trueVal, false)
+	}
+
+	changedCases := []struct {
+		name   string
+		mutate func(*corev1.Node)
+	}{
+		{"uid", func(n *corev1.Node) { n.UID = "uid-2" }},
+		{"name", func(n *corev1.Node) { n.Name = "node-2" }},
+		{"creation-timestamp", func(n *corev1.Node) { n.CreationTimestamp = metav1.NewTime(utcTime.Add(time.Second)) }},
+		{"zero-creation-timestamp", func(n *corev1.Node) { n.CreationTimestamp = metav1.Time{} }},
+		{"label", func(n *corev1.Node) { n.Labels["hcu"] = "on" }},
+		{"nvidia-register", func(n *corev1.Node) { n.Annotations[nvidia.RegisterAnnos] = "GPU-2,10,16384,100,A100,0,true:" }},
+		{"dcu-register", func(n *corev1.Node) { n.Annotations[hygon.RegisterAnnos] = "DCU-0,10,16384,100,DCU,0,true:" }},
+		{"hcu-register", func(n *corev1.Node) { n.Annotations[hygon.HCURegisterAnnos] = "HCU-1,10,16384,100,HCU,0,true:" }},
+		{"custom-hygon-register", func(n *corev1.Node) { n.Annotations["hami.io/node-dcu2-register"] = "DCU2-1,10,16384,100,DCU2,0,true:" }},
+		{"ascend-register", func(n *corev1.Node) { n.Annotations[ascend.RegisterAnnotationPrefix+"Ascend910B3"] = "[1]" }},
+	}
+	for _, tc := range changedCases {
+		next := base.DeepCopy()
+		tc.mutate(next)
+		assertConsistency(tc.name, base, next, false)
+	}
+}
+
+func TestNodeHeartbeatChurnPreservesOverviewAllocationAndCapabilityFlipReplays(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client := newResourceTestClient()
+	var replayCalls atomic.Int32
+	base := &mutableCatalog{current: parseTestCatalog(t, `
+nvidia:
+  resourceCountName: nvidia.com/gpu
+  resourceMemoryName: nvidia.com/gpumem
+  resourceCoreName: nvidia.com/gpucores
+hygon:
+  resourcePrefix: dcu2
+vnpus:
+  - chipName: 910B3
+    commonWord: Ascend910B3
+    resourceName: huawei.com/Ascend910B3
+    resourceMemoryName: huawei.com/Ascend910B3-memory
+    memoryAllocatable: 65536
+    aiCore: 20
+    aiCPU: 7
+`)}
+	countingCatalog := &hookCatalogSource{
+		Source: base,
+		onCall: func(int32) { replayCalls.Add(1) },
+	}
+
+	factory, continuity := newTrackedInformerFactory(ctx, client, 0)
+	data := &Data{k8sCl: client, informers: factory, continuity: continuity, ctx: ctx}
+	logger := log.NewStdLogger(io.Discard)
+	repo, err := NewPodRepo(data, logger, &conf.Bootstrap{}, countingCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	providers := NewNodeProviders(data, map[string]string{"NVIDIA": "", "Ascend": "", "HCU": "hcu=on"}, logger, base)
+	src := NewResourceSnapshotSource(data, providers, logger, base, repo.facts).(*resourceSnapshotSource)
+	awaitContinuity(t, func() bool {
+		snap, snapErr := src.Snapshot(ctx)
+		return snapErr == nil && snap.NodeCoverage.GetComplete() && continuity.pods.snapshot().ready
+	})
+
+	now := metav1.NewTime(time.Unix(100, 0))
+	gpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gpu-node", UID: "gpu-uid-1", ResourceVersion: "101", CreationTimestamp: now,
+			Annotations: map[string]string{nvidia.RegisterAnnos: "GPU-a,10,16384,100,T4,0,true:"},
+		},
+		Status: corev1.NodeStatus{
+			Capacity:   corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("10")},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastHeartbeatTime: now}},
+		},
+	}
+	ascendNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "npu-node", UID: "npu-uid-1", ResourceVersion: "102", CreationTimestamp: now,
+			Labels: map[string]string{"accelerator": "huawei-Ascend910"},
+			Annotations: map[string]string{
+				ascend.RegisterAnnotationPrefix + "Ascend910B3": `[{"id":"npu-0","count":10,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
+				ascend.NodeHamiCoreAnnotation:                   "false",
+				ascend.NodeENPUAnnotation:                       "false",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Capacity:   corev1.ResourceList{"huawei.com/Ascend910B3": resource.MustParse("10")},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastHeartbeatTime: now}},
+		},
+	}
+	gpuPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gpu-pod", Namespace: "work", UID: "gpu-pod-uid", ResourceVersion: "103", CreationTimestamp: metav1.NewTime(time.Unix(120, 0)),
+			Annotations: map[string]string{
+				"hami.io/vgpu-node":              "gpu-node",
+				"hami.io/vgpu-devices-allocated": "GPU-a,NVIDIA,4096,20:;",
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "gpu-node",
+			Containers: []corev1.Container{{
+				Name:      "app",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	ascendPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "npu-pod", Namespace: "work", UID: "npu-pod-uid", ResourceVersion: "104", CreationTimestamp: metav1.NewTime(time.Unix(120, 0)),
+			Annotations: map[string]string{
+				"hami.io/vgpu-node":                     "npu-node",
+				"hami.io/Ascend910B3-devices-allocated": "npu-0,Ascend910B3,65536,0:;",
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "npu-node",
+			Containers: []corev1.Container{{
+				Name:      "app",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"huawei.com/Ascend910B3": resource.MustParse("1")}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	for _, n := range []*corev1.Node{gpuNode, ascendNode} {
+		if _, err := client.CoreV1().Nodes().Create(ctx, n, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []*corev1.Pod{gpuPod, ascendPod} {
+		if _, err := client.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	awaitContinuity(t, func() bool {
+		e1, ok1 := repo.facts.Get(gpuPod.UID)
+		e2, ok2 := repo.facts.Get(ascendPod.UID)
+		return ok1 && ok2 &&
+			e1.InputRevision == factInputRevision(base.current, gpuNode) &&
+			e2.InputRevision == factInputRevision(base.current, ascendNode)
+	})
+
+	// 1. Pure heartbeat + handshake + lock updates must not trigger onFactsNode replay or degrade AllocationCoverage.
+	beforeNodeGen := repo.nodeGeneration("gpu-node")
+	hbGPU := gpuNode.DeepCopy()
+	hbGPU.ResourceVersion = "201"
+	hbGPU.Status.Conditions[0].LastHeartbeatTime = metav1.NewTime(time.Unix(160, 0))
+	hbGPU.Annotations[nvidia.HandshakeAnnos] = "Reported_2026.12.14 02:00:00"
+	hbGPU.Annotations[nvidia.NodeLockNvidia] = "2026-12-14T02:00:00Z,work,gpu-pod"
+	if _, err := client.CoreV1().Nodes().Update(ctx, hbGPU, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	awaitContinuity(t, func() bool {
+		cur, err := repo.nodeLister.Get("gpu-node")
+		return err == nil && cur.ResourceVersion == "201"
+	})
+	if got := repo.nodeGeneration("gpu-node"); got != beforeNodeGen {
+		t.Fatalf("heartbeat/handshake update triggered %d unexpected onFactsNode replays", got-beforeNodeGen)
+	}
+	overview := service.NewOverviewService(resourceview.WithObservations(src, nil))
+	reply, err := overview.GetInventory(ctx, &pb.InventoryRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantMem = float64((4096 + 65536) * 1024 * 1024)
+	if got := reply.GetSummary().GetMemoryAllocatedBytes(); got != wantMem {
+		debugSnap, _ := src.Snapshot(ctx)
+		t.Fatalf("heartbeat update altered memory allocation: got %v, want %v (devices=%d summary=%+v)", got, wantMem, len(debugSnap.Devices), reply.GetSummary())
+	}
+	snap, err := src.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dev := range snap.Devices {
+		if !dev.AllocationCoverage.GetComplete() {
+			t.Fatalf("heartbeat update degraded AllocationCoverage on %s: %+v", dev.Identity.DeviceID, dev.AllocationCoverage)
+		}
+	}
+	owners, err := repo.ListPodOwnerMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owners[string(gpuPod.UID)].AllocationUnconfirmed || owners[string(gpuPod.UID)].ConfirmedNodeUID != string(gpuNode.UID) {
+		t.Fatalf("cached owner read-back lost confirmation after heartbeat: %+v", owners[string(gpuPod.UID)])
+	}
+	holders, err := repo.NodeHolders(ctx, gpuNode.Name, string(gpuNode.UID))
+	if err != nil || len(holders.Reservations) != 1 {
+		t.Fatalf("cached NodeHolders read-back failed after heartbeat: holders=%+v err=%v", holders, err)
+	}
+
+	// 2. Flipping Ascend capability annotations (hami-vnpu-core and hami.io/enpu) without any Pod event must replay.
+	initialEntry, _ := repo.facts.Get(ascendPod.UID)
+	if got := initialEntry.Facts.Containers[0].Allocations[0].Records[0].Quantities["compute"].State.GetState(); got != resourceview.Known {
+		t.Fatalf("expected known whole-card compute before capability flip, got %q", got)
+	}
+	flippedCore := ascendNode.DeepCopy()
+	flippedCore.ResourceVersion = "202"
+	flippedCore.Annotations[ascend.NodeHamiCoreAnnotation] = "true"
+	if _, err := client.CoreV1().Nodes().Update(ctx, flippedCore, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	awaitContinuity(t, func() bool {
+		e, ok := repo.facts.Get(ascendPod.UID)
+		return ok && e.InputRevision == factInputRevision(base.current, flippedCore) &&
+			e.Facts.Containers[0].Allocations[0].Records[0].Quantities["compute"].State.GetState() == resourceview.Unknown
+	})
+	flippedENPU := flippedCore.DeepCopy()
+	flippedENPU.ResourceVersion = "203"
+	flippedENPU.Annotations[ascend.NodeHamiCoreAnnotation] = "false"
+	flippedENPU.Annotations[ascend.NodeENPUAnnotation] = "true"
+	if _, err := client.CoreV1().Nodes().Update(ctx, flippedENPU, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	awaitContinuity(t, func() bool {
+		e, ok := repo.facts.Get(ascendPod.UID)
+		return ok && e.InputRevision == factInputRevision(base.current, flippedENPU) &&
+			e.Facts.Containers[0].Allocations[0].Records[0].Quantities["compute"].State.GetState() == resourceview.Unknown
+	})
+
+	// 3. Deleting and recreating a node with a new UID must invalidate and mark identity_conflict.
+	if err := client.CoreV1().Nodes().Delete(ctx, gpuNode.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	awaitContinuity(t, func() bool {
+		e, ok := repo.facts.Get(gpuPod.UID)
+		return ok && e.InputRevision == factInputRevision(base.current, nil)
+	})
+	replacedGPU := gpuNode.DeepCopy()
+	replacedGPU.UID = "gpu-uid-2"
+	replacedGPU.ResourceVersion = "204"
+	replacedGPU.CreationTimestamp = metav1.NewTime(time.Unix(300, 0))
+	if _, err := client.CoreV1().Nodes().Create(ctx, replacedGPU, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	awaitContinuity(t, func() bool {
+		e, ok := repo.facts.Get(gpuPod.UID)
+		return ok && e.InputRevision == factInputRevision(base.current, replacedGPU) &&
+			e.Facts.Containers[0].Allocations[0].Source.GetReason() == "identity_conflict"
+	})
 }

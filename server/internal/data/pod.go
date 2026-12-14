@@ -287,7 +287,7 @@ func (r *podRepo) isCurrentPodDecodeInput(pod *corev1.Pod, node *corev1.Node, fr
 			// detached API fallback while the node informer has not yet synced.
 			return !fromCache
 		}
-		if cur.UID != node.UID || cur.ResourceVersion != node.ResourceVersion {
+		if !sameNodeFactInputs(cur, node, snapshot) {
 			return false
 		}
 	}
@@ -1020,7 +1020,7 @@ func BuildPodOwnerMetaFromPods(pods []*corev1.Pod) map[string]biz.PodOwnerMeta {
 		if pod == nil || pod.UID == "" {
 			continue
 		}
-		meta := r.projectPodOwnerMeta(pod, recognized, nil)
+		meta := r.projectPodOwnerMeta(pod, recognized, nil, nil)
 		out[meta.PodUID] = meta
 	}
 	return out
@@ -1113,12 +1113,13 @@ func (r *podRepo) ListPodOwnerMeta(ctx context.Context) (map[string]biz.PodOwner
 	}
 	recognized := r.recognizedGPUDispatchResources()
 	ascendSnap := r.ascend.Snapshot()
+	nodeRevs := make(map[*corev1.Node]string)
 	out := make(map[string]biz.PodOwnerMeta, len(pods))
 	for _, pod := range pods {
 		if pod == nil || pod.UID == "" {
 			continue
 		}
-		meta := r.projectPodOwnerMeta(pod, recognized, ascendSnap)
+		meta := r.projectPodOwnerMeta(pod, recognized, ascendSnap, nodeRevs)
 		out[meta.PodUID] = meta
 	}
 	return out, nil
@@ -1195,6 +1196,7 @@ func (r *podRepo) projectPodOwnerMeta(
 	pod *corev1.Pod,
 	recognized map[corev1.ResourceName]struct{},
 	ascendSnap *devicecatalog.Snapshot,
+	nodeRevs map[*corev1.Node]string,
 ) biz.PodOwnerMeta {
 	meta := projectPodOwnerOnly(pod)
 	meta.Phase = string(pod.Status.Phase)
@@ -1216,13 +1218,13 @@ func (r *podRepo) projectPodOwnerMeta(
 
 	meta.InitUsageReleased = len(pod.Spec.InitContainers) > 0 && allOrdinaryInitSucceeded(pod)
 	if r != nil && r.facts != nil && pod.Spec.NodeName != "" && !biz.IsPodInTerminatedState(pod) {
-		r.applyPodAllocationConfirmation(pod, ascendSnap, &meta)
+		r.applyPodAllocationConfirmation(pod, ascendSnap, &meta, nodeRevs)
 	} else if r != nil && biz.IsPodInTerminatedState(pod) &&
 		pod.Spec.NodeName != "" && pod.Annotations[util.AssignedNodeAnnotations] == pod.Spec.NodeName &&
 		slices.ContainsFunc(meta.Containers, func(c biz.PodContainerSummary) bool { return !c.RequestedGPU }) {
 		// Terminal Pods have left the live allocation cache. Retained annotations
 		// identify which individual containers previously held devices.
-		meta.ContainerAllocations = r.podContainerAllocations(pod, nil, ascendSnap)
+		meta.ContainerAllocations = r.podContainerAllocations(pod, nil, ascendSnap, cachedFactInputRevision(nodeRevs, ascendSnap, nil))
 	}
 
 	for _, cond := range pod.Status.Conditions {
@@ -1238,7 +1240,19 @@ func (r *podRepo) projectPodOwnerMeta(
 	return meta
 }
 
-func (r *podRepo) applyPodAllocationConfirmation(pod *corev1.Pod, ascendSnap *devicecatalog.Snapshot, meta *biz.PodOwnerMeta) {
+func cachedFactInputRevision(cache map[*corev1.Node]string, snapshot *devicecatalog.Snapshot, node *corev1.Node) string {
+	if cache == nil {
+		return factInputRevision(snapshot, node)
+	}
+	if rev, ok := cache[node]; ok {
+		return rev
+	}
+	rev := factInputRevision(snapshot, node)
+	cache[node] = rev
+	return rev
+}
+
+func (r *podRepo) applyPodAllocationConfirmation(pod *corev1.Pod, ascendSnap *devicecatalog.Snapshot, meta *biz.PodOwnerMeta, nodeRevs map[*corev1.Node]string) {
 	var node *corev1.Node
 	if r.nodeLister != nil {
 		if n, err := r.nodeLister.Get(pod.Spec.NodeName); err == nil {
@@ -1246,7 +1260,7 @@ func (r *podRepo) applyPodAllocationConfirmation(pod *corev1.Pod, ascendSnap *de
 		}
 	}
 	hasInit := len(pod.Spec.InitContainers) > 0
-	revision := factInputRevision(ascendSnap, node)
+	revision := cachedFactInputRevision(nodeRevs, ascendSnap, node)
 	allocation, ready := r.facts.NodeAllocation(pod.UID, pod.ResourceVersion, revision, hasInit)
 	if !ready {
 		r.onFactsPod(pod)
@@ -1268,7 +1282,7 @@ func (r *podRepo) applyPodAllocationConfirmation(pod *corev1.Pod, ascendSnap *de
 		meta.AllocationUnconfirmed = true
 		return
 	}
-	meta.ContainerAllocations = r.podContainerAllocations(pod, node, ascendSnap)
+	meta.ContainerAllocations = r.podContainerAllocations(pod, node, ascendSnap, revision)
 
 	markUnconfirmed := func(id string) {
 		if meta.UnconfirmedDevices == nil {
@@ -1458,11 +1472,11 @@ func hamiAssigned(annotations map[string]string) bool {
 	return false
 }
 
-func (r *podRepo) podContainerAllocations(pod *corev1.Pod, node *corev1.Node, snapshot *devicecatalog.Snapshot) map[string]biz.ContainerDevices {
+func (r *podRepo) podContainerAllocations(pod *corev1.Pod, node *corev1.Node, snapshot *devicecatalog.Snapshot, revision string) map[string]biz.ContainerDevices {
 	r.mutex.RLock()
 	podInfo := r.pods[pod.UID]
 	r.mutex.RUnlock()
-	if podInfo == nil || podInfo.ResourceVersion != pod.ResourceVersion || podInfo.AllocationRevision != factInputRevision(snapshot, node) {
+	if podInfo == nil || podInfo.ResourceVersion != pod.ResourceVersion || podInfo.AllocationRevision != revision {
 		// The allocation listener can lag the Pod store, or the node/catalog can
 		// change independently. Decode the immutable inputs used to confirm this Pod.
 		podInfo = r.decodePodInfo(pod, node, snapshot)

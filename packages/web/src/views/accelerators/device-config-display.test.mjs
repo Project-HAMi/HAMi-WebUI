@@ -98,3 +98,8 @@ test('an unreadable configuration warns only where Ascend devices exist', () => 
   assert.equal(shouldWarnAboutDeviceConfig(undefined, ascend), false);
   assert.equal(affectsAscendDevices(), false);
 });
+
+test('device configuration memory label distinguishes configured capacity from node registration', () => {
+  assert.equal(en.card.deviceConfig.memoryAllocatable, 'Configured Memory');
+  assert.equal(zh.card.deviceConfig.memoryAllocatable, '配置显存容量');
+});

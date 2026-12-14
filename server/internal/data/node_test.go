@@ -12,6 +12,9 @@ import (
 
 	"vgpu/internal/biz"
 	"vgpu/internal/devicecatalog"
+	"vgpu/internal/provider/ascend"
+	"vgpu/internal/provider/hygon"
+	"vgpu/internal/provider/nvidia"
 	"vgpu/internal/provider/util"
 
 	"github.com/go-kratos/kratos/v2/log"
@@ -877,4 +880,176 @@ func TestNodeRepoPreservesEnrichedDevicesAcrossUnrelatedNodeUpdates(t *testing.T
 	if hasDevice(devs, "0x9001-DCU-4", "") {
 		t.Fatalf("recreated node UID reused previous UID's enriched device: %+v", devs)
 	}
+}
+
+func TestNodeUpdateFiltersVolatileLocksAndSingleModelHandshakes(t *testing.T) {
+	now := metav1.Now()
+	singleModelNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "npu-single",
+			UID:               "uid-npu-single",
+			ResourceVersion:   "10",
+			CreationTimestamp: now,
+			Labels:            map[string]string{"accelerator": "ascend"},
+			Annotations: map[string]string{
+				ascend.RegisterAnnotationPrefix + "Ascend910B3": "[]",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastHeartbeatTime: now}},
+		},
+	}
+
+	ignoredCases := []struct {
+		name   string
+		mutate func(*corev1.Node)
+	}{
+		{"mutex-lock", func(n *corev1.Node) { n.Annotations[nvidia.NodeLockNvidia] = "2026-12-14T00:00:00Z,default,p0" }},
+		{"nvidia-handshake", func(n *corev1.Node) { n.Annotations[nvidia.HandshakeAnnos] = "Reported_2026.12.14 00:00:00" }},
+		{"dcu-handshake", func(n *corev1.Node) { n.Annotations[hygon.HandshakeAnnos] = "Reported_2026.12.14 00:00:00" }},
+		{"single-model-ascend-handshake", func(n *corev1.Node) {
+			n.Annotations[ascend.HandshakeAnnotationPrefix+"Ascend910B3"] = "Reported_2026.12.14 00:01:00"
+		}},
+		{"lock-and-single-handshake", func(n *corev1.Node) {
+			n.Annotations[nvidia.NodeLockNvidia] = "2026-12-14T00:00:00Z,default,p0"
+			n.Annotations[ascend.HandshakeAnnotationPrefix+"Ascend910B3"] = "Reported_2026.12.14 00:02:00"
+		}},
+	}
+	for _, tc := range ignoredCases {
+		next := singleModelNode.DeepCopy()
+		next.ResourceVersion = "11"
+		tc.mutate(next)
+		if nodeUpdateAffectsInventory(singleModelNode, next) {
+			t.Fatalf("%s update should not trigger node inventory refresh", tc.name)
+		}
+	}
+
+	mixedCases := []struct {
+		name   string
+		mutate func(*corev1.Node)
+	}{
+		{"handshake-plus-cordon", func(n *corev1.Node) {
+			n.Annotations[nvidia.HandshakeAnnos] = "Reported_2026.12.14 00:00:00"
+			n.Spec.Unschedulable = true
+		}},
+		{"handshake-plus-ready-flip", func(n *corev1.Node) {
+			n.Annotations[nvidia.HandshakeAnnos] = "Reported_2026.12.14 00:00:00"
+			n.Status.Conditions[0].Status = corev1.ConditionFalse
+		}},
+		{"handshake-plus-registration", func(n *corev1.Node) {
+			n.Annotations[ascend.HandshakeAnnotationPrefix+"Ascend910B3"] = "Reported_2026.12.14 00:03:00"
+			n.Annotations[ascend.RegisterAnnotationPrefix+"Ascend910B3"] = `[{"id":"npu-0"}]`
+		}},
+		{"handshake-plus-unknown-annotation", func(n *corev1.Node) {
+			n.Annotations[nvidia.NodeLockNvidia] = "lock"
+			n.Annotations["vendor.example/custom"] = "1"
+		}},
+		{"empty-handshake-suffix", func(n *corev1.Node) {
+			n.Annotations[ascend.HandshakeAnnotationPrefix] = "Reported_2026.12.14 00:03:00"
+		}},
+	}
+	for _, tc := range mixedCases {
+		next := singleModelNode.DeepCopy()
+		next.ResourceVersion = "12"
+		tc.mutate(next)
+		if !nodeUpdateAffectsInventory(singleModelNode, next) {
+			t.Fatalf("%s update must still trigger node inventory refresh", tc.name)
+		}
+	}
+
+	// Dual-model Ascend registration must still refresh on handshake updates so
+	// duplicate device ID tie-breaking updates immediately.
+	catalog := devicecatalog.Static{Current: parseTestCatalog(t, `
+vnpus:
+  - chipName: 910B3
+    commonWord: Ascend910B3
+    resourceName: huawei.com/Ascend910B3
+    memoryAllocatable: 65536
+    aiCore: 20
+    aiCPU: 7
+  - chipName: 910B4
+    commonWord: Ascend910B4
+    resourceName: huawei.com/Ascend910B4
+    memoryAllocatable: 32768
+    aiCore: 20
+    aiCPU: 7
+`)}
+	dualNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "npu-dual",
+			UID:               "uid-npu-dual",
+			ResourceVersion:   "20",
+			CreationTimestamp: now,
+			Labels:            map[string]string{"accelerator": "ascend"},
+			Annotations: map[string]string{
+				ascend.RegisterAnnotationPrefix + "Ascend910B3":  "Ascend910B3-0,10,65536,100,Ascend910B3,0,true:",
+				ascend.RegisterAnnotationPrefix + "Ascend910B4":  "Ascend910B3-0,10,32768,100,Ascend910B4,0,true:",
+				ascend.HandshakeAnnotationPrefix + "Ascend910B3": "Reported_2026.12.14 10:00:00",
+				ascend.HandshakeAnnotationPrefix + "Ascend910B4": "Reported_2026.12.14 10:05:00",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastHeartbeatTime: now}},
+		},
+	}
+	// Duplicate ID across two models uses same ID in both annotations.
+	dualNode.Annotations[ascend.RegisterAnnotationPrefix+"Ascend910B3"] = `[{"id":"npu-dup-0","count":10,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`
+	dualNode.Annotations[ascend.RegisterAnnotationPrefix+"Ascend910B4"] = `[{"id":"npu-dup-0","count":10,"devmem":32768,"devcore":20,"type":"Ascend910B4","health":true}]`
+
+	dualFlipped := dualNode.DeepCopy()
+	dualFlipped.ResourceVersion = "21"
+	dualFlipped.Annotations[ascend.HandshakeAnnotationPrefix+"Ascend910B3"] = "Reported_2026.12.14 10:10:00"
+	if !nodeUpdateAffectsInventory(dualNode, dualFlipped) {
+		t.Fatal("dual-model Ascend handshake update must trigger node inventory refresh")
+	}
+
+	// Custom Ascend commonWord colliding with Hygon's handshake suffix ("dcu") must
+	// still refresh when multiple Ascend registrations coexist on the node.
+	dualCustomDCU := dualNode.DeepCopy()
+	dualCustomDCU.Annotations[ascend.RegisterAnnotationPrefix+"dcu"] = dualNode.Annotations[ascend.RegisterAnnotationPrefix+"Ascend910B4"]
+	delete(dualCustomDCU.Annotations, ascend.RegisterAnnotationPrefix+"Ascend910B4")
+	dualCustomDCUFlipped := dualCustomDCU.DeepCopy()
+	dualCustomDCUFlipped.ResourceVersion = "22"
+	dualCustomDCUFlipped.Annotations[hygon.HandshakeAnnos] = "Reported_2026.12.14 10:15:00"
+	if !nodeUpdateAffectsInventory(dualCustomDCU, dualCustomDCUFlipped) {
+		t.Fatal("dual-model Ascend handshake update for custom commonWord dcu must trigger node inventory refresh")
+	}
+
+	k8sClient := fake.NewSimpleClientset(dualNode)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	factory := informers.NewSharedInformerFactory(k8sClient, 0)
+	data := &Data{k8sCl: k8sClient, informers: factory, ctx: ctx}
+	logger := log.NewStdLogger(io.Discard)
+	ascendProvider := ascend.NewAscend(nil, log.NewHelper(logger), "accelerator=ascend", catalog)
+	sel, err := ascendProvider.GetNodeDevicePluginLabels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoIface, err := NewNodeRepo(data, []nodeProvider{{Provider: ascendProvider, selector: sel}}, logger, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := repoIface.(*nodeRepo)
+
+	waitWinner := func(wantType string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			got, err := repo.GetNode(context.Background(), string(dualNode.UID))
+			if err == nil && len(got.Devices) == 1 && got.Devices[0].Type == wantType {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for Ascend winner %q, last=%+v err=%v", wantType, got, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitWinner("Ascend910B4")
+
+	if _, err := k8sClient.CoreV1().Nodes().Update(context.Background(), dualFlipped, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitWinner("Ascend910B3")
 }

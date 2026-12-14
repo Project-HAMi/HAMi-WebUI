@@ -649,7 +649,7 @@ all namespaces and tune from observed peak CPU and memory:
 
 | Cluster size | Watched Pods (cluster-wide) | Starting `resources` |
 | --- | --- | --- |
-| Small (default) | `< 1,000` Pods | `cpu: 250m`, `memory: 750Mi` |
+| Small (default) | `< 1,000` Pods | requests: `cpu: 250m`, `memory: 750Mi`; limits: `cpu: 500m`, `memory: 750Mi` |
 | Medium | `1,000 - 5,000` Pods | `cpu: 500m`, `memory: 1Gi` |
 | Large | `5,000 - 10,000` Pods | `cpu: 1000m`, `memory: 2Gi` |
 

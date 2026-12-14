@@ -84,6 +84,14 @@ func (s Selectors) MatchDCU(node *corev1.Node) bool {
 	return eff.DCU != nil && eff.DCU.Matches(labels.Set(node.Labels))
 }
 
+// ConfiguredRegistrationAnnotation returns the Hygon node registration key
+// derived from an explicitly configured resourcePrefix, or the default HCU key
+// when no prefix is configured.
+func ConfiguredRegistrationAnnotation(catalog *devicecatalog.Snapshot) string {
+	annoKey, _ := configuredRegistrationAnnotation(catalog)
+	return annoKey
+}
+
 // configuredRegistrationAnnotation returns the Hygon node registration key and
 // uppercase ID prefix derived from an explicitly configured resourcePrefix, or
 // the default HCU key when no prefix is configured.

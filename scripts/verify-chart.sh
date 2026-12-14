@@ -998,13 +998,28 @@ if grep -Eq '^[[:space:]]+(startupProbe|readinessProbe|livenessProbe):' <<<"${pr
   exit 1
 fi
 
+default_resources_render="$(helm template test "${work_dir}/hami-webui" \
+  --show-only templates/deployment.yaml)"
+if ! awk '
+  /^[[:space:]]+limits:[[:space:]]*$/ { in_limits = 1; in_requests = 0; next }
+  /^[[:space:]]+requests:[[:space:]]*$/ { in_requests = 1; in_limits = 0; next }
+  in_limits && /^[[:space:]]+cpu:[[:space:]]*500m[[:space:]]*$/ { lim_cpu = 1 }
+  in_limits && /^[[:space:]]+memory:[[:space:]]*750Mi[[:space:]]*$/ { lim_mem = 1 }
+  in_requests && /^[[:space:]]+cpu:[[:space:]]*250m[[:space:]]*$/ { req_cpu = 1 }
+  in_requests && /^[[:space:]]+memory:[[:space:]]*750Mi[[:space:]]*$/ { req_mem = 1 }
+  END { exit !(lim_cpu && lim_mem && req_cpu && req_mem) }
+' <<<"${default_resources_render}"; then
+  echo "Default Chart 2 deployment resources did not match expected 250m/500m CPU and 750Mi memory" >&2
+  exit 1
+fi
+
 clean_migration_render="$(helm template test "${work_dir}/hami-webui" \
   --set-string 'image.repository=registry.example.com/platform/hami-webui' \
   --set-string 'image.tag=migrated' \
   --set-string 'image.digest=' \
   --set-string 'resources.requests.cpu=125m' \
   --set-string 'resources.requests.memory=384Mi' \
-  --set-string 'resources.limits.cpu=500m' \
+  --set-string 'resources.limits.cpu=750m' \
   --set-string 'resources.limits.memory=1Gi' \
   --set-string 'env[0].name=TZ' \
   --set-string 'env[0].value=UTC' \
@@ -1017,7 +1032,7 @@ for expected in \
   'image: "registry.example.com/platform/hami-webui:migrated"' \
   'cpu: 125m' \
   'memory: 384Mi' \
-  'cpu: 500m' \
+  'cpu: 750m' \
   'memory: 1Gi' \
   'name: TZ' \
   'value: UTC' \
