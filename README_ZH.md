@@ -1,63 +1,109 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)"
-    srcset="brand/svg/hami-webui-horizontal-dark.svg">
-  <img src="brand/svg/hami-webui-horizontal-light.svg"
-    alt="HAMi WebUI" width="320">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-banner-dark-zh.png">
+    <img src="docs/images/hero-banner-light-zh.png" alt="HAMi WebUI 2.0 — 面向 Kubernetes 异构算力卡的可观测界面" width="100%">
+  </picture>
+</p>
 
-[English](README.md) | 简体中文 | [日本語](README_JA.md)
+<p align="center">
+  面向 <a href="https://github.com/Project-HAMi/HAMi">HAMi</a> 的 Kubernetes 异构算力可观测界面，直观看清切分占用与工作负载拓扑，快速定位调度问题。
+</p>
 
-面向 [HAMi](https://github.com/Project-HAMi/HAMi) 管理的异构加速器的开源单集群可观测界面
+<p align="center">
+  <a href="https://github.com/Project-HAMi/HAMi-WebUI/releases/latest"><img src="https://img.shields.io/github/v/release/Project-HAMi/HAMi-WebUI?style=flat-square" alt="Latest Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Project-HAMi/HAMi-WebUI?style=flat-square" alt="License"></a>
+  <a href="https://www.cncf.io/projects/hami/"><img src="https://img.shields.io/badge/CNCF-Incubating-0086FF?style=flat-square&logo=cncf&logoColor=white" alt="CNCF 孵化项目"></a>
+</p>
 
-[![License](https://img.shields.io/github/license/Project-HAMi/HAMi-WebUI)](LICENSE)
+<p align="center">
+  <a href="README.md">English</a> | <strong>简体中文</strong> | <a href="README_JA.md">日本語</a>
+</p>
 
-HAMi-WebUI 用于查看 Kubernetes 节点上的加速器清单、分配状态，以及各厂商当前可提供的监控数据。主要包括：
+## 快速开始
 
-- **集群概览：** 查看已识别加速器的容量、分配情况和可获取的使用率指标。
-- **节点清单：** 查看加速器节点、设备及其资源状态。
-- **加速器可见性：** 查看每个设备的分配情况和厂商监控数据。
-- **工作负载可见性：** 默认按控制器归组并保留容器明细，支持设备/节点拓扑反查、待调度诊断，以及对应容器可提供的监控数据。
+把本仓库链接发给你的 AI Agent，即可结合 Helm Chart 与安装文档完成部署与配置。
 
-当前适配 NVIDIA GPU、HAMi 设备配置中的华为昇腾 NPU、海光 DCU/HCU、寒武纪 MLU，以及沐曦 GPU/sGPU（已完成 HAMi v2.11.1 兼容性验证）。
+<details>
+<summary><strong>手动安装（Helm）</strong></summary>
 
-## 厂商能力支持矩阵
+```bash
+helm repo add hami-webui https://project-hami.github.io/HAMi-WebUI && helm repo update
 
-| 厂商 / 模式 | 设备清单 | 预约与分配视图 | 物理卡遥测 | 容器级遥测 | 历史趋势 |
-| --- | --- | --- | --- | --- | --- |
-| NVIDIA（`hami-core`） | 支持（节点注册） | 显存、算力配额、槽位 | 支持（DCGM，兼容 PodMapper 整卡序列） | 双视角算力（配额利用率 + 整卡 SM 活动）、显存（`vGPUmonitor`） | 设备、节点、集群、容器 |
-| NVIDIA（`mig`） | 支持（节点注册 + `migProfiles`） | HAMi 调度预约格位布局、显存 | 支持（DCGM，支持 MIG 实例显存汇总） | 实例 SM 活动、显存（按运行时 `MIG-...` UUID 查询） | 设备/节点/集群显存与利用率、容器实例活动与显存 |
-| 华为昇腾 Ascend | 支持（`device-config` + 节点注册） | 整卡、模板（`aiCore` 精确有理数）、HAMi-core、ENPU 模式与配额（ENPU 运行时 `:9395/metrics` 与 `mem-swap` 详情计划后续迭代） | 支持（`npu-exporter`） | WebUI 暂未接入 | 设备、节点、集群 |
-| 海光 HCU / DCU | 支持（节点注册，兼容 `resourcePrefix` 与旧 `dcu`） | 显存、算力、槽位 | 支持（`hcu-exporter` / `dcu-exporter`） | HCU 虚拟设备忙碌率与显存（`vhcu_*`/`hcu_*`）；DCU 暂未接入 | 设备、节点、集群；HCU 容器 |
-| 寒武纪 MLU（动态 SMLU） | 支持（纯 K8s 成对 `smlu.vcore`/`vmemory` 容量；仅注册 `cambricon.com/mlu` 整卡节点暂不纳入） | 显存、算力、槽位 | 支持（`mlu-exporter`） | WebUI 暂未接入 | 设备、节点、集群 |
-| 沐曦 sGPU | 支持（`metax-tech.com/node-gpu-devices`） | 显存、算力、槽位 | 支持（`mxExporter`，限单 die C500/MXC500 `die_id="0"`） | 虚拟设备忙碌率与显存（`mx_sgpu_*`） | 设备、节点、集群、容器 |
-| 沐曦原生整卡 GPU | 支持（`metax-tech.com/gpu` 容量） | 整卡数量 | 支持（`mxExporter`，限单 die C500/MXC500 `die_id="0"`） | 不支持 | 设备、节点、集群 |
+helm install my-hami-webui hami-webui/hami-webui --version '2.x' --namespace kube-system \
+  --set externalPrometheus.enabled=true \
+  --set-string externalPrometheus.address="http://<prometheus-svc>.<namespace>.svc.cluster.local:9090" \
+  --set-string serviceMonitor.additionalLabels.release="<prometheus-release>" \
+  --set-string hamiServiceMonitor.additionalLabels.release="<prometheus-release>"
 
-厂商详细说明：[NVIDIA](docs/providers/nvidia.md)、[华为昇腾](docs/providers/ascend.md)、[海光 DCU/HCU](docs/providers/hygon.md)。
+kubectl port-forward service/my-hami-webui 3000:http --namespace=kube-system
+```
 
-## 范围与安全边界
+内置 DCGM Exporter 默认关闭，完整开启步骤（含 Prometheus Operator 的 ServiceMonitor 标签配置）见[启用内置 DCGM Exporter](docs/installation/helm/index.md#enable-bundled-dcgm-exporter-optional)。锁定精确版本、手工抓取或升级见[安装指南](docs/installation/helm/index.md)与 [Chart 1.3 升级到 2.0](docs/installation/helm/index.md#upgrade-from-chart-13-to-20)。
 
-HAMi-WebUI 是只读界面，不负责调度资源、创建或修改工作负载、变更节点，也不内置登录、用户 RBAC 或多集群聚合。每个集群应独立部署一个实例；除非仅在可信网络内访问，否则请在前方配置带身份认证的 Ingress 或代理。
+</details>
 
-当单集群 HAMi-WebUI 对接企业共享/中心化 Prometheus 或 VictoriaMetrics（包含多个集群数据）时，请在 Helm 中配置 `externalPrometheus.externalLabelMatchers`（以及可选的 Secret 托管 `headers`），使全部遥测与趋势 PromQL 自动限定到当前集群。唯一例外是 About 页面作用域自检：当前范围内未找到相关指标时，About 可能使用相同租户凭据发起一次带缓存的全局 `count(up)` 探测；若存在上游抓取目标则提示核对过滤条件（`scope_mismatch`），否则显示暂时无法确认（`indeterminate`）。HA 多副本去重由监控查询层（Thanos、VictoriaMetrics、Mimir）负责。详见[安装指南](docs/installation/helm/index.md)。
+## 集群概览
 
-## 开始使用
+容量、分配率、厂商利用率与异常卡一目了然。
 
-- [安装指南](docs/installation/helm/index.md)
-- [URL 前缀与平台嵌入](docs/installation/embedding.md)
+<img src="https://github.com/user-attachments/assets/83862a11-d759-42a0-8d09-b290fdab27ef" alt="集群概览与 GPU 使用分布" width="100%">
 
-## 参与贡献
+## 设备切分与占用
 
-如果你对 HAMi-WebUI 项目感兴趣：
+统一呈现 HAMi-core 软切分、NVIDIA MIG 硬件实例与昇腾 vNPU / ENPU 占用。
 
-- 首先阅读[贡献指南](CONTRIBUTING.md)。
-- 按照我们的[开发者指南](docs/contribute/developer-guide.md)设置本地开发环境。
-- 在[品牌资产与使用指南](brand/README.md)中获取标识文件和使用说明。
-- 查看[适合首次贡献的问题](https://github.com/Project-HAMi/HAMi-WebUI/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22)。
+<img src="docs/images/02-split-occupancy-zh.png" alt="HAMi-core 与 MIG 设备切分与占用" width="100%">
 
-## 参与社区
+## 工作负载与三栏拓扑
 
-HAMi-WebUI 使用 HAMi 社区的统一沟通渠道。最新的社区会议、Discord、Slack 和邮件列表入口请查看 [HAMi 社区说明](https://github.com/Project-HAMi/HAMi/blob/master/README_cn.md#社区)。
+按控制器与主流 AI 框架归组，下钻 **工作负载 → Pod → 算力卡** 三栏拓扑。
 
-## 许可证
+<img src="docs/images/topology-spotlight-zh.png" alt="工作负载 2.0 三栏拓扑" width="100%">
 
-HAMi-WebUI 根据 [Apache-2.0](LICENSE) 许可证分发。如需了解详细情况，请参阅 [LICENSE](LICENSE)。
+<img src="https://github.com/user-attachments/assets/e36d170f-16e7-44e2-9a8e-85f6099f3c92" alt="工作负载 2.0 列表与三栏拓扑交互演示" width="100%">
+
+## 调度诊断
+
+按调度阶段呈现 Pending Pod 的调度器反馈并折叠背景节点噪声（[详解](docs/operations/scheduling-diagnostics.md)）。
+
+<img src="https://github.com/user-attachments/assets/1c3480c9-1c14-43a4-99f3-c66553cb2dce" alt="调度诊断抽屉交互演示" width="100%">
+
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-01-fragmentation-zh.png"><img src="docs/images/05-diag-01-fragmentation-zh.png" alt="多卡碎片化与背景节点折叠" width="100%"></a><br><strong>多卡碎片化与噪声折叠</strong></td>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-02-gpulink-zh.png"><img src="docs/images/05-diag-02-gpulink-zh.png" alt="GPULinkNotFit 互联链路约束" width="100%"></a><br><strong><code>GPULinkNotFit</code> 互联约束</strong></td>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-03-nodelock-zh.png"><img src="docs/images/05-diag-03-nodelock-zh.png" alt="预选节点互斥锁争抢" width="100%"></a><br><strong>预选节点互斥锁争抢</strong></td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-04-k8s-prefilter-zh.png"><img src="docs/images/05-diag-04-k8s-prefilter-zh.png" alt="K8s 前置拦截（污点与 CPU）" width="100%"></a><br><strong>K8s 前置拦截（污点/CPU）</strong></td>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-05-mig-alloc-zh.png"><img src="docs/images/05-diag-05-mig-alloc-zh.png" alt="动态 MIG 分区分配失败" width="100%"></a><br><strong>动态 MIG 分区分配失败</strong></td>
+    <td width="33.3%" align="center" valign="top"><a href="docs/images/05-diag-06-extender-zh.png"><img src="docs/images/05-diag-06-extender-zh.png" alt="Extender 通信超时异常" width="100%"></a><br><strong>Extender 通信超时异常</strong></td>
+  </tr>
+</table>
+
+## 关于与环境
+
+依赖组件拓扑、5 家原生监控 + 9 家生态插件状态与一键脱敏报告摘要。
+
+<img src="docs/images/06-about-environment-zh.png" alt="关于与环境发现弹窗" width="100%">
+
+## 厂商支持
+
+支持 **HAMi 2.10 / 2.11**（已基于 `v2.10.0` 与 `v2.11.1` 验证）。完整清单、分配口径与趋势支持边界见[完整厂商能力矩阵](docs/providers/README.md)。
+
+| 厂商 | 切分与清单 | 物理遥测 | 容器遥测 |
+| --- | --- | --- | --- |
+| **[NVIDIA](docs/providers/nvidia.md)** | HAMi-core、MIG | DCGM | vGPUmonitor、MIG |
+| **[华为昇腾 Ascend](docs/providers/ascend.md)** | 整卡、vNPU、HAMi-core、ENPU | npu-exporter | — |
+| **[海光 Hygon](docs/providers/hygon.md)** | HCU、DCU | hcu / dcu-exporter | HCU |
+| **寒武纪 MLU** | 动态 SMLU（整卡 MLU 暂不纳入清单） | mlu-exporter | — |
+| **沐曦 MetaX** | sGPU、原生整卡（单 die C500） | mxExporter | sGPU |
+
+“关于与环境”同时内置 AMD、摩尔线程、天数智芯、燧原、昆仑芯、AWS Neuron、壁仞、瀚博、太初元碁 9 家生态目录，供集群实际存在对应组件时做组件发现。
+
+## 文档、边界与社区
+
+- **只读单集群边界**：不调度或修改资源，不含内置鉴权；外部访问请配鉴权网关，共享多集群 Prometheus 见[共享过滤配置](docs/installation/helm/index.md#query-a-shared-multi-cluster-prometheus)。
+- **核心文档**：[安装与 1.3 升级指南](docs/installation/helm/index.md) / [URL 前缀与 iframe 嵌入](docs/installation/embedding.md) / [调度诊断](docs/operations/scheduling-diagnostics.md)
+- **社区与贡献**：[HAMi 社区](https://github.com/Project-HAMi/HAMi/blob/master/README_cn.md#社区) / [贡献指南](CONTRIBUTING.md) / [开发指南](docs/contribute/developer-guide.md) / [品牌资产](brand/README.md) / [安全上报](SECURITY.md)
+- **许可证**：[Apache-2.0](LICENSE)
