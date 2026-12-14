@@ -718,7 +718,7 @@ export default {
       title: 'NPU 规格',
       aiCore: 'AI Core',
       aiCpu: 'AI CPU',
-      memoryAllocatable: '已上报显存容量',
+      memoryAllocatable: '配置显存容量',
       templates: '切分模板',
       impact: '昇腾模板切分的算力占比因此无法计算，受影响工作负载显示为 --，存在未知算力占比的加速卡不计入集群算力分配率。',
       roundingHint: '模板切分时，显存请求向上取整到最接近的模板；超过最大模板时分配整卡。',

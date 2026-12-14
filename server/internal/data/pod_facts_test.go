@@ -1170,6 +1170,41 @@ func TestHygonPrimaryFirstAllocationParityAndCatalogRefresh(t *testing.T) {
 			}
 		})
 
+		t.Run("non-hygon pod retries cleanly on concurrent node registration update", func(t *testing.T) {
+			p := factTestPod()
+			cat := &mutableCatalog{current: hcuSnap}
+			r := factRepo(t, cat, p)
+			r.ascend.Catalog = cat
+			node, _ := r.nodeLister.Get("node-a")
+			nodes := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			_ = nodes.Add(node)
+			r.nodeLister = listers.NewNodeLister(nodes)
+			r.podIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+				factsNodeIndex:       func(obj interface{}) ([]string, error) { return []string{obj.(*corev1.Pod).Spec.NodeName}, nil },
+			})
+			_ = r.podIndexer.Add(p)
+			r.podLister = listers.NewPodLister(r.podIndexer)
+
+			resume := pauseFirstDecode(t, r, p)
+			updated := node.DeepCopy()
+			updated.ResourceVersion = "2"
+			updated.Annotations = map[string]string{
+				nvidia.RegisterAnnos: "GPU-1,10,8192,100,NVIDIA-A100,0,true,0,hami-core:",
+			}
+			_ = nodes.Update(updated)
+			r.onFactsNode(updated)
+			resume()
+
+			list, err := r.ListAll(context.Background())
+			if err != nil || len(list) != 1 {
+				t.Fatalf("non-hygon pod dropped on concurrent registration update: list=%+v err=%v", list, err)
+			}
+			if got := r.pods[p.UID].AllocationRevision; got != factInputRevision(cat.Snapshot(), updated) {
+				t.Fatalf("AllocationRevision = %q, want updated registration revision %q", got, factInputRevision(cat.Snapshot(), updated))
+			}
+		})
+
 		t.Run("hygon pod survives unrelated catalog update", func(t *testing.T) {
 			p := factTestPod()
 			p.Spec.InitContainers = nil

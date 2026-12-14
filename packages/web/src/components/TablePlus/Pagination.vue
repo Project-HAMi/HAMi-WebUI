@@ -44,7 +44,7 @@ const props = defineProps({
 const emit = defineEmits(['update:current', 'update:pageSize', 'change']);
 const { t } = useI18n();
 
-const totalText = computed(() => t('common.paginationTotal', { total: props.total }));
+const totalText = computed(() => t('common.paginationTotal', { total: props.total }, props.total));
 const normalizedPageSizes = computed(() =>
   (props.pageSizes || []).map((size) => ({
     value: Number(size),

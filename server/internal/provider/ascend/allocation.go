@@ -24,8 +24,11 @@ const (
 
 	hamiCorePercentBase = 100
 
-	registerAnnotationPrefix  = "hami.io/node-register-"
-	handshakeAnnotationPrefix = "hami.io/node-handshake-"
+	RegisterAnnotationPrefix  = "hami.io/node-register-"
+	HandshakeAnnotationPrefix = "hami.io/node-handshake-"
+
+	registerAnnotationPrefix  = RegisterAnnotationPrefix
+	handshakeAnnotationPrefix = HandshakeAnnotationPrefix
 	allocationKeyPrefix       = "hami.io/"
 	allocationKeySuffix       = "-devices-allocated"
 	templateAnnotationPrefix  = "huawei.com/"

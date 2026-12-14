@@ -104,7 +104,7 @@ ingress:
 # Default starting budget targets clusters with fewer than 1,000 watched Pods; see docs/installation/helm/index.md#resource-sizing.
 resources:
   limits:
-    cpu: 250m
+    cpu: 500m
     memory: 750Mi
   requests:
     cpu: 250m

@@ -404,9 +404,58 @@ func nodeUpdateAffectsInventory(oldObj, newObj interface{}) bool {
 		return true
 	}
 	return !maps.Equal(oldNode.Labels, newNode.Labels) ||
-		!maps.Equal(oldNode.Annotations, newNode.Annotations) ||
+		!nodeInventoryAnnotationsEqual(oldNode, newNode) ||
 		!resourceListsEqual(oldNode.Status.Capacity, newNode.Status.Capacity) ||
 		!resourceListsEqual(oldNode.Status.Allocatable, newNode.Status.Allocatable)
+}
+
+func nodeInventoryAnnotationsEqual(oldNode, newNode *corev1.Node) bool {
+	if maps.Equal(oldNode.Annotations, newNode.Annotations) {
+		return true
+	}
+	multiAscendReg := countAscendRegisterAnnotations(oldNode.Annotations) > 1 ||
+		countAscendRegisterAnnotations(newNode.Annotations) > 1
+	for k, oldVal := range oldNode.Annotations {
+		if newVal, ok := newNode.Annotations[k]; ok && oldVal == newVal {
+			continue
+		}
+		if !isIgnorableNodeInventoryAnnotation(k, multiAscendReg) {
+			return false
+		}
+	}
+	for k := range newNode.Annotations {
+		if _, ok := oldNode.Annotations[k]; ok {
+			continue
+		}
+		if !isIgnorableNodeInventoryAnnotation(k, multiAscendReg) {
+			return false
+		}
+	}
+	return true
+}
+
+func countAscendRegisterAnnotations(annotations map[string]string) int {
+	count := 0
+	for k := range annotations {
+		if strings.HasPrefix(k, ascend.RegisterAnnotationPrefix) {
+			count++
+		}
+	}
+	return count
+}
+
+func isIgnorableNodeInventoryAnnotation(key string, multiAscendReg bool) bool {
+	switch key {
+	case nvidia.NodeLockNvidia, nvidia.HandshakeAnnos:
+		return true
+	}
+	if word, ok := strings.CutPrefix(key, ascend.HandshakeAnnotationPrefix); ok && word != "" {
+		// Multi-model Ascend registrations use per-model handshake timestamps to
+		// break duplicate device ID ties; keep refreshing whenever more than one
+		// Ascend registration annotation is present on the node.
+		return !multiAscendReg
+	}
+	return false
 }
 
 func resourceListsEqual(a, b corev1.ResourceList) bool {

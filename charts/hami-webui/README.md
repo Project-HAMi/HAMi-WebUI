@@ -164,7 +164,7 @@ The command removes all the Kubernetes components associated with the chart and 
 | probes.startup.periodSeconds | int | `5` |  |
 | probes.startup.timeoutSeconds | int | `3` |  |
 | replicaCount | int | `1`                                                                                |  |
-| resources.limits.cpu | string | `"250m"` | CPU limit for the single application container. |
+| resources.limits.cpu | string | `"500m"` | CPU limit for the single application container. |
 | resources.limits.memory | string | `"750Mi"` | Memory limit for the single application container. |
 | resources.requests.cpu | string | `"250m"` | CPU request for the single application container. |
 | resources.requests.memory | string | `"750Mi"` | Memory request for the single application container. |

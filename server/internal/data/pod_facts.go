@@ -2,7 +2,14 @@ package data
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"hash"
+	"io"
+	"maps"
+	"slices"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
@@ -12,7 +19,9 @@ import (
 	viewv1 "vgpu/api/observability/v1"
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/podfacts"
+	"vgpu/internal/provider/ascend"
 	"vgpu/internal/provider/hygon"
+	"vgpu/internal/provider/nvidia"
 	"vgpu/internal/resourceview"
 )
 
@@ -50,7 +59,23 @@ func (r *podRepo) initFacts(informer cache.SharedIndexInformer, catalog deviceca
 	catalog.Subscribe(func(_, _ *devicecatalog.Snapshot) { r.replayFacts() })
 	// A node registration/configuration update can make a previously unknown
 	// allocation mode/identity interpretable even if the Pod itself did not change.
-	_, err := r.data.informers.Core().V1().Nodes().Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: r.onFactsNode, UpdateFunc: func(_, current interface{}) { r.onFactsNode(current) }, DeleteFunc: r.onFactsNode})
+	_, err := r.data.informers.Core().V1().Nodes().Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: r.onFactsNode,
+		UpdateFunc: func(oldObj, current interface{}) {
+			var snapshot *devicecatalog.Snapshot
+			if r.factsCatalog != nil {
+				snapshot = r.factsCatalog.Snapshot()
+			}
+			if oldNode, okOld := oldObj.(*corev1.Node); okOld && oldNode != nil {
+				if curNode, okCur := current.(*corev1.Node); okCur && curNode != nil &&
+					sameNodeFactInputs(oldNode, curNode, snapshot) {
+					return
+				}
+			}
+			r.onFactsNode(current)
+		},
+		DeleteFunc: r.onFactsNode,
+	})
 	return err
 }
 func (r *podRepo) replayFacts() {
@@ -77,21 +102,35 @@ func (r *podRepo) onFactsNode(obj interface{}) {
 	if err != nil {
 		return
 	}
+	var snapshot *devicecatalog.Snapshot
 	var currHygonPrefix string
 	if r.factsCatalog != nil {
-		currHygonPrefix = r.factsCatalog.Snapshot().HygonResourcePrefix()
+		snapshot = r.factsCatalog.Snapshot()
+		currHygonPrefix = snapshot.HygonResourcePrefix()
 	}
 	var cachedNode *corev1.Node
 	if r.nodeLister != nil {
 		cachedNode, _ = r.nodeLister.Get(node.Name)
+	}
+	var cachedRevision string
+	if snapshot != nil {
+		cachedRevision = factInputRevision(snapshot, cachedNode)
 	}
 	var ctx context.Context
 	if r.data != nil {
 		ctx = r.data.context()
 	}
 	for _, pod := range pods {
-		r.onFactsPod(pod)
-		if p, ok := pod.(*corev1.Pod); ok && hygon.HasAnyAllocationAnnotation(p, currHygonPrefix) {
+		p, ok := pod.(*corev1.Pod)
+		if !ok || p == nil {
+			continue
+		}
+		if snapshot != nil && factTargetNodeName(p) == node.Name {
+			r.syncPodFactsWithInput(p, snapshot, cachedNode, cachedRevision, nil)
+		} else {
+			r.onFactsPod(p)
+		}
+		if hygon.HasAnyAllocationAnnotation(p, currHygonPrefix) {
 			podNode := cachedNode
 			podNodeGen := nodeGen
 			if target := assignedNodeName(p); target != node.Name {
@@ -125,19 +164,30 @@ func (r *podRepo) onFactsPod(obj interface{}) {
 	r.syncPodFacts(pod, nil)
 }
 
+func factTargetNodeName(pod *corev1.Pod) string {
+	if pod.Spec.NodeName != "" {
+		return pod.Spec.NodeName
+	}
+	return pod.Annotations["hami.io/vgpu-node"]
+}
+
 func (r *podRepo) syncPodFacts(pod *corev1.Pod, beforeCommit func()) {
 	snapshot := r.factsCatalog.Snapshot()
-	nodeName := pod.Spec.NodeName
-	if nodeName == "" {
-		nodeName = pod.Annotations["hami.io/vgpu-node"]
-	}
+	nodeName := factTargetNodeName(pod)
 	var node *corev1.Node
 	if nodeName != "" {
 		node, _ = r.nodeLister.Get(nodeName)
 	}
+	r.syncPodFactsWithInput(pod, snapshot, node, factInputRevision(snapshot, node), beforeCommit)
+}
+
+func (r *podRepo) syncPodFactsWithInput(pod *corev1.Pod, snapshot *devicecatalog.Snapshot, node *corev1.Node, inputRevision string, beforeCommit func()) {
+	if r.facts == nil {
+		return
+	}
+	nodeName := factTargetNodeName(pod)
 	evidence, options := r.hamiFactEvidence(pod, node, snapshot)
 	baseAllocations := evidence.Allocations
-	inputRevision := factInputRevision(snapshot, node)
 	current := func() bool {
 		if !r.isCachedVersion(pod) || r.factsCatalog.Snapshot() != snapshot {
 			return false
@@ -147,7 +197,7 @@ func (r *podRepo) syncPodFacts(pod *corev1.Pod, beforeCommit func()) {
 			if node == nil {
 				return err != nil
 			}
-			if err != nil || cur.UID != node.UID || cur.ResourceVersion != node.ResourceVersion {
+			if err != nil || !sameNodeFactInputs(cur, node, snapshot) {
 				return false
 			}
 		}
@@ -192,11 +242,108 @@ func markIdentityConflict(base []podfacts.AllocationSnapshot) []podfacts.Allocat
 	return out
 }
 
+func isPodFactNodeAnnotation(key, hygonConfiguredKey string) bool {
+	return key == nvidia.RegisterAnnos ||
+		key == hygon.RegisterAnnos ||
+		key == hygon.HCURegisterAnnos ||
+		(hygonConfiguredKey != "" && key == hygonConfiguredKey) ||
+		key == ascend.NodeHamiCoreAnnotation ||
+		key == ascend.NodeENPUAnnotation ||
+		strings.HasPrefix(key, ascend.RegisterAnnotationPrefix)
+}
+
+// sameNodeFactInputs reports whether every Node field read by Pod allocation
+// extraction and decoding is identical between a and b for catalog. It shares
+// the exact field set hashed by factInputRevision so informer update filters,
+// commit guards, and ledger revisions stay consistent.
+func sameNodeFactInputs(a, b *corev1.Node, catalog *devicecatalog.Snapshot) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.UID != b.UID || a.Name != b.Name || !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return false
+	}
+	if !maps.Equal(a.Labels, b.Labels) {
+		return false
+	}
+	hygonConfiguredKey := hygon.ConfiguredRegistrationAnnotation(catalog)
+	for k, av := range a.Annotations {
+		if !isPodFactNodeAnnotation(k, hygonConfiguredKey) {
+			continue
+		}
+		bv, ok := b.Annotations[k]
+		if !ok || av != bv {
+			return false
+		}
+	}
+	for k := range b.Annotations {
+		if !isPodFactNodeAnnotation(k, hygonConfiguredKey) {
+			continue
+		}
+		if _, ok := a.Annotations[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func writeFactLength(h hash.Hash, n int) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(n))
+	_, _ = h.Write(buf[:])
+}
+
+func writeFactString(h hash.Hash, s string) {
+	writeFactLength(h, len(s))
+	_, _ = io.WriteString(h, s)
+}
+
 func factInputRevision(catalog *devicecatalog.Snapshot, node *corev1.Node) string {
 	// Catalog snapshots are immutable. This process-local identity is never
-	// exposed in public output; it detects same-RV configuration reinterpretation.
+	// exposed in public output; it detects configuration or node-registration
+	// reinterpretation without invalidating Pod facts on status heartbeats or
+	// unrelated runtime annotations.
 	if node == nil {
 		return fmt.Sprintf("%p/missing-node", catalog)
 	}
-	return fmt.Sprintf("%p/%s/%s", catalog, node.UID, node.ResourceVersion)
+	h := sha256.New()
+	writeFactString(h, string(node.UID))
+	writeFactString(h, node.Name)
+	if node.CreationTimestamp.IsZero() {
+		_, _ = h.Write([]byte{0})
+	} else {
+		var ts [13]byte
+		ts[0] = 1
+		binary.LittleEndian.PutUint64(ts[1:9], uint64(node.CreationTimestamp.Unix()))
+		binary.LittleEndian.PutUint32(ts[9:13], uint32(node.CreationTimestamp.Nanosecond()))
+		_, _ = h.Write(ts[:])
+	}
+	labelKeys := make([]string, 0, len(node.Labels))
+	for k := range node.Labels {
+		labelKeys = append(labelKeys, k)
+	}
+	slices.Sort(labelKeys)
+	writeFactLength(h, len(labelKeys))
+	for _, k := range labelKeys {
+		writeFactString(h, k)
+		writeFactString(h, node.Labels[k])
+	}
+	hygonConfiguredKey := hygon.ConfiguredRegistrationAnnotation(catalog)
+	annoKeys := make([]string, 0, 4)
+	for k := range node.Annotations {
+		if isPodFactNodeAnnotation(k, hygonConfiguredKey) {
+			annoKeys = append(annoKeys, k)
+		}
+	}
+	slices.Sort(annoKeys)
+	writeFactLength(h, len(annoKeys))
+	for _, k := range annoKeys {
+		writeFactString(h, k)
+		writeFactString(h, node.Annotations[k])
+	}
+	var sum [sha256.Size]byte
+	return fmt.Sprintf("%p/%x", catalog, h.Sum(sum[:0]))
 }
