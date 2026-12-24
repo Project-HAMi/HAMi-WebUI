@@ -9,6 +9,7 @@ import (
 
 	"vgpu/internal/biz"
 	"vgpu/internal/data/prom"
+	"vgpu/internal/provider/ascend"
 	"vgpu/internal/provider/metax"
 	"vgpu/internal/resourceview"
 )
@@ -227,6 +228,71 @@ func (s *MetricsGenerator) containerCoreMetrics(ctx context.Context, q container
 	default:
 		return containerCoreResult{}, fmt.Errorf("%w: %q", errWorkloadTelemetryUnsupported, q.provider)
 	}
+}
+
+func (s *MetricsGenerator) ascendContainerMemoryUsed(ctx context.Context, c *biz.Container, device *biz.DeviceInfo, allocations []biz.ContainerDevice, now time.Time) (float32, error) {
+	if device.Provider != biz.AscendGPUDevice || device.Mode != ascend.VNPUModeHamiCore ||
+		device.NodeName == "" || len(allocations) != 1 || c.Namespace == "" || c.PodName == "" ||
+		c.Name == "" || c.PodUID == "" {
+		return 0, errWorkloadTelemetryUnsupported
+	}
+	// The monitor keys shared memory by Pod UID and container name. A fresh
+	// scrape after restart cannot distinguish a reused region from this process.
+	if c.StartedAt.IsZero() || c.StatusDetail == nil || c.StatusDetail.RestartCount != 0 ||
+		(c.Status != biz.ContainerStatusSuccess && c.Status != biz.ContainerStatusNotReady) {
+		return 0, errWorkloadTelemetryUnsupported
+	}
+	allocation := allocations[0]
+	if allocation.Shape != biz.SplitShapeSoft || allocation.Ascend == nil || !allocation.Ascend.MonitorMemoryIdentity {
+		return 0, errWorkloadTelemetryUnsupported
+	}
+
+	ascendDevices := 0
+	for _, assigned := range c.ContainerDevices {
+		if assigned.Vendor == biz.AscendGPUDevice {
+			ascendDevices++
+		}
+	}
+	if ascendDevices != 1 {
+		return 0, errWorkloadTelemetryUnsupported
+	}
+
+	start := c.StartedAt
+	if c.CreateTime.After(start) {
+		start = c.CreateTime
+	}
+	if start.After(now) {
+		return 0, errNoMetricData
+	}
+	matchers := []prom.Matcher{
+		prom.Eq("namespace", c.Namespace),
+		prom.Eq("pod", c.PodName),
+		prom.Eq("container", c.Name),
+		prom.Eq("device_uuid", allocation.UUID),
+		prom.Eq("node", device.NodeName),
+	}
+	used := prom.Series("hami_vgpu_memory_used_bytes", matchers...)
+	limit := prom.Series("hami_vgpu_memory_limit_bytes", matchers...)
+	// Legacy monitors can publish zeros before initializing shared memory.
+	// A positive limit from the same scrape identifies a usable reading.
+	initialized := prom.And(
+		prom.Cmp(prom.CmpGt, limit, prom.Scalar(0)),
+		prom.Cmp(prom.CmpEq, prom.Timestamp(used), prom.Timestamp(limit)),
+	)
+	current := lifecycleBoundedSeries(used, 0, start.Unix())
+	rows, err := s.queryInstantVector(ctx, prom.And(current, initialized), now)
+	if err != nil {
+		return 0, err
+	}
+	// Multiple series can come from overlapping scrapes. Their attribution is ambiguous.
+	if len(rows) != 1 || rows[0] == nil {
+		return 0, errNoMetricData
+	}
+	bytes := float64(rows[0].Value)
+	if bytes < 0 || math.IsNaN(bytes) || math.IsInf(bytes, 0) || bytes > math.MaxFloat32 {
+		return 0, errNoMetricData
+	}
+	return float32(bytes), nil
 }
 
 func (s *MetricsGenerator) containerMemoryUsed(ctx context.Context, provider, namespace, pod, container, podUUID string, deviceUUIDs []string, hostname string, now, createTime time.Time) (float32, error) {

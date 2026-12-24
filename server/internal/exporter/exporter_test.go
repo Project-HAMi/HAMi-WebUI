@@ -2041,3 +2041,92 @@ func TestGenerateContainerMetricsQueriesDynamicMIGRuntimeUUIDs(t *testing.T) {
 		}
 	})
 }
+
+func TestAscendSoftSliceExportsOnlyMeasuredContainerMemory(t *testing.T) {
+	const (
+		node       = "ascend-node"
+		deviceID   = "device-0"
+		deviceType = "Ascend910B"
+	)
+	for _, tc := range []struct {
+		name, shape, deviceMode                   string
+		unproven, waiting, mixedModels, restarted bool
+		response                                  *testInstantResponse
+		wantQuery, wantUsage                      bool
+		wantMiB                                   float64
+	}{
+		{name: "measured memory", shape: biz.SplitShapeSoft, deviceMode: "hami-core", response: instantValue(1024 * 1024 * 512), wantQuery: true, wantUsage: true, wantMiB: 512},
+		{name: "real zero", shape: biz.SplitShapeSoft, deviceMode: "hami-core", response: instantValue(0), wantQuery: true, wantUsage: true},
+		{name: "missing", shape: biz.SplitShapeSoft, deviceMode: "hami-core", wantQuery: true},
+		{name: "duplicate series", shape: biz.SplitShapeSoft, deviceMode: "hami-core", response: &testInstantResponse{Data: []*testSample{{Value: 0}, {Value: 0}}}, wantQuery: true},
+		{name: "invalid negative sample", shape: biz.SplitShapeSoft, deviceMode: "hami-core", response: instantValue(-1), wantQuery: true},
+		{name: "mixed Ascend models", shape: biz.SplitShapeSoft, deviceMode: "hami-core", mixedModels: true},
+		{name: "ambiguous identity", shape: biz.SplitShapeSoft, deviceMode: "hami-core", unproven: true},
+		{name: "restarted container", shape: biz.SplitShapeSoft, deviceMode: "hami-core", restarted: true},
+		{name: "unstarted container", shape: biz.SplitShapeSoft, deviceMode: "hami-core", waiting: true},
+		{name: "node capability unknown", shape: biz.SplitShapeSoft},
+		{name: "whole card", shape: biz.SplitShapeWhole, deviceMode: "hami-core"},
+		{name: "template", shape: biz.SplitShapeTemplate, deviceMode: "hami-core"},
+		{name: "enpu", shape: biz.SplitShapeENPU, deviceMode: "hami-core"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Unix(1200, 0)
+			container := &biz.Container{
+				Namespace: "research", PodName: "train", Name: "worker", PodUID: "uid", NodeName: node,
+				CreateTime: time.Unix(1000, 0), StartedAt: start,
+				Status: biz.ContainerStatusSuccess, StatusDetail: &biz.ContainerStatusDetail{},
+				ContainerDevices: biz.ContainerDevices{{
+					UUID: deviceID, Type: deviceType, Vendor: biz.AscendGPUDevice, Shape: tc.shape,
+					Usedmem: 4096, Ascend: &biz.AscendFacts{MonitorMemoryIdentity: !tc.unproven},
+				}},
+			}
+			if tc.mixedModels {
+				container.ContainerDevices = append(container.ContainerDevices, biz.ContainerDevice{
+					UUID: "device-1", Type: "Ascend310P", Vendor: biz.AscendGPUDevice, Shape: biz.SplitShapeSoft,
+					Ascend: &biz.AscendFacts{MonitorMemoryIdentity: true},
+				})
+			}
+			if tc.restarted {
+				container.StatusDetail.RestartCount = 1
+			}
+			if tc.waiting {
+				container.StartedAt = time.Time{}
+			}
+			querier := &fakeInstantQuerier{responses: []*testInstantResponse{tc.response}}
+			generator := &MetricsGenerator{
+				nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{{
+					Id: deviceID, AliasId: deviceID, NodeName: node, Type: deviceType, Provider: biz.AscendGPUDevice, Mode: tc.deviceMode,
+				}}}, log.NewStdLogger(io.Discard)),
+				podUsecase:  biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{container}}, log.NewStdLogger(io.Discard)),
+				promQuerier: querier,
+				now:         func() time.Time { return start.Add(time.Minute) },
+				log:         log.NewHelper(log.NewStdLogger(io.Discard)),
+			}
+			t.Cleanup(func() { deleteTrackedTestCells(generator) })
+			if err := generator.GenerateContainerMetrics(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			labels := []string{node, biz.AscendGPUDevice, deviceType, deviceID, "train", "worker", "research"}
+			assertGaugeTracked(t, generator, HamiContainerVmemoryAllocated, append(slices.Clone(labels), "worker:uid"), true)
+			assertGaugeTracked(t, generator, HamiContainerMemoryUsed, labels, tc.wantUsage)
+			assertGaugeTracked(t, generator, HamiContainerMemoryUtil, labels, tc.wantUsage)
+			assertGaugeTracked(t, generator, HamiContainerCoreUsed, labels, false)
+			assertGaugeTracked(t, generator, HamiContainerCoreUtil, labels, false)
+			if tc.wantUsage {
+				assertTrackedGaugeValue(t, generator, HamiContainerMemoryUsed, labels, tc.wantMiB)
+				assertTrackedGaugeValue(t, generator, HamiContainerMemoryUtil, labels, 100*tc.wantMiB/4096)
+			}
+			if len(querier.queries) > 1 || (len(querier.queries) == 1) != tc.wantQuery {
+				t.Fatalf("unexpected queries: %v", querier.queries)
+			}
+			if tc.wantQuery {
+				t.Logf("Ascend memory query: %s", querier.queries[0])
+				for _, term := range []string{"hami_vgpu_memory_used_bytes", "hami_vgpu_memory_limit_bytes", "> (0)", `namespace="research"`, `pod="train"`, `container="worker"`, `device_uuid="device-0"`, `node="ascend-node"`, "timestamp(", ">= (1200)", "=="} {
+					if !strings.Contains(querier.queries[0], term) {
+						t.Errorf("query lacks %q: %s", term, querier.queries[0])
+					}
+				}
+			}
+		})
+	}
+}

@@ -435,6 +435,8 @@ func ascendPodSingleDevice(slots [][]ascend.Device, rawMode string) biz.PodSingl
 					Mode:            facts.Mode,
 					ModeReason:      facts.ModeReason,
 					RawMode:         rawMode,
+
+					MonitorMemoryIdentity: facts.MonitorMemoryIdentity,
 				},
 			})
 		}
