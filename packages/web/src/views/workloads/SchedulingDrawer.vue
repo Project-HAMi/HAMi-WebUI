@@ -273,7 +273,15 @@
                 <dl class="sd-req-list">
                   <div v-for="tile in card.tiles" :key="`${tile.kind}/${tile.name || ''}`" class="sd-req-row" :class="{ 'is-unset': tile.value === null }">
                     <dt :class="{ 'is-mono': tile.kind === 'raw' }">{{ tile.kind === 'raw' ? tile.name : t(`scheduling.resourceKind.${tile.kind}`) }}</dt>
-                    <dd>{{ tile.value ?? t('scheduling.notSet') }}</dd>
+                    <dd>
+                      {{ tile.value ?? t('scheduling.notSet') }}
+                      <template v-if="tile.ascendTemplate">
+                        &middot; {{ t('scheduling.ascendTemplate', { name: tile.ascendTemplate.name }) }}
+                        <template v-if="tile.ascendTemplate.aiCorePercent != null">
+                          &middot; {{ t('scheduling.ascendTemplateAICore', { value: tile.ascendTemplate.aiCorePercent }) }}
+                        </template>
+                      </template>
+                    </dd>
                   </div>
                 </dl>
               </div>

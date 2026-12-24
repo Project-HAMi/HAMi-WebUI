@@ -58,6 +58,12 @@ type SchedulingContainerRequest struct {
 
 type SchedulingResource struct {
 	Name, Value, Unit, Kind, Vendor string
+	AscendTemplate                  *SchedulingAscendTemplate
+}
+
+type SchedulingAscendTemplate struct {
+	Name          string
+	AICorePercent *int32
 }
 
 type SchedulingConstraint struct{ Name, Value, Kind string }

@@ -175,6 +175,109 @@ func TestSchedulingResourcesRetainPerContainerSemanticsAndAliases(t *testing.T) 
 	}
 }
 
+func TestSchedulingAscendTemplateMatchesExactHardSplitLimit(t *testing.T) {
+	const countName = "example.com/custom-npu"
+	const memoryName = "example.com/custom-memory"
+	model := devicecatalog.AscendModel{
+		CommonWord: "CustomNPU", ResourceName: countName, ResourceMemoryName: memoryName,
+		MemoryAllocatable: 32, MemoryCapacity: 32, MemoryFactor: 1, AICore: 20,
+		Templates: []devicecatalog.AscendTemplate{{Name: "small", Memory: 8, AICore: 5}},
+	}
+	percent, largePercent := int32(25), int32(50)
+	repo := schedulingTestRepo(t, fake.NewSimpleClientset())
+	for _, tc := range []struct {
+		name, mode, memory string
+		adjust             func(*devicecatalog.Snapshot, *corev1.ResourceRequirements)
+		wantTemplate       bool
+		wantScaledMemory   string
+		wantPercent        *int32
+	}{
+		{name: "unique custom template", mode: ascend.ModeTemplate, memory: "8", wantTemplate: true, wantPercent: &percent},
+		{name: "scaled target differs from raw match", mode: ascend.ModeTemplate, memory: "8", wantTemplate: true, wantPercent: &percent, wantScaledMemory: "16", adjust: func(s *devicecatalog.Snapshot, _ *corev1.ResourceRequirements) {
+			m := s.Ascend[model.CommonWord]
+			m.MemoryFactor = 2
+			m.Templates = []devicecatalog.AscendTemplate{{Name: "raw-match", Memory: 8, AICore: 4}, {Name: "small", Memory: 16, AICore: 5}}
+			s.Ascend[model.CommonWord] = m
+		}},
+		{name: "large configured core totals", mode: ascend.ModeTemplate, memory: "8", wantTemplate: true, wantPercent: &largePercent, adjust: func(s *devicecatalog.Snapshot, _ *corev1.ResourceRequirements) {
+			m := s.Ascend[model.CommonWord]
+			m.AICore = 100_000_000
+			m.Templates = []devicecatalog.AscendTemplate{{Name: "small", Memory: 8, AICore: 50_000_000}}
+			s.Ascend[model.CommonWord] = m
+		}},
+		{name: "compute unavailable", mode: ascend.ModeTemplate, memory: "8", wantTemplate: true, adjust: func(s *devicecatalog.Snapshot, _ *corev1.ResourceRequirements) {
+			m := s.Ascend[model.CommonWord]
+			m.AICore = 0
+			s.Ascend[model.CommonWord] = m
+		}},
+		{name: "ambiguous mode", memory: "8"},
+		{name: "soft mode", mode: ascend.VNPUModeHamiCore, memory: "8"},
+		{name: "enpu mode", mode: ascend.VNPUModeENPU, memory: "8"},
+		{name: "unrounded request", mode: ascend.ModeTemplate, memory: "7"},
+		{name: "whole card", mode: ascend.ModeTemplate, memory: "32"},
+		{name: "requests only", mode: ascend.ModeTemplate, memory: "8", adjust: func(_ *devicecatalog.Snapshot, r *corev1.ResourceRequirements) {
+			r.Requests = r.Limits
+			r.Limits = nil
+		}},
+		{name: "zero count", mode: ascend.ModeTemplate, memory: "8", adjust: func(_ *devicecatalog.Snapshot, r *corev1.ResourceRequirements) {
+			r.Limits[countName] = resource.MustParse("0")
+		}},
+		{name: "multiple devices", mode: ascend.ModeTemplate, memory: "8", adjust: func(_ *devicecatalog.Snapshot, r *corev1.ResourceRequirements) {
+			r.Limits[countName] = resource.MustParse("2")
+		}},
+		{name: "910C module pair", mode: ascend.ModeTemplate, memory: "8", wantTemplate: true, wantPercent: &percent, adjust: func(s *devicecatalog.Snapshot, r *corev1.ResourceRequirements) {
+			delete(s.Ascend, model.CommonWord)
+			pair := model
+			pair.CommonWord, pair.SuperPod = "Ascend910C", true
+			s.Ascend[pair.CommonWord] = pair
+			r.Limits[countName] = resource.MustParse("2")
+		}},
+		{name: "duplicate sizes", mode: ascend.ModeTemplate, memory: "8", adjust: func(s *devicecatalog.Snapshot, _ *corev1.ResourceRequirements) {
+			m := s.Ascend[model.CommonWord]
+			m.Templates = []devicecatalog.AscendTemplate{m.Templates[0], {Name: "other", Memory: 8, AICore: 4}}
+			s.Ascend[model.CommonWord] = m
+		}},
+		{name: "shared resource key with two matching models", mode: ascend.ModeTemplate, memory: "8", adjust: func(s *devicecatalog.Snapshot, r *corev1.ResourceRequirements) {
+			other := model
+			other.CommonWord, other.ResourceName = "Other", "example.com/other-npu"
+			s.Ascend[other.CommonWord] = other
+			r.Limits[corev1.ResourceName(other.ResourceName)] = resource.MustParse("1")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := schedulingTestPod("p", "u")
+			pod.Annotations = map[string]string{ascend.VNPUModeAnnotation: tc.mode}
+			pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				countName: resource.MustParse("1"), memoryName: resource.MustParse(tc.memory),
+			}}
+			snapshot := &devicecatalog.Snapshot{State: devicecatalog.StateLoaded, Ascend: map[string]devicecatalog.AscendModel{model.CommonWord: model}}
+			if tc.adjust != nil {
+				tc.adjust(snapshot, &pod.Spec.Containers[0].Resources)
+			}
+			resources := mergeSchedulingResources(defaultSchedulingResourceMap, snapshot)
+			result := repo.schedulingPodViewWith(pod, true, snapshot, resources)
+			for _, item := range result.Requests[0].Resources {
+				if item.Name != memoryName {
+					continue
+				}
+				var want *biz.SchedulingAscendTemplate
+				if tc.wantTemplate {
+					want = &biz.SchedulingAscendTemplate{Name: "small", AICorePercent: tc.wantPercent}
+				}
+				wantValue := tc.memory
+				if tc.wantScaledMemory != "" {
+					wantValue = tc.wantScaledMemory
+				}
+				if !reflect.DeepEqual(item.AscendTemplate, want) || item.Value != wantValue || item.Unit != "MiB" {
+					t.Fatalf("memory resource = %#v, want template %#v and scaled MiB", item, want)
+				}
+				return
+			}
+			t.Fatalf("memory resource missing: %#v", result.Requests)
+		})
+	}
+}
+
 func TestSchedulingReasonsAreKnownTokensAndKeepConditionTime(t *testing.T) {
 	resources, _ := schedulingResources(nil)
 	for _, tc := range []struct{ message, codes, source string }{

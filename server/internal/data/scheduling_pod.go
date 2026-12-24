@@ -15,6 +15,7 @@ import (
 	"vgpu/internal/conf"
 	"vgpu/internal/devicecatalog"
 	"vgpu/internal/podfacts"
+	"vgpu/internal/provider/ascend"
 	"vgpu/internal/provider/util"
 
 	kratoserrors "github.com/go-kratos/kratos/v2/errors"
@@ -458,8 +459,9 @@ func (r *podRepo) schedulingPodViewWith(pod *corev1.Pod, detail bool, snapshot *
 	} else if result.Stage == "waiting" && len(result.ReasonCodes) == 0 {
 		result.ReasonCodes = []string{"NoFeedback"}
 	}
+	vnpuMode := pod.Annotations[ascend.VNPUModeAnnotation]
 	for _, ctr := range pod.Spec.Containers {
-		if request := schedulingContainerRequestWith(ctr, "regular", snapshot, resourceNames); len(request.Resources) > 0 {
+		if request := schedulingContainerRequestWith(ctr, "regular", snapshot, resourceNames, vnpuMode); len(request.Resources) > 0 {
 			request.Status, request.StatusDetail = schedulingContainerStatus(pod, ctr, "regular")
 			result.Requests = append(result.Requests, request)
 		}
@@ -469,7 +471,7 @@ func (r *podRepo) schedulingPodViewWith(pod *corev1.Pod, detail bool, snapshot *
 		if ctr.RestartPolicy != nil && *ctr.RestartPolicy == corev1.ContainerRestartPolicyAlways {
 			kind = "sidecar"
 		}
-		if request := schedulingContainerRequestWith(ctr, kind, snapshot, resourceNames); len(request.Resources) > 0 {
+		if request := schedulingContainerRequestWith(ctr, kind, snapshot, resourceNames, vnpuMode); len(request.Resources) > 0 {
 			request.Status, request.StatusDetail = schedulingContainerStatus(pod, ctr, kind)
 			result.Requests = append(result.Requests, request)
 		}
@@ -524,7 +526,7 @@ func schedulingContainerStatus(pod *corev1.Pod, ctr corev1.Container, kind strin
 
 // schedulingContainerRequestWith matches HAMi's resource precedence by reading
 // Limits first and falling back to Requests for omitted keys.
-func schedulingContainerRequestWith(ctr corev1.Container, kind string, snapshot *devicecatalog.Snapshot, resourceNames map[corev1.ResourceName]struct{}) biz.SchedulingContainerRequest {
+func schedulingContainerRequestWith(ctr corev1.Container, kind string, snapshot *devicecatalog.Snapshot, resourceNames map[corev1.ResourceName]struct{}, vnpuMode string) biz.SchedulingContainerRequest {
 	result := biz.SchedulingContainerRequest{Container: ctr.Name, ContainerKind: kind}
 	var seen map[corev1.ResourceName]struct{}
 	for name, quantity := range ctr.Resources.Limits {
@@ -546,7 +548,67 @@ func schedulingContainerRequestWith(ctr corev1.Container, kind string, snapshot 
 		}
 		result.Resources = append(result.Resources, schedulingResource(snapshot, name, quantity))
 	}
+	// Without an explicit mode, HAMi can resolve the request per candidate node.
+	if vnpuMode == ascend.ModeTemplate && snapshot.Loaded() {
+		for i := range result.Resources {
+			item := &result.Resources[i]
+			if item.Vendor == "Ascend" && item.Kind == "memory" {
+				item.AscendTemplate = schedulingAscendTemplate(snapshot, ctr.Resources.Limits, item.Name, item.Value)
+			}
+		}
+	}
 	sort.Slice(result.Resources, func(i, j int) bool { return result.Resources[i].Name < result.Resources[j].Name })
+	return result
+}
+
+func schedulingAscendTemplate(snapshot *devicecatalog.Snapshot, limits corev1.ResourceList, memoryName, valueMiB string) *biz.SchedulingAscendTemplate {
+	if _, declared := limits[corev1.ResourceName(memoryName)]; !declared {
+		return nil
+	}
+	// HAMi selects the final template using allocated memory after memoryFactor.
+	memory, err := strconv.ParseInt(valueMiB, 10, 64)
+	if err != nil || memory <= 0 {
+		return nil
+	}
+
+	var model *devicecatalog.AscendModel
+	var count resource.Quantity
+	for _, candidate := range snapshot.Ascend {
+		request, declared := limits[corev1.ResourceName(candidate.ResourceName)]
+		if candidate.ResourceMemoryName != memoryName || !declared || request.Sign() <= 0 {
+			continue
+		}
+		if model != nil {
+			return nil
+		}
+		model, count = &candidate, request
+	}
+	devices, exact := count.AsInt64()
+	// HAMi can expand a one-device Ascend910C SuperPod request to two NPUs.
+	if model == nil || !exact || (devices != 1 && (devices != 2 || !model.PairsModules())) || memory == model.MemoryAllocatable {
+		return nil
+	}
+
+	var matched *devicecatalog.AscendTemplate
+	for _, template := range model.Templates {
+		if template.Memory != memory {
+			continue
+		}
+		if matched != nil {
+			return nil
+		}
+		matched = &template
+	}
+	if matched == nil {
+		return nil
+	}
+
+	result := &biz.SchedulingAscendTemplate{Name: matched.Name}
+	if matched.AICore <= model.AICore {
+		if percent, known := model.ComputeShare(*matched); known {
+			result.AICorePercent = &percent
+		}
+	}
 	return result
 }
 
