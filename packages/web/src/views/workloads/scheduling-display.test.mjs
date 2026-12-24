@@ -586,6 +586,21 @@ test('GPU requests compose fixed tiles and mark unset values', () => {
   assert.deepEqual(getWorkloadRequestTotals(ascend), { count: 1, cores: null, memoryMiB: 16384 });
 });
 
+test('Ascend template detail appears on the memory tile without changing the requested totals', () => {
+  const ascendTemplate = { name: 'small', aiCorePercent: 25 };
+  const memory = { name: 'example.com/npu-memory', value: '8192', unit: 'MiB', kind: 'memory', vendor: 'Ascend', ascendTemplate };
+  const count = { name: 'example.com/npu', value: '1', kind: 'count', vendor: 'Ascend' };
+  const request = { resources: [count, memory] };
+  assert.deepEqual(getSchedulingRequestTiles(request).find((tile) => tile.kind === 'memory'), {
+    kind: 'memory', value: '8 GiB', vendor: 'Ascend', ascendTemplate,
+  });
+  assert.deepEqual(getWorkloadRequestTotals(request), { count: 1, cores: null, memoryMiB: 8192 });
+  const mixed = { resources: [count, memory, { name: 'nvidia.com/gpu', value: '1', kind: 'count', vendor: 'NVIDIA' }] };
+  assert.deepEqual(getSchedulingRequestTiles(mixed).find((tile) => tile.name === memory.name), {
+    kind: 'raw', name: memory.name, value: '8 GiB', ascendTemplate,
+  });
+});
+
 test('scheduling constraints become readable groups and keep unparsed values', () => {
   const affinity = {
     nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [

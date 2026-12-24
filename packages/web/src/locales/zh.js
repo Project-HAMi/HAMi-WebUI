@@ -172,6 +172,8 @@ export default {
     eventType: { Warning: '警告', Normal: '正常' },
     recordCount: '{count} 条', withMode: '{name}（{mode}）',
     notSet: '未设置',
+    ascendTemplate: '模板 {name}',
+    ascendTemplateAICore: '{value}% AI Core',
     check: {
       allocation: '已绑定节点但未发现 HAMi 分配记录，请核对调度器接入与设备插件。',
       preallocated: '已预选节点并等待绑定；若长时间停留，请核对节点锁（hami.io/mutex.lock）与调度器日志。',

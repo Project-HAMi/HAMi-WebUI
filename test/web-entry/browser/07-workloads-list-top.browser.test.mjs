@@ -677,6 +677,46 @@ test('workload keywords search after a pause, at once on Enter or clear, and not
   })
 })
 
+test('scheduling drawer shows Ascend template details while keeping unmatched memory visible', async() => {
+  const target = await suite.getTarget()
+  await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {
+    await page.route('**/api/v1/workloads/dep-ascend*', (route) => route.fulfill({
+      json: makeWorkloadDetail({
+        uid: 'dep-ascend', name: 'custom-npu', namespace: 'training', status: 'pending',
+        pods: [makePod({
+          podUid: 'pod-ascend', name: 'custom-npu-0', namespace: 'training', status: 'pending',
+          scheduling: { uid: 'pod-ascend', name: 'custom-npu-0', namespace: 'training', stage: 'unschedulable', schedulerName: 'hami-scheduler' },
+          containers: [makeContainer({ name: 'workload', status: 'pending', allocationState: 'requested_unobserved' })],
+        })],
+      }),
+    }))
+    const count = { name: 'example.com/npu', kind: 'count', vendor: 'Ascend', value: '1' }
+    const memory = { name: 'example.com/npu-memory', kind: 'memory', vendor: 'Ascend', unit: 'MiB' }
+    await page.route('**/api/v1/scheduling/pods/training/custom-npu-0*', (route) => route.fulfill({
+      json: {
+        pod: {
+          uid: 'pod-ascend', name: 'custom-npu-0', namespace: 'training', stage: 'waiting', schedulerName: 'hami-scheduler',
+          requests: [
+            { container: 'workload', containerKind: 'regular', resources: [
+              count, { ...memory, value: '8192', ascendTemplate: { name: 'small', aiCorePercent: 25 } },
+            ] },
+            { container: 'setup', containerKind: 'init', resources: [count, { ...memory, value: '4096' }] },
+          ],
+        },
+        eventStatus: 'empty', events: [],
+      },
+    }))
+
+    await page.goto(`${target}${basePath}workloads/dep-ascend`, { waitUntil: 'domcontentloaded' })
+    await page.locator('.topology-pod', { hasText: 'custom-npu-0' }).click()
+    await page.locator('.workload-inspector').getByRole('button', { name: 'Check scheduling', exact: true }).click()
+    const details = page.getByRole('dialog').getByTestId('sd-constraints')
+    if (await details.getAttribute('open') === null) await details.locator('summary').click()
+    await details.getByText(/8 GiB.*Template small.*25% AI Core/).waitFor()
+    await details.getByText('4 GiB', { exact: true }).waitFor()
+  })
+})
+
 test('pending scheduling drawer stays open on 200 and view toggle failure clears stale rows', async() => {
   const target = await suite.getTarget()
   await suite.withPage({ locale: 'en-US', viewport: { width: 1440, height: 1000 } }, async(page) => {

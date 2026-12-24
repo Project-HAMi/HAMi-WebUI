@@ -75,9 +75,9 @@ func schedulingPodReply(pod *biz.SchedulingPod) *pb.SchedulingPod {
 		HasUnrecognizedClauses: pod.HasUnrecognizedClauses, Gates: pod.Gates,
 		Preallocated: pod.Preallocated, PreallocatedNode: pod.PreallocatedNode, BindPhase: pod.BindPhase,
 		LastFeedbackAt: schedulingTime(pod.LastFeedbackAt), BindFailureAt: schedulingTime(pod.BindFailureAt),
-		BindFailureMessage: pod.BindFailureMessage,
+		BindFailureMessage:  pod.BindFailureMessage,
 		AllocatedContainers: pod.AllocatedContainers,
-		Requests: []*pb.SchedulingContainerRequest{}, Constraints: []*pb.SchedulingConstraint{},
+		Requests:            []*pb.SchedulingContainerRequest{}, Constraints: []*pb.SchedulingConstraint{},
 		ReasonBreakdown: []*pb.SchedulingReasonBreakdown{},
 	}
 	for _, entry := range pod.ReasonBreakdown {
@@ -95,7 +95,11 @@ func schedulingPodReply(pod *biz.SchedulingPod) *pb.SchedulingPod {
 	for _, request := range pod.Requests {
 		item := &pb.SchedulingContainerRequest{Container: request.Container, ContainerKind: request.ContainerKind}
 		for _, resource := range request.Resources {
-			item.Resources = append(item.Resources, &pb.SchedulingResource{Name: resource.Name, Value: resource.Value, Unit: resource.Unit, Kind: resource.Kind, Vendor: resource.Vendor})
+			entry := &pb.SchedulingResource{Name: resource.Name, Value: resource.Value, Unit: resource.Unit, Kind: resource.Kind, Vendor: resource.Vendor}
+			if template := resource.AscendTemplate; template != nil {
+				entry.AscendTemplate = &pb.SchedulingAscendTemplate{Name: template.Name, AiCorePercent: template.AICorePercent}
+			}
+			item.Resources = append(item.Resources, entry)
 		}
 		result.Requests = append(result.Requests, item)
 	}

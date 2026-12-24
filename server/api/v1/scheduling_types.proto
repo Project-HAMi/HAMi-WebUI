@@ -91,6 +91,13 @@ message SchedulingResource {
   string kind = 4;
   // Provider of a classified resource, such as NVIDIA or Ascend.
   string vendor = 5;
+  // Present when the memory request uniquely matches a configured Ascend template.
+  optional SchedulingAscendTemplate ascend_template = 6;
+}
+
+message SchedulingAscendTemplate {
+  string name = 1;
+  optional int32 ai_core_percent = 2;
 }
 
 message SchedulingConstraint {

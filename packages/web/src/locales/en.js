@@ -172,6 +172,8 @@ export default {
     eventType: { Warning: 'Warning', Normal: 'Normal' },
     recordCount: '{count} record | {count} records', withMode: '{name} ({mode})',
     notSet: 'Not set',
+    ascendTemplate: 'Template {name}',
+    ascendTemplateAICore: '{value}% AI Core',
     check: {
       allocation: 'Assigned to a node without a HAMi allocation record; check scheduler integration and the node device plugin.',
       preallocated: 'Preselected a node and awaiting bind; if this persists, check node lock (hami.io/mutex.lock) and bind logs.',

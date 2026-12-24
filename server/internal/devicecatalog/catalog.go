@@ -2,6 +2,7 @@
 package devicecatalog
 
 import (
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -447,5 +448,10 @@ func (m AscendModel) ComputeShare(template AscendTemplate) (int32, bool) {
 	if m.AICore <= 0 || template.AICore <= 0 {
 		return 0, false
 	}
-	return (template.AICore*100 + m.AICore/2) / m.AICore, true
+	total := int64(m.AICore)
+	percent := (int64(template.AICore)*100 + total/2) / total
+	if percent > math.MaxInt32 {
+		return 0, false
+	}
+	return int32(percent), true
 }

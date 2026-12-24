@@ -613,6 +613,10 @@ export const getSchedulingDetailError = (error) => {
   return 'loadFailed';
 };
 
+const schedulingTemplateDetail = (resource) => resource?.ascendTemplate?.name
+  ? { ascendTemplate: resource.ascendTemplate }
+  : {};
+
 export const getSchedulingRequestTiles = (request = {}) => {
   const resources = request.resources || [];
   const tiles = [];
@@ -624,7 +628,11 @@ export const getSchedulingRequestTiles = (request = {}) => {
       // When raw resources are also declared (such as scaled memory keys), omit unset
       // structured placeholders so the UI never contradicts a declared raw memory request.
       if (hasRaw && !resource) continue;
-      tiles.push({ kind, value: resource ? formatSchedulingResource(resource) : null, ...(resource?.vendor ? { vendor: resource.vendor } : {}) });
+      tiles.push({
+        kind, value: resource ? formatSchedulingResource(resource) : null,
+        ...(resource?.vendor ? { vendor: resource.vendor } : {}),
+        ...schedulingTemplateDetail(resource),
+      });
     }
     for (const resource of resources.filter((item) => item.kind === 'raw')) {
       tiles.push({ kind: 'raw', name: resource.name, value: formatSchedulingResource(resource) });
@@ -632,7 +640,7 @@ export const getSchedulingRequestTiles = (request = {}) => {
     return tiles;
   }
   for (const resource of resources) {
-    tiles.push({ kind: 'raw', name: resource.name, value: formatSchedulingResource(resource) });
+    tiles.push({ kind: 'raw', name: resource.name, value: formatSchedulingResource(resource), ...schedulingTemplateDetail(resource) });
   }
   return tiles;
 };
