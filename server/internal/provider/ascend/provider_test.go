@@ -220,6 +220,7 @@ func TestENPUNodeSplitModeAndSoftSliceDevcoreBudget(t *testing.T) {
 		annotations     map[string]string
 		snapshot        *devicecatalog.Snapshot
 		wantMode        string
+		wantHamiCore    bool
 		wantDevcore     int32
 		wantUnavailable bool
 		wantShare       string
@@ -253,10 +254,11 @@ func TestENPUNodeSplitModeAndSoftSliceDevcoreBudget(t *testing.T) {
 				NodeENPUAnnotation:                  "true",
 				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":20,"type":"Ascend910B3","health":true}]`,
 			},
-			snapshot:    templateCatalog,
-			wantMode:    "",
-			wantDevcore: 100,
-			wantShare:   "1",
+			snapshot:     templateCatalog,
+			wantMode:     "",
+			wantHamiCore: true,
+			wantDevcore:  100,
+			wantShare:    "1",
 		},
 		{
 			name: "bare node inherits hamiVnpuMode enpu across both decoder and inventory dialect",
@@ -315,14 +317,14 @@ func TestENPUNodeSplitModeAndSoftSliceDevcoreBudget(t *testing.T) {
 			wantShare:       "",
 		},
 		{
-			name: "zero devcore on dual-capability node stays unavailable even with empty mode",
+			name: "zero devcore on dual-capability node inheriting HAMi-core stays unavailable with empty mode",
 			annotations: map[string]string{
-				NodeHamiCoreAnnotation:              "true",
 				NodeENPUAnnotation:                  "true",
 				"hami.io/node-register-Ascend910B3": `[{"id":"B3-0","count":8,"devmem":65536,"devcore":0,"type":"Ascend910B3","health":true}]`,
 			},
-			snapshot:        templateCatalog,
+			snapshot:        &devicecatalog.Snapshot{State: devicecatalog.StateLoaded, HamiVnpuMode: VNPUModeHamiCore},
 			wantMode:        "",
+			wantHamiCore:    true,
 			wantDevcore:     0,
 			wantUnavailable: true,
 			wantShare:       "",
@@ -333,6 +335,9 @@ func TestENPUNodeSplitModeAndSoftSliceDevcoreBudget(t *testing.T) {
 			devices, err := decodeRegisteredDevices(node, tt.snapshot)
 			if err != nil || len(devices) != 1 || devices[0].Mode != tt.wantMode || devices[0].Devcore != tt.wantDevcore || devices[0].CoreCapacityUnavailable != tt.wantUnavailable {
 				t.Fatalf("decodeRegisteredDevices = %+v, err = %v, want mode=%q devcore=%d unavailable=%v", devices, err, tt.wantMode, tt.wantDevcore, tt.wantUnavailable)
+			}
+			if got, want := devices[0].AscendHamiCoreEnabled, tt.wantHamiCore; got != want {
+				t.Fatalf("AscendHamiCoreEnabled = %v, want %v", got, want)
 			}
 			inv := NewDialect().ExtractNode(node, tt.snapshot, true, nil, time.Now())
 			if len(inv.Devices) != 1 || inv.Devices[0].Mode != tt.wantMode {

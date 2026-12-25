@@ -9,7 +9,6 @@ import (
 
 	"vgpu/internal/biz"
 	"vgpu/internal/data/prom"
-	"vgpu/internal/provider/ascend"
 	"vgpu/internal/provider/metax"
 	"vgpu/internal/resourceview"
 )
@@ -231,7 +230,7 @@ func (s *MetricsGenerator) containerCoreMetrics(ctx context.Context, q container
 }
 
 func (s *MetricsGenerator) ascendContainerMemoryUsed(ctx context.Context, c *biz.Container, device *biz.DeviceInfo, allocations []biz.ContainerDevice, now time.Time) (float32, error) {
-	if device.Provider != biz.AscendGPUDevice || device.Mode != ascend.VNPUModeHamiCore ||
+	if device.Provider != biz.AscendGPUDevice || !device.AscendHamiCoreEnabled ||
 		device.NodeName == "" || len(allocations) != 1 || c.Namespace == "" || c.PodName == "" ||
 		c.Name == "" || c.PodUID == "" {
 		return 0, errWorkloadTelemetryUnsupported

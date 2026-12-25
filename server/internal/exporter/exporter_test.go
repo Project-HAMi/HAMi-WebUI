@@ -2050,24 +2050,28 @@ func TestAscendSoftSliceExportsOnlyMeasuredContainerMemory(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, shape, deviceMode                   string
+		hamiCore                                  bool
 		unproven, waiting, mixedModels, restarted bool
 		response                                  *testInstantResponse
 		wantQuery, wantUsage                      bool
 		wantMiB                                   float64
 	}{
-		{name: "measured memory", shape: biz.SplitShapeSoft, deviceMode: "hami-core", response: instantValue(1024 * 1024 * 512), wantQuery: true, wantUsage: true, wantMiB: 512},
-		{name: "real zero", shape: biz.SplitShapeSoft, deviceMode: "hami-core", response: instantValue(0), wantQuery: true, wantUsage: true},
-		{name: "missing", shape: biz.SplitShapeSoft, deviceMode: "hami-core", wantQuery: true},
-		{name: "duplicate series", shape: biz.SplitShapeSoft, deviceMode: "hami-core", response: &testInstantResponse{Data: []*testSample{{Value: 0}, {Value: 0}}}, wantQuery: true},
-		{name: "invalid negative sample", shape: biz.SplitShapeSoft, deviceMode: "hami-core", response: instantValue(-1), wantQuery: true},
-		{name: "mixed Ascend models", shape: biz.SplitShapeSoft, deviceMode: "hami-core", mixedModels: true},
-		{name: "ambiguous identity", shape: biz.SplitShapeSoft, deviceMode: "hami-core", unproven: true},
-		{name: "restarted container", shape: biz.SplitShapeSoft, deviceMode: "hami-core", restarted: true},
-		{name: "unstarted container", shape: biz.SplitShapeSoft, deviceMode: "hami-core", waiting: true},
+		{name: "measured memory", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, response: instantValue(1024 * 1024 * 512), wantQuery: true, wantUsage: true, wantMiB: 512},
+		{name: "real zero", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, response: instantValue(0), wantQuery: true, wantUsage: true},
+		{name: "missing", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, wantQuery: true},
+		{name: "duplicate series", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, response: &testInstantResponse{Data: []*testSample{{Value: 0}, {Value: 0}}}, wantQuery: true},
+		{name: "invalid negative sample", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, response: instantValue(-1), wantQuery: true},
+		{name: "mixed Ascend models", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, mixedModels: true},
+		{name: "ambiguous identity", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, unproven: true},
+		{name: "restarted container", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, restarted: true},
+		{name: "unstarted container", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, waiting: true},
+		{name: "dual-capability node with HAMi-core workload", shape: biz.SplitShapeSoft, hamiCore: true, response: instantValue(1024 * 1024 * 512), wantQuery: true, wantUsage: true, wantMiB: 512},
+		{name: "dual-capability node with ENPU workload", shape: biz.SplitShapeENPU, hamiCore: true},
+		{name: "ENPU-only node with soft allocation", shape: biz.SplitShapeSoft, deviceMode: "enpu"},
 		{name: "node capability unknown", shape: biz.SplitShapeSoft},
-		{name: "whole card", shape: biz.SplitShapeWhole, deviceMode: "hami-core"},
-		{name: "template", shape: biz.SplitShapeTemplate, deviceMode: "hami-core"},
-		{name: "enpu", shape: biz.SplitShapeENPU, deviceMode: "hami-core"},
+		{name: "whole card", shape: biz.SplitShapeWhole, deviceMode: "hami-core", hamiCore: true},
+		{name: "template", shape: biz.SplitShapeTemplate, deviceMode: "hami-core", hamiCore: true},
+		{name: "enpu", shape: biz.SplitShapeENPU, deviceMode: "hami-core", hamiCore: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Unix(1200, 0)
@@ -2095,7 +2099,7 @@ func TestAscendSoftSliceExportsOnlyMeasuredContainerMemory(t *testing.T) {
 			querier := &fakeInstantQuerier{responses: []*testInstantResponse{tc.response}}
 			generator := &MetricsGenerator{
 				nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{{
-					Id: deviceID, AliasId: deviceID, NodeName: node, Type: deviceType, Provider: biz.AscendGPUDevice, Mode: tc.deviceMode,
+					Id: deviceID, AliasId: deviceID, NodeName: node, Type: deviceType, Provider: biz.AscendGPUDevice, Mode: tc.deviceMode, AscendHamiCoreEnabled: tc.hamiCore,
 				}}}, log.NewStdLogger(io.Discard)),
 				podUsecase:  biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{container}}, log.NewStdLogger(io.Discard)),
 				promQuerier: querier,
