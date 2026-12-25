@@ -156,6 +156,11 @@ type fakePodRepo struct {
 
 	containers []*biz.Container
 	err        error
+	stalePod   bool
+}
+
+func (f *fakePodRepo) MatchesLiveContainer(context.Context, *biz.Container) (bool, error) {
+	return !f.stalePod, nil
 }
 
 func (f *fakePodRepo) ListAll(context.Context) ([]*biz.Container, error) {
@@ -2050,13 +2055,14 @@ func TestAscendSoftSliceExportsOnlyMeasuredContainerMemory(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, shape, deviceMode                   string
-		hamiCore                                  bool
+		hamiCore, stalePod                        bool
 		unproven, waiting, mixedModels, restarted bool
 		response                                  *testInstantResponse
 		wantQuery, wantUsage                      bool
 		wantMiB                                   float64
 	}{
 		{name: "measured memory", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, response: instantValue(1024 * 1024 * 512), wantQuery: true, wantUsage: true, wantMiB: 512},
+		{name: "cached predecessor", shape: biz.SplitShapeSoft, hamiCore: true, stalePod: true, response: instantValue(1024 * 1024 * 512), wantQuery: true},
 		{name: "real zero", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, response: instantValue(0), wantQuery: true, wantUsage: true},
 		{name: "missing", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, wantQuery: true},
 		{name: "duplicate series", shape: biz.SplitShapeSoft, deviceMode: "hami-core", hamiCore: true, response: &testInstantResponse{Data: []*testSample{{Value: 0}, {Value: 0}}}, wantQuery: true},
@@ -2101,7 +2107,7 @@ func TestAscendSoftSliceExportsOnlyMeasuredContainerMemory(t *testing.T) {
 				nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{{
 					Id: deviceID, AliasId: deviceID, NodeName: node, Type: deviceType, Provider: biz.AscendGPUDevice, Mode: tc.deviceMode, AscendHamiCoreEnabled: tc.hamiCore,
 				}}}, log.NewStdLogger(io.Discard)),
-				podUsecase:  biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{container}}, log.NewStdLogger(io.Discard)),
+				podUsecase:  biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{container}, stalePod: tc.stalePod}, log.NewStdLogger(io.Discard)),
 				promQuerier: querier,
 				now:         func() time.Time { return start.Add(time.Minute) },
 				log:         log.NewHelper(log.NewStdLogger(io.Discard)),

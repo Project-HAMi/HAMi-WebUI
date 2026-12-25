@@ -217,6 +217,17 @@ func (uc *PodUseCase) GetPodOwnerMeta(ctx context.Context, podUID string) (PodOw
 	return PodOwnerMeta{}, false, nil
 }
 
+// MatchesLiveContainer checks a cached workload against the live Kubernetes API.
+func (uc *PodUseCase) MatchesLiveContainer(ctx context.Context, container *Container) (bool, error) {
+	reader, ok := uc.repo.(interface {
+		MatchesLiveContainer(context.Context, *Container) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	return reader.MatchesLiveContainer(ctx, container)
+}
+
 func (uc *PodUseCase) ListAllContainers(ctx context.Context) ([]*Container, error) {
 	return uc.repo.ListAll(ctx)
 }

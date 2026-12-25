@@ -837,9 +837,10 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 	}
 	migAttr := s.prepareMigContainerAttribution(deviceInfos, containers, nodeUIDByName, cycleNow)
 	type ascendMemoryRead struct {
-		query  prom.Expr
-		labels []string
-		quota  int32
+		query     prom.Expr
+		labels    []string
+		quota     int32
+		container *biz.Container
 	}
 	var ascendReads []ascendMemoryRead
 	matched := make([][]bool, len(containers))
@@ -968,7 +969,7 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			labels := []string{device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace}
 			if provider == biz.AscendGPUDevice {
 				if query := ascendContainerMemoryQuery(c, device, matchedDevs, cycleNow()); !query.IsZero() {
-					ascendReads = append(ascendReads, ascendMemoryRead{query: query, labels: labels, quota: memory})
+					ascendReads = append(ascendReads, ascendMemoryRead{query: query, labels: labels, quota: memory, container: c})
 				}
 				continue
 			}
@@ -1062,7 +1063,18 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 				s.recordTelemetryError(ctx, fmt.Errorf("memory query budget exhausted for Ascend: %w", context.DeadlineExceeded))
 				break
 			}
-			if used, err := s.ascendContainerMemoryUsed(ctx, budgetCtx, read.query, now); err == nil {
+			used, err := s.ascendContainerMemoryUsed(ctx, budgetCtx, read.query, now)
+			if err != nil {
+				continue
+			}
+			// Verify after the query so a newer Pod's sample cannot be published
+			// for a predecessor that is still in the cached inventory.
+			current, err := s.podUsecase.MatchesLiveContainer(budgetCtx, read.container)
+			if err != nil {
+				s.recordTelemetryError(ctx, fmt.Errorf("verify Ascend memory workload: %w", err))
+				continue
+			}
+			if current {
 				s.setContainerMemoryUsage(used, read.quota, read.labels)
 			}
 		}

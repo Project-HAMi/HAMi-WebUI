@@ -1068,6 +1068,27 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 		}
 	})
 
+	t.Run("in-flight caller deadlines do not open the circuit", func(t *testing.T) {
+		server := newPrometheusAPIServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		})
+		client := newTestClient(t, server.URL, TLSConfig{})
+		for i := 0; i < defaultCircuitFailureThreshold+1; i++ {
+			ctx, cancel := context.WithCancelCause(context.Background())
+			queryCtx := &testCallerDeadline{Context: ctx}
+			err := client.runBounded(queryCtx, func() error {
+				cancel(context.DeadlineExceeded)
+				return context.DeadlineExceeded
+			})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("attempt %d: got %v, want DeadlineExceeded", i+1, err)
+			}
+		}
+		if _, err := client.Instant(context.Background(), Series("up"), time.Now()); err != nil {
+			t.Fatalf("caller deadlines blocked a later healthy query: %v", err)
+		}
+	})
+
 	t.Run("pre-expired deadlines do not hit upstream or open circuit", func(t *testing.T) {
 		var hits atomic.Int32
 		server := newPrometheusAPIServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -1091,6 +1112,10 @@ func TestClientCircuitBreakerConcurrencyInvariants(t *testing.T) {
 		}
 	})
 }
+
+type testCallerDeadline struct{ context.Context }
+
+func (c *testCallerDeadline) Err() error { return context.Cause(c.Context) }
 
 func TestClientQueryStatsTrackOutcomesAndBreakerOpens(t *testing.T) {
 	exactPayload := `{"status":"success","data":{"resultType":"vector","result":[]}}`
