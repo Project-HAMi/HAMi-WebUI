@@ -2125,12 +2125,84 @@ func TestAscendSoftSliceExportsOnlyMeasuredContainerMemory(t *testing.T) {
 			}
 			if tc.wantQuery {
 				t.Logf("Ascend memory query: %s", querier.queries[0])
-				for _, term := range []string{"hami_vgpu_memory_used_bytes", "hami_vgpu_memory_limit_bytes", "> (0)", `namespace="research"`, `pod="train"`, `container="worker"`, `device_uuid="device-0"`, `node="ascend-node"`, "timestamp(", ">= (1200)", "=="} {
+				for _, term := range []string{"hami_vgpu_memory_used_bytes", "hami_vgpu_memory_limit_bytes", "> (0)", `namespace="research"`, `pod="train"`, `container="worker"`, `device_uuid="device-0"`, `node="ascend-node"`, "timestamp(", ">= (1201)", "=="} {
 					if !strings.Contains(querier.queries[0], term) {
 						t.Errorf("query lacks %q: %s", term, querier.queries[0])
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestAscendContainerMemoryBudgetPreservesOtherProviderUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		batchTimeout    time.Duration
+		wantAscendQuery bool
+	}{
+		{name: "slow query", batchTimeout: 200 * time.Millisecond, wantAscendQuery: true},
+		{name: "budget exhausted before query", batchTimeout: 10 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const node = "mixed-node"
+			start := time.Unix(1200, 0)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			querier := &fakeInstantQuerier{
+				query: func(queryCtx context.Context, req *testQueryRequest) (*testInstantResponse, error) {
+					if !strings.Contains(req.query, "hami_vgpu_memory_limit_bytes") {
+						return instantValue(1024 * 1024), nil
+					}
+					deadline, ok := queryCtx.Deadline()
+					if !ok || time.Until(deadline) > tc.batchTimeout {
+						t.Fatal("Ascend query did not inherit its shorter budget")
+					}
+					<-queryCtx.Done()
+					return nil, queryCtx.Err()
+				},
+			}
+			logger := log.NewStdLogger(io.Discard)
+			generator := &MetricsGenerator{
+				nodeUsecase: biz.NewNodeUsecase(&fakeNodeRepo{devices: []*biz.DeviceInfo{
+					{Id: "npu", AliasId: "npu", NodeName: node, Type: "Ascend910B", Provider: biz.AscendGPUDevice, AscendHamiCoreEnabled: true},
+					{Id: "gpu", AliasId: "gpu", NodeName: node, Type: "A100", Provider: biz.NvidiaGPUDevice},
+				}}, logger),
+				podUsecase: biz.NewPodUseCase(&fakePodRepo{containers: []*biz.Container{
+					{
+						Namespace: "research", PodName: "ascend-pod", Name: "worker", PodUID: "ascend-uid", NodeName: node,
+						StartedAt: start, Status: biz.ContainerStatusSuccess, StatusDetail: &biz.ContainerStatusDetail{},
+						ContainerDevices: biz.ContainerDevices{{
+							UUID: "npu", Type: "Ascend910B", Vendor: biz.AscendGPUDevice, Shape: biz.SplitShapeSoft,
+							Usedmem: 4096, Ascend: &biz.AscendFacts{MonitorMemoryIdentity: true},
+						}},
+					},
+					{
+						Namespace: "research", PodName: "nvidia-pod", Name: "worker", PodUID: "nvidia-uid", NodeName: node,
+						ContainerDevices: biz.ContainerDevices{{UUID: "gpu", Type: "A100", Vendor: biz.NvidiaGPUDevice, Usedmem: 4096}},
+					},
+				}}, logger),
+				promQuerier:  querier,
+				batchTimeout: tc.batchTimeout,
+				now:          func() time.Time { return start.Add(time.Minute) },
+				log:          log.NewHelper(logger),
+			}
+			t.Cleanup(func() { deleteTrackedTestCells(generator) })
+
+			err := generator.GenerateContainerMetrics(ctx)
+			if err == nil || isFatalRefreshFailure(err) || ctx.Err() != nil {
+				t.Fatalf("Ascend timeout should only degrade the refresh, got %v (cycle context: %v)", err, ctx.Err())
+			}
+			if len(querier.queries) == 0 || strings.Contains(querier.queries[0], "hami_vgpu_memory_limit_bytes") {
+				t.Fatalf("existing providers should be queried first, got %v", querier.queries)
+			}
+			lastQueryIsAscend := strings.Contains(querier.queries[len(querier.queries)-1], "hami_vgpu_memory_limit_bytes")
+			if lastQueryIsAscend != tc.wantAscendQuery {
+				t.Fatalf("expected Ascend query: %v, got %v", tc.wantAscendQuery, querier.queries)
+			}
+			assertTrackedGaugeValue(t, generator, HamiContainerMemoryUsed, []string{node, biz.NvidiaGPUDevice, "A100", "gpu", "nvidia-pod", "worker", "research"}, 1)
+			assertGaugeTracked(t, generator, HamiContainerMemoryUsed, []string{node, biz.AscendGPUDevice, "Ascend910B", "npu", "ascend-pod", "worker", "research"}, false)
 		})
 	}
 }

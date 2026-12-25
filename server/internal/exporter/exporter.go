@@ -836,6 +836,12 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 		}
 	}
 	migAttr := s.prepareMigContainerAttribution(deviceInfos, containers, nodeUIDByName, cycleNow)
+	type ascendMemoryRead struct {
+		query  prom.Expr
+		labels []string
+		quota  int32
+	}
+	var ascendReads []ascendMemoryRead
 	matched := make([][]bool, len(containers))
 	matchedNodeName := make([]string, len(containers))
 	matchedNodeUID := make([]string, len(containers))
@@ -959,23 +965,19 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 					}
 				}
 			}
-			var taskMemoryUsed float32
-			var err error
+			labels := []string{device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace}
 			if provider == biz.AscendGPUDevice {
-				taskMemoryUsed, err = s.ascendContainerMemoryUsed(ctx, c, device, matchedDevs, cycleNow())
-			} else {
-				taskMemoryUsed, err = s.containerMemoryUsed(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, queryUUIDs, device.NodeName, evalNow, c.CreateTime)
+				if query := ascendContainerMemoryQuery(c, device, matchedDevs, cycleNow()); !query.IsZero() {
+					ascendReads = append(ascendReads, ascendMemoryRead{query: query, labels: labels, quota: memory})
+				}
+				continue
 			}
+			taskMemoryUsed, err := s.containerMemoryUsed(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, queryUUIDs, device.NodeName, evalNow, c.CreateTime)
 			if err == nil {
-				switch provider {
-				case metax.MetaxSGPUDevice:
-					taskMemoryUsed = float32(taskMemoryUsed) * 1024 // KB->Byte
-				default:
+				if provider == metax.MetaxSGPUDevice {
+					taskMemoryUsed *= 1024 // KB -> Byte
 				}
-				s.set(HamiContainerMemoryUsed, float64(taskMemoryUsed/1024/1024), device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
-				if memory > 0 {
-					s.set(HamiContainerMemoryUtil, roundToOneDecimal(100*float64(taskMemoryUsed/1024/1024)/float64(memory)), device.NodeName, provider, device.Type, device.Id, c.PodName, c.Name, c.Namespace)
-				}
+				s.setContainerMemoryUsage(taskMemoryUsed, memory, labels)
 			}
 		}
 	}
@@ -1045,27 +1047,66 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 			s.set(HamiWebUIContainerAllocatedSlots, float64(acc.vGPU), nodeUID, key.provider, canonicalDeviceID, c.PodUID, c.Name, nodeName, c.Namespace, c.PodName)
 		}
 	}
+	// Ascend reads are optional and run after the existing provider queries.
+	// Use at most half the remaining cycle time so they cannot consume the
+	// time needed to commit the rest of the snapshot.
+	if len(ascendReads) > 0 {
+		budget := s.telemetryChunkTimeout()
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		budgetCtx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		for _, read := range ascendReads {
+			if !hasInstantQueryBudget(budgetCtx) {
+				s.recordTelemetryError(ctx, fmt.Errorf("memory query budget exhausted for Ascend: %w", context.DeadlineExceeded))
+				break
+			}
+			if used, err := s.ascendContainerMemoryUsed(ctx, budgetCtx, read.query, now); err == nil {
+				s.setContainerMemoryUsage(used, read.quota, read.labels)
+			}
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return s.recordFatalError(err)
 	}
 	return s.currentRefreshError()
 }
 
+func (s *MetricsGenerator) setContainerMemoryUsage(usedBytes float32, quotaMiB int32, labels []string) {
+	usedMiB := float64(usedBytes / 1024 / 1024)
+	s.set(HamiContainerMemoryUsed, usedMiB, labels...)
+	if quotaMiB > 0 {
+		s.set(HamiContainerMemoryUtil, roundToOneDecimal(100*usedMiB/float64(quotaMiB)), labels...)
+	}
+}
+
+const minInstantQueryMargin = 15 * time.Millisecond
+
+func hasInstantQueryBudget(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() == nil && (!ok || time.Until(deadline) > minInstantQueryMargin)
+}
+
 func (s *MetricsGenerator) queryInstantVector(ctx context.Context, expr prom.Expr, at time.Time) (model.Vector, error) {
+	return s.queryInstantVectorWithin(ctx, ctx, expr, at)
+}
+
+// Report failures against the cycle context even when optional reads have a shorter budget.
+func (s *MetricsGenerator) queryInstantVectorWithin(ctx, budgetCtx context.Context, expr prom.Expr, at time.Time) (model.Vector, error) {
 	q := s.querier()
 	if q == nil {
 		return nil, errNoMetricData
 	}
-	queryCtx := ctx
+	queryCtx := budgetCtx
 	var cancel context.CancelFunc
-	if deadline, ok := ctx.Deadline(); ok {
+	if deadline, ok := budgetCtx.Deadline(); ok {
 		rem := time.Until(deadline)
-		const minCommitMargin = 15 * time.Millisecond
 		commitMargin := 50 * time.Millisecond
 		if s.timeout > 0 && s.timeout/5 < commitMargin {
 			commitMargin = s.timeout / 5
 		}
-		if rem <= minCommitMargin {
+		if rem <= minInstantQueryMargin {
 			err := context.DeadlineExceeded
 			s.recordTelemetryError(ctx, fmt.Errorf("prometheus query budget exhausted: %w", err))
 			return nil, err
@@ -1074,16 +1115,16 @@ func (s *MetricsGenerator) queryInstantVector(ctx context.Context, expr prom.Exp
 		if rem > commitMargin {
 			budget = (rem - commitMargin) / 4
 		} else {
-			budget = (rem - minCommitMargin) / 2
+			budget = (rem - minInstantQueryMargin) / 2
 		}
-		if budget < minCommitMargin {
-			budget = rem - minCommitMargin
+		if budget < minInstantQueryMargin {
+			budget = rem - minInstantQueryMargin
 		}
 		perQuery := s.telemetryChunkTimeout()
 		if budget < perQuery {
 			perQuery = budget
 		}
-		queryCtx, cancel = context.WithTimeout(ctx, perQuery)
+		queryCtx, cancel = context.WithTimeout(budgetCtx, perQuery)
 		defer cancel()
 	}
 	res, err := q.Instant(queryCtx, expr, at)

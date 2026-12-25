@@ -68,10 +68,11 @@ that model in the Pod, and an agreeing runtime UUID before accepting a reading. 
 also expose a positive `hami_vgpu_memory_limit_bytes` sample for the same labels,
 since legacy monitors can emit zeros before initializing shared memory.
 Missing or ambiguous samples leave a gap. A measured zero is shown as zero.
-Restarted containers also leave a gap because the monitor does not distinguish
-container incarnations. Whole-card, template, and ENPU workload telemetry are
-unavailable in this path. The Ascend monitor's device activity does not populate container
-compute usage.
+WebUI ignores samples from the second the container started and earlier, since
+a replacement Pod may reuse the same monitor labels. Restarted containers also
+leave a gap because the monitor does not distinguish container incarnations.
+Whole-card, template, and ENPU workload telemetry are unavailable in this path.
+The Ascend monitor's device activity does not populate container compute usage.
 
 ## Allocations
 
@@ -82,7 +83,7 @@ per container, init containers first) and the applied template names in
 | Shape | How it is recognised | Compute share |
 | --- | --- | --- |
 | HAMi-core mode | `huawei.com/vnpu-mode: hami-core`, or a `hami-vnpu-core` node as below | The requested share. 0 reserves none and shows as not limited: the runtime then shares the NPU by default priority |
-| ENPU mode | Pod sets `huawei.com/vnpu-mode: enpu` (or HAMi v2.11 aliases `ubs-virt`, `vcann-rt`). Separately, a node enables ENPU capability via `hami.io/enpu: "true"` or `vnpus.hamiVnpuMode: enpu` | The requested percentage share (1–100%). On soft-slice nodes, positive `devcore` values <= 100 normalize to 100%, higher values preserve oversell budgets, and non-positive values stay unavailable. ENPU `mem-swap` policy details and `:9395/metrics` runtime metrics are planned for a follow-up release |
+| ENPU mode | Pod sets `huawei.com/vnpu-mode: enpu` (or HAMi v2.11 aliases `ubs-virt`, `vcann-rt`). Separately, a node enables ENPU capability via `hami.io/enpu: "true"` or `vnpus.hamiVnpuMode: enpu` | The requested percentage share (1â€“100%). On soft-slice nodes, positive `devcore` values <= 100 normalize to 100%, higher values preserve oversell budgets, and non-positive values stay unavailable. ENPU `mem-swap` policy details and `:9395/metrics` runtime metrics are planned for a follow-up release |
 | Whole card | Otherwise, HAMi's entry for the device in `huawei.com/<commonWord>` names no template. Without that entry, memory equals the model's `memoryAllocatable` or the card's registered memory | 100% |
 | Template | Otherwise, by the template name in that entry, or a template of exactly that memory | Template `aiCore` / model `aiCore` |
 
