@@ -205,6 +205,9 @@ type Facts struct {
 	PodMode         string
 	Mode            string
 	ModeReason      string
+
+	// The monitor's legacy device column is safe only for a single allocation of this model in the Pod.
+	MonitorMemoryIdentity bool
 }
 
 type Result struct {
@@ -345,9 +348,14 @@ func (d Decoder) Decode(pod *corev1.Pod, node *corev1.Node) (map[string][][]Devi
 			errs = append(errs, fmt.Errorf("decode %s: %w", allocationKey(word), err))
 			continue
 		}
+		var deviceCount int
+		for _, devices := range slots {
+			deviceCount += len(devices)
+		}
 		for _, devices := range slots {
 			for j := range devices {
 				facts := &devices[j].Facts
+				facts.MonitorMemoryIdentity = deviceCount == 1 && slotsHaveSingleMonitorUUID(templates, devices[j].UUID)
 				facts.CardMemory = cardMemory[devices[j].UUID]
 				facts.Template, facts.Recorded = templates.lookup(devices[j].UUID, facts.Memory)
 				facts.NodeRead = node != nil
@@ -451,6 +459,10 @@ func allocatedTemplates(value string) templateIndex {
 		index[entry.UUID] = append(index[entry.UUID], entry)
 	}
 	return index
+}
+
+func slotsHaveSingleMonitorUUID(index templateIndex, uuid string) bool {
+	return uuid != "" && len(index) == 1 && len(index[uuid]) == 1
 }
 
 func (index templateIndex) lookup(uuid string, memory int64) (template string, recorded bool) {

@@ -229,6 +229,77 @@ func (s *MetricsGenerator) containerCoreMetrics(ctx context.Context, q container
 	}
 }
 
+func ascendContainerMemoryQuery(c *biz.Container, device *biz.DeviceInfo, allocations []biz.ContainerDevice, now time.Time) prom.Expr {
+	if device.Provider != biz.AscendGPUDevice || !device.AscendHamiCoreEnabled ||
+		device.NodeName == "" || len(allocations) != 1 || c.Namespace == "" || c.PodName == "" ||
+		c.Name == "" || c.PodUID == "" {
+		return prom.Expr{}
+	}
+	// The monitor keys shared memory by Pod UID and container name. A fresh
+	// scrape after restart cannot distinguish a reused region from this process.
+	if c.StartedAt.IsZero() || c.StatusDetail == nil || c.StatusDetail.RestartCount != 0 ||
+		(c.Status != biz.ContainerStatusSuccess && c.Status != biz.ContainerStatusNotReady) {
+		return prom.Expr{}
+	}
+	allocation := allocations[0]
+	if allocation.Shape != biz.SplitShapeSoft || allocation.Ascend == nil || !allocation.Ascend.MonitorMemoryIdentity {
+		return prom.Expr{}
+	}
+
+	ascendDevices := 0
+	for _, assigned := range c.ContainerDevices {
+		if assigned.Vendor == biz.AscendGPUDevice {
+			ascendDevices++
+		}
+	}
+	if ascendDevices != 1 {
+		return prom.Expr{}
+	}
+
+	start := c.StartedAt
+	if c.CreateTime.After(start) {
+		start = c.CreateTime
+	}
+	if start.After(now) {
+		return prom.Expr{}
+	}
+	matchers := []prom.Matcher{
+		prom.Eq("namespace", c.Namespace),
+		prom.Eq("pod", c.PodName),
+		prom.Eq("container", c.Name),
+		prom.Eq("device_uuid", allocation.UUID),
+		prom.Eq("node", device.NodeName),
+	}
+	used := prom.Series("hami_vgpu_memory_used_bytes", matchers...)
+	limit := prom.Series("hami_vgpu_memory_limit_bytes", matchers...)
+	// Legacy monitors can publish zeros before initializing shared memory.
+	// A positive limit from the same scrape identifies a usable reading.
+	initialized := prom.And(
+		prom.Cmp(prom.CmpGt, limit, prom.Scalar(0)),
+		prom.Cmp(prom.CmpEq, prom.Timestamp(used), prom.Timestamp(limit)),
+	)
+	// Kubernetes reports the start time to whole seconds. A previous Pod
+	// with the same labels could have been scraped during that second.
+	current := lifecycleBoundedSeries(used, 0, start.Unix()+1)
+	return prom.And(current, initialized)
+}
+
+func (s *MetricsGenerator) ascendContainerMemoryUsed(ctx, budgetCtx context.Context, query prom.Expr, now time.Time) (float32, error) {
+	rows, err := s.queryInstantVectorWithin(ctx, budgetCtx, query, now)
+	if err != nil {
+		return 0, err
+	}
+	// Multiple series can come from overlapping scrapes. Their attribution is ambiguous.
+	if len(rows) != 1 || rows[0] == nil {
+		return 0, errNoMetricData
+	}
+	bytes := float64(rows[0].Value)
+	if bytes < 0 || math.IsNaN(bytes) || math.IsInf(bytes, 0) || bytes > math.MaxFloat32 {
+		return 0, errNoMetricData
+	}
+	return float32(bytes), nil
+}
+
 func (s *MetricsGenerator) containerMemoryUsed(ctx context.Context, provider, namespace, pod, container, podUUID string, deviceUUIDs []string, hostname string, now, createTime time.Time) (float32, error) {
 	if len(deviceUUIDs) == 0 {
 		return 0, errNoMetricData

@@ -618,7 +618,9 @@ func (c *Client) afterQuery(isProbe bool, epoch uint64, err, ctxErr error) {
 		c.circuitMu.Unlock()
 		return
 	}
-	if errors.Is(ctxErr, context.Canceled) || errors.Is(err, context.Canceled) {
+	// Caller deadlines can cap optional work below the client's upstream timeout.
+	// Like cancellation, an expired caller budget cannot establish availability.
+	if ctxErr != nil || errors.Is(err, context.Canceled) {
 		if isProbe && c.circuit == circuitHalfOpen {
 			c.circuit = circuitOpen
 			c.circuitEpoch++

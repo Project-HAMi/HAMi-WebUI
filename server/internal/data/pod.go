@@ -435,6 +435,8 @@ func ascendPodSingleDevice(slots [][]ascend.Device, rawMode string) biz.PodSingl
 					Mode:            facts.Mode,
 					ModeReason:      facts.ModeReason,
 					RawMode:         rawMode,
+
+					MonitorMemoryIdentity: facts.MonitorMemoryIdentity,
 				},
 			})
 		}
@@ -983,6 +985,29 @@ func addInitReservationsWithMasks(h *biz.NodeHolders, usedMasks map[string]uint3
 		counted[id] = true
 	}
 	return counted
+}
+
+// MatchesLiveContainer uses a consistent GET to catch Pod replacements the local
+// inventory has not observed yet. The monitor's workload labels omit the UID.
+func (r *podRepo) MatchesLiveContainer(ctx context.Context, container *biz.Container) (bool, error) {
+	pod, err := r.data.k8sCl.CoreV1().Pods(container.Namespace).Get(ctx, container.PodName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if string(pod.UID) != container.PodUID || pod.Spec.NodeName != container.NodeName || pod.DeletionTimestamp != nil {
+		return false, nil
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name != container.Name {
+			continue
+		}
+		return status.RestartCount == 0 && status.ContainerID == container.UUID &&
+			status.State.Running != nil && status.State.Running.StartedAt.Time.Equal(container.StartedAt), nil
+	}
+	return false, nil
 }
 
 func (r *podRepo) FindOne(_ context.Context, podUID string, name string) (*biz.Container, error) {

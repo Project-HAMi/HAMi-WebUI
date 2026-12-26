@@ -753,3 +753,39 @@ func TestFetchContainerInfoPopulatesStartedAtOnlyWhenRunning(t *testing.T) {
 		t.Fatalf("waiting container StartedAt = %v, want zero (never PodScheduled)", ctrs[1].StartedAt)
 	}
 }
+
+func TestMatchesLiveContainerRejectsStaleInventory(t *testing.T) {
+	start := time.Unix(1200, 0)
+	cached := &biz.Container{
+		Namespace: "research", PodName: "train", PodUID: "old-uid", NodeName: "node-a",
+		Name: "worker", UUID: "containerd://initial", StartedAt: start,
+	}
+	live := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: cached.Namespace, Name: cached.PodName, UID: k8stypes.UID(cached.PodUID)},
+		Spec:       corev1.PodSpec{NodeName: cached.NodeName},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: cached.Name, ContainerID: cached.UUID,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(start)}},
+		}}},
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*corev1.Pod)
+		want   bool
+	}{
+		{name: "matches", change: func(*corev1.Pod) {}, want: true},
+		{name: "replacement Pod", change: func(p *corev1.Pod) { p.UID = "new-uid" }},
+		{name: "restarted container", change: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].RestartCount++ }},
+		{name: "replacement container", change: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].ContainerID = "containerd://other" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := live.DeepCopy()
+			tc.change(pod)
+			repo := &podRepo{data: &Data{k8sCl: fake.NewSimpleClientset(pod)}}
+			got, err := repo.MatchesLiveContainer(context.Background(), cached)
+			if err != nil || got != tc.want {
+				t.Fatalf("MatchesLiveContainer = (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+		})
+	}
+}

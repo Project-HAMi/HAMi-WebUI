@@ -84,6 +84,8 @@ type AscendFacts struct {
 	Mode            string
 	ModeReason      string
 	RawMode         string
+
+	MonitorMemoryIdentity bool
 }
 
 // ExactDeviceCoreRat returns the exact rational core percentage for d, falling

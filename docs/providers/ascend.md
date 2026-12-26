@@ -52,6 +52,31 @@ that leftover registrations stay visible. When the configuration is loaded, a
 registered model it does not list is marked **Not configured** and adds no
 allocatable capacity, because HAMi's scheduler does not allocate it either.
 
+## Workload memory telemetry
+
+WebUI can show measured container memory for a running HAMi-core workload when
+the Ascend monitor publishes a uniquely attributable sample for its NPU.
+Scrape the Ascend device plugin's monitoring endpoint (default `:9395/metrics`).
+Keep the original `namespace`, `pod`, `container` and `device_uuid` sample labels
+(`honor_labels: true`, or `honorLabels: true` with Prometheus Operator), and relabel
+the scrape target's Kubernetes node name to the `node` label. For pod discovery
+the source label is `__meta_kubernetes_pod_node_name`.
+
+The monitor has used a Pod-wide device list to label per-container shared
+memory. WebUI requires one Ascend device in the container, one allocation of
+that model in the Pod, and an agreeing runtime UUID before accepting a reading. The same scrape must
+also expose a positive `hami_vgpu_memory_limit_bytes` sample for the same labels,
+since legacy monitors can emit zeros before initializing shared memory.
+Missing or ambiguous samples leave a gap. A measured zero is shown as zero.
+WebUI ignores samples from the second the container started and earlier, since
+a replacement Pod may reuse the same monitor labels. Before publishing a
+reading, WebUI checks the workload's Pod UID and container status against the
+Kubernetes API to catch replacements that the cached inventory has yet to see.
+Restarted containers also leave a gap because the monitor does not distinguish
+container incarnations.
+Whole-card, template, and ENPU workload telemetry are unavailable in this path.
+The Ascend monitor's device activity does not populate container compute usage.
+
 ## Allocations
 
 Pod allocations come from `hami.io/<commonWord>-devices-allocated` (one segment
