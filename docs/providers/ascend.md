@@ -69,13 +69,11 @@ also expose a positive `hami_vgpu_memory_limit_bytes` sample for the same labels
 since legacy monitors can emit zeros before initializing shared memory.
 Missing or ambiguous samples leave a gap. A measured zero is shown as zero.
 WebUI ignores samples from the second the container started and earlier, since
-a replacement Pod may reuse the same monitor labels. Before publishing a
-reading, WebUI checks the workload's Pod UID and container status against the
-Kubernetes API to catch replacements that the cached inventory has yet to see.
+a replacement Pod may reuse the same monitor labels.
 Restarted containers also leave a gap because the monitor does not distinguish
-container incarnations.
-Whole-card, template, and ENPU workload telemetry are unavailable in this path.
-The Ascend monitor's device activity does not populate container compute usage.
+container incarnations. Whole-card, template, and ENPU workload telemetry are
+unavailable in this path. The Ascend monitor's device activity does not populate container
+compute usage.
 
 ## Allocations
 

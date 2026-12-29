@@ -229,21 +229,21 @@ func (s *MetricsGenerator) containerCoreMetrics(ctx context.Context, q container
 	}
 }
 
-func ascendContainerMemoryQuery(c *biz.Container, device *biz.DeviceInfo, allocations []biz.ContainerDevice, now time.Time) prom.Expr {
+func (s *MetricsGenerator) ascendContainerMemoryUsed(ctx context.Context, c *biz.Container, device *biz.DeviceInfo, allocations []biz.ContainerDevice, now time.Time) (float32, error) {
 	if device.Provider != biz.AscendGPUDevice || !device.AscendHamiCoreEnabled ||
 		device.NodeName == "" || len(allocations) != 1 || c.Namespace == "" || c.PodName == "" ||
 		c.Name == "" || c.PodUID == "" {
-		return prom.Expr{}
+		return 0, errWorkloadTelemetryUnsupported
 	}
 	// The monitor keys shared memory by Pod UID and container name. A fresh
 	// scrape after restart cannot distinguish a reused region from this process.
 	if c.StartedAt.IsZero() || c.StatusDetail == nil || c.StatusDetail.RestartCount != 0 ||
 		(c.Status != biz.ContainerStatusSuccess && c.Status != biz.ContainerStatusNotReady) {
-		return prom.Expr{}
+		return 0, errWorkloadTelemetryUnsupported
 	}
 	allocation := allocations[0]
 	if allocation.Shape != biz.SplitShapeSoft || allocation.Ascend == nil || !allocation.Ascend.MonitorMemoryIdentity {
-		return prom.Expr{}
+		return 0, errWorkloadTelemetryUnsupported
 	}
 
 	ascendDevices := 0
@@ -253,7 +253,7 @@ func ascendContainerMemoryQuery(c *biz.Container, device *biz.DeviceInfo, alloca
 		}
 	}
 	if ascendDevices != 1 {
-		return prom.Expr{}
+		return 0, errWorkloadTelemetryUnsupported
 	}
 
 	start := c.StartedAt
@@ -261,7 +261,7 @@ func ascendContainerMemoryQuery(c *biz.Container, device *biz.DeviceInfo, alloca
 		start = c.CreateTime
 	}
 	if start.After(now) {
-		return prom.Expr{}
+		return 0, errNoMetricData
 	}
 	matchers := []prom.Matcher{
 		prom.Eq("namespace", c.Namespace),
@@ -281,11 +281,7 @@ func ascendContainerMemoryQuery(c *biz.Container, device *biz.DeviceInfo, alloca
 	// Kubernetes reports the start time to whole seconds. A previous Pod
 	// with the same labels could have been scraped during that second.
 	current := lifecycleBoundedSeries(used, 0, start.Unix()+1)
-	return prom.And(current, initialized)
-}
-
-func (s *MetricsGenerator) ascendContainerMemoryUsed(ctx, budgetCtx context.Context, query prom.Expr, now time.Time) (float32, error) {
-	rows, err := s.queryInstantVectorWithin(ctx, budgetCtx, query, now)
+	rows, err := s.queryInstantVector(ctx, prom.And(current, initialized), now)
 	if err != nil {
 		return 0, err
 	}
