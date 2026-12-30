@@ -19,6 +19,8 @@ against HAMi `v2.11.1`).
 - [NVIDIA GPUs](nvidia.md)
 - [Huawei Ascend NPUs](ascend.md)
 - [Hygon DCU / HCU](hygon.md)
+- [Cambricon MLU](mlu.md)
+- [MetaX GPU and sGPU](metax.md)
 
 For Prometheus scrape configuration, vendor exporter verification queries, and
 shared-monitoring scope settings, see the

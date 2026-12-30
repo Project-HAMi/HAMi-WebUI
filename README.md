@@ -96,8 +96,8 @@ Supported with **HAMi 2.10 / 2.11** (verified with `v2.10.0` and `v2.11.1`). See
 | **[NVIDIA](docs/providers/nvidia.md)** | HAMi-core, MIG | DCGM | vGPUmonitor, MIG |
 | **[Huawei Ascend](docs/providers/ascend.md)** | Whole card, vNPU, HAMi-core, ENPU | npu-exporter | — |
 | **[Hygon](docs/providers/hygon.md)** | HCU, DCU | hcu / dcu-exporter | HCU |
-| **Cambricon MLU** | Dynamic SMLU (whole-card MLU not inventoried) | mlu-exporter | — |
-| **MetaX** | sGPU, native whole card (single-die C500) | mxExporter | sGPU |
+| **[Cambricon MLU](docs/providers/mlu.md)** | Dynamic SMLU (whole-card MLU not inventoried) | mlu-exporter | — |
+| **[MetaX](docs/providers/metax.md)** | sGPU, native whole card (single-die C500) | mxExporter | sGPU |
 
 About & Environment also includes a 9-vendor HAMi ecosystem catalog (AMD, Moore Threads, Iluvatar, Enflame, Kunlunxin, AWS Neuron, Biren, Vastai, Tecorigin) for component discovery when present in the cluster.
 

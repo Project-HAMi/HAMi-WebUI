@@ -96,8 +96,8 @@ Pending Pod に対するスケジューラのフィードバックをステー�
 | **[NVIDIA](docs/providers/nvidia.md)** | HAMi-core, MIG | DCGM | vGPUmonitor, MIG |
 | **[Huawei Ascend](docs/providers/ascend.md)** | Whole card, vNPU, HAMi-core, ENPU | npu-exporter | — |
 | **[Hygon](docs/providers/hygon.md)** | HCU, DCU | hcu / dcu-exporter | HCU |
-| **Cambricon MLU** | Dynamic SMLU (whole-card MLU 未対応) | mlu-exporter | — |
-| **MetaX** | sGPU, ネイティブ全カード (単一 die C500) | mxExporter | sGPU |
+| **[Cambricon MLU](docs/providers/mlu.md)** | Dynamic SMLU (whole-card MLU 未対応) | mlu-exporter | — |
+| **[MetaX](docs/providers/metax.md)** | sGPU, ネイティブ全カード (単一 die C500) | mxExporter | sGPU |
 
 環境情報には AMD、Moore Threads、Iluvatar、Enflame、Kunlunxin、AWS Neuron、Biren、Vastai、Tecorigin の 9 社カタログも含まれ、クラスタ内で稼働しているコンポーネントの検出に利用されます。
 
