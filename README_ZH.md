@@ -96,8 +96,8 @@ kubectl port-forward service/my-hami-webui 3000:http --namespace=kube-system
 | **[NVIDIA](docs/providers/nvidia.md)** | HAMi-core、MIG | DCGM | vGPUmonitor、MIG |
 | **[华为昇腾 Ascend](docs/providers/ascend.md)** | 整卡、vNPU、HAMi-core、ENPU | npu-exporter | — |
 | **[海光 Hygon](docs/providers/hygon.md)** | HCU、DCU | hcu / dcu-exporter | HCU |
-| **寒武纪 MLU** | 动态 SMLU（整卡 MLU 暂不纳入清单） | mlu-exporter | — |
-| **沐曦 MetaX** | sGPU、原生整卡（单 die C500） | mxExporter | sGPU |
+| **[寒武纪 MLU](docs/providers/mlu.md)** | 动态 SMLU（整卡 MLU 暂不纳入清单） | mlu-exporter | — |
+| **[沐曦 MetaX](docs/providers/metax.md)** | sGPU、原生整卡（单 die C500） | mxExporter | sGPU |
 
 “关于与环境”同时内置 AMD、摩尔线程、天数智芯、燧原、昆仑芯、AWS Neuron、壁仞、瀚博、太初元碁 9 家生态目录，供集群实际存在对应组件时做组件发现。
 
