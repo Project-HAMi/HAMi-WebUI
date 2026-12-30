@@ -229,6 +229,7 @@ func decodeRegisteredDevices(node *corev1.Node, snapshot *devicecatalog.Snapshot
 				device.CoreCapacityUnavailable = false
 			}
 			device.Mode = mode
+			device.AscendHamiCoreEnabled = caps.HamiCore
 			device.Unconfigured = snapshot.Loaded() && !configured
 			incoming := candidate{device: device, reported: reported, hasReport: hasReport, key: annotationKey}
 			existing, duplicate := candidates[device.ID]

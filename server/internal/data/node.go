@@ -303,6 +303,7 @@ func (r *nodeRepo) buildLocalNodes(
 					Devmem:                  device.Devmem,
 					Devcore:                 device.Devcore,
 					CoreCapacityUnavailable: device.CoreCapacityUnavailable,
+					AscendHamiCoreEnabled:   device.AscendHamiCoreEnabled,
 					Type:                    device.Type,
 					Numa:                    device.Numa,
 					Mode:                    device.Mode,

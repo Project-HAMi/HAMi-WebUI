@@ -48,6 +48,7 @@ type DeviceInfo struct {
 	Devmem                  int32
 	Devcore                 int32
 	CoreCapacityUnavailable bool
+	AscendHamiCoreEnabled   bool
 	Type                    string
 	Numa                    int
 	Mode                    string

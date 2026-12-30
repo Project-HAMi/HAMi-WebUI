@@ -959,7 +959,13 @@ func (s *MetricsGenerator) GenerateContainerMetrics(ctx context.Context) error {
 					}
 				}
 			}
-			taskMemoryUsed, err := s.containerMemoryUsed(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, queryUUIDs, device.NodeName, evalNow, c.CreateTime)
+			var taskMemoryUsed float32
+			var err error
+			if provider == biz.AscendGPUDevice {
+				taskMemoryUsed, err = s.ascendContainerMemoryUsed(ctx, c, device, matchedDevs, cycleNow())
+			} else {
+				taskMemoryUsed, err = s.containerMemoryUsed(ctx, provider, c.Namespace, c.PodName, c.Name, c.PodUID, queryUUIDs, device.NodeName, evalNow, c.CreateTime)
+			}
 			if err == nil {
 				switch provider {
 				case metax.MetaxSGPUDevice:

@@ -345,3 +345,35 @@ func TestENPUModeAliasesAndNodeResolution(t *testing.T) {
 		t.Fatalf("re-interpreted under unloaded catalog = %+v, want unknown/%s", resUnloaded, ReasonNodeModeUnknown)
 	}
 }
+
+func TestDecodeMonitorMemoryIdentity(t *testing.T) {
+	const word = "Ascend910B"
+	const allocation = "device-0,Ascend910B,4096,25:"
+	for _, tc := range []struct {
+		name, runtime, slots string
+		want                 bool
+	}{
+		{"single matching UUID", `[{"UUID":"device-0"}]`, allocation + ";;", true},
+		{"missing runtime annotation", "", allocation + ";;", false},
+		{"different runtime UUID", `[{"UUID":"device-1"}]`, allocation + ";;", false},
+		{"multiple runtime UUIDs", `[{"UUID":"device-0"},{"UUID":"device-1"}]`, allocation + ";;", false},
+		{"duplicate runtime UUID", `[{"UUID":"device-0"},{"UUID":"device-0"}]`, allocation + ";;", false},
+		{"multiple allocation slots", `[{"UUID":"device-0"}]`, allocation + ";" + allocation + ";", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+					allocationKey(word): tc.slots, templateAnnotationPrefix + word: tc.runtime,
+				}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "worker"}, {Name: "sidecar"}}},
+			}
+			decoded, err := (Decoder{}).Decode(pod, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := decoded[word][0][0].Facts.MonitorMemoryIdentity; got != tc.want {
+				t.Fatalf("monitor memory identity = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
