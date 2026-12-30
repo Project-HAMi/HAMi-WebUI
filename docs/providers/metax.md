@@ -66,8 +66,9 @@ metrics joined with `mx_gpu_state` on `(Hostname, deviceId)`:
 
 WebUI matches `exported_namespace`, `exported_pod`, and `exported_container`,
 which are the label names Prometheus attaches when scraping workload labels
-without `honor_labels: true`. Samples from the second the container was created
-or earlier are ignored.
+without `honor_labels: true`. WebUI bounds container samples to the Pod's
+`PodScheduled` transition time: samples at or after that Unix second are
+accepted, while earlier samples are ignored.
 
 Container-level telemetry is not supported for native whole-card `Metax-GPU`
 allocations.
@@ -77,5 +78,8 @@ allocations.
 - **sGPU cards**: Identified by hardware UUID and tracked across cluster, node,
   device, and container trends.
 - **Native whole-card slots**: Because synthetic slot IDs (`<node>-metax-<index>`)
-  repeat across node recreations, device trends query `node_uid`-scoped series
-  only without falling back to `node_uid`-less legacy series.
+  repeat across node recreations, device trends do not fall back to legacy
+  `node_uid`-less series. Trend queries filter by node incarnation only when
+  `node_uid` is provided; without `node_uid`, results can include series from
+  recreated nodes that reused the same slot ID, so API callers should pass
+  `node_uid`.

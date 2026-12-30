@@ -23,7 +23,7 @@ rather than a node registration annotation:
 
 | Contract | Source | Notes |
 | --- | --- | --- |
-| Capacity keys | `cambricon.com/<prefix>.smlu.vcore` and `cambricon.com/<prefix>.smlu.vmemory` (or explicit keys in HAMi `device-config.yaml`) | Both keys must be positive integers; multiple active prefixes on one node are rejected as ambiguous |
+| Capacity keys | `cambricon.com/<prefix>.smlu.vcore` and `cambricon.com/<prefix>.smlu.vmemory` (or explicit keys in HAMi `device-config.yaml`) | Both keys must be positive integers; during fallback prefix scanning (when `device-config.yaml` does not supply Cambricon core and memory keys), multiple active prefixes on one node are rejected as ambiguous |
 | Card count | `vcore / 100` | Must be an exact multiple of `100`. When `cambricon.com/real-mlu-counts` is present, it must match `vcore / 100` |
 | Memory per card | `(vmemory × 256 MiB) / cards` | Populated when exact; each card exposes `100` slots and `100%` compute share in `smlu` mode |
 | Device identity | `<node>-cambricon-mlu-<index>` | Synthetic slot ID derived from node name and card index (`0`-based) |
@@ -68,5 +68,8 @@ Key telemetry boundaries:
 - **No container telemetry**: Per-container compute and memory telemetry is not
   yet integrated in WebUI.
 - **Node-scoped trends**: Because synthetic slot IDs repeat if a node is
-  recreated with the same name, device-level historical trends query `node_uid`-scoped
-  series only and do not fall back to legacy `node_uid`-less series.
+  recreated with the same name, device-level historical trends do not fall back
+  to legacy `node_uid`-less series. Trend queries filter by node incarnation
+  only when `node_uid` is provided; without `node_uid`, results can include
+  series from recreated nodes that reused the same slot ID, so API callers
+  should pass `node_uid`.
